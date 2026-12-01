@@ -123,8 +123,10 @@ class AsyncLeanWarpCloud:
                 finished()
                 raise
             future.add_done_callback(settled)
-            # Shielded, so a cancellation never stops the work once it is handed over.
-            return await asyncio.shield(future)
+            # Cancelling this wait leaves the call running. Its callback observes
+            # any later error even if the caller has gone away.
+            await asyncio.wait((future,))
+            return future.result()
 
         return call
 
@@ -165,7 +167,9 @@ class AsyncLeanWarpCloud:
             # Observed, so a failure no close is still awaiting is never reported as
             # unhandled; every close awaiting it still raises it.
             self._cleanup.add_done_callback(lambda done: done.cancelled() or done.exception())
-        await asyncio.shield(self._cleanup)
+        cleanup = self._cleanup
+        await asyncio.wait((cleanup,))
+        cleanup.result()
 
     async def _close(self) -> None:
         await self._idle.wait()

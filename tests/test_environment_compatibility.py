@@ -178,6 +178,14 @@ def lake_project(root):
 def test_lake_inputs_are_read_without_lake_and_every_input_changes_the_request(tmp_path):
     project = lake_project(tmp_path)
     first = project_inputs(project / "vendor")
+    # A Lake project's libraries are its manifest's: core Lean alone is for plain files.
+    with pytest.raises(ProjectError, match="plain Lean files"):
+        project_inputs(project / "vendor", mathlib=False)
+    # ...refused before the session sends anything.
+    with api() as (service, cloud):
+        with pytest.raises(ProjectError, match="plain Lean files"):
+            ProjectSession(cloud, project).connect(mathlib=False)
+        assert service.requests == []
     request = first.request
     assert request["lakefile"]["name"] == "lakefile.toml"
     assert [tree["dir"] for tree in request["path_trees"]] == ["../sibling", "vendor/nested"]
@@ -201,7 +209,17 @@ def test_lake_inputs_are_read_without_lake_and_every_input_changes_the_request(t
     digests.add(project_inputs(project).digest)
     (tmp_path / "sibling" / "Sibling.lean").write_text("def sibling := 3")
     digests.add(project_inputs(project).digest)
-    assert len(digests) == 4
+    # So does a dependency's library to build beside its default ones, in any order.
+    selected = project_inputs(project, libraries=["mathlib/Archive", "batteries/BatteriesTest"])
+    assert selected.request["libraries"] == ["batteries/BatteriesTest", "mathlib/Archive"]
+    assert project_inputs(project, libraries=["mathlib/Archive"] * 2).request["libraries"] == [
+        "mathlib/Archive"
+    ]
+    digests.add(selected.digest)
+    assert len(digests) == 5
+    for refused, root in (("Archive", project), ("mathlib/A/B", project), ("a/B", tmp_path)):
+        with pytest.raises(ProjectError, match=r"package/Target|Lake project"):
+            project_inputs(root, libraries=[refused], default_toolchain=lambda: TOOLCHAIN)
     # A file whose bytes are another tree's listing still waits for that listing's
     # files: every blob is uploaded after each digest it names.
     nested_listing = project_inputs(project).blobs[
@@ -501,6 +519,11 @@ def test_lake_inputs_refuse_what_lake_would_not_build_from(tmp_path, monkeypatch
     assert project_inputs(plain, default_toolchain=lambda: TOOLCHAIN).request == {
         "lean_toolchain": TOOLCHAIN
     }
+    # Or, chosen explicitly and never from their imports, on core Lean alone.
+    assert project_inputs(plain, default_toolchain=lambda: TOOLCHAIN, mathlib=False).request == {
+        "lean_toolchain": TOOLCHAIN,
+        "mathlib": False,
+    }
     with pytest.raises(ProjectError, match="lean-toolchain"):
         project_inputs(plain)
     assert (
@@ -523,7 +546,7 @@ def test_cli_rejoins_a_long_build_after_its_first_wait_expires(tmp_path, monkeyp
         service.environment = {**ready, "state": "building", "phase": "compiling"}
         # The first call elects to leave after one second.
         monkeypatch.setattr(time, "sleep", lambda seconds: now.__setitem__(0, now[0] + seconds))
-        argv = ["--project", str(project), "connect"]
+        argv = ["--project", str(project), "connect", "--library", "mathlib/Archive"]
         assert cli.main([*argv, "--timeout", "1"]) == 3
         outcome = json.loads(capsys.readouterr().out)
         assert outcome["error"] == "connect_timeout" and "connect again" in outcome["message"]
@@ -543,6 +566,13 @@ def test_cli_rejoins_a_long_build_after_its_first_wait_expires(tmp_path, monkeyp
         )
         assert all(body == service.environment_requests[0] for body in service.environment_requests)
         assert not any(r.url.path.endswith(("/retry", "/cancel")) for r in service.requests)
+        # The library it named is built beside the default ones; connecting again
+        # without naming any keeps it, and naming others needs a new connection.
+        assert service.environment_requests[0]["libraries"] == ["mathlib/Archive"]
+        assert cli.main(argv[:3]) == 0
+        capsys.readouterr()
+        assert cli.main([*argv[:3], "--library", "mathlib/Counterexamples"]) != 0
+        assert "other libraries" in json.loads(capsys.readouterr().out)["message"]
 
 
 def test_connect_uploads_only_missing_inputs_and_waits_for_a_build(tmp_path):
@@ -1049,13 +1079,23 @@ def test_doctor_requires_recovery_for_uncertain_creation(tmp_path):
         assert service.workspace_count == 1
 
 
-def test_plain_project_can_sync_deletion_of_its_last_file(tmp_path):
+@pytest.mark.parametrize("mathlib", [True, False])
+def test_plain_project_can_sync_deletion_of_its_last_file(tmp_path, monkeypatch, mathlib):
+    from leanwarp_cloud import cli
+    from leanwarp_cloud.session import SessionError
+
     source = tmp_path / "Main.lean"
     source.write_text("example : True := by trivial")
+    chosen = {} if mathlib else {"mathlib": False}
     with api() as (service, cloud):
+        monkeypatch.setattr(cli, "load_client", lambda **_: nullcontext(cloud))
+        flag = [] if mathlib else ["--no-mathlib"]
+        assert cli.main(["--project", str(tmp_path), "connect", *flag]) == 0
+        assert service.environment_requests == [{"lean_toolchain": TOOLCHAIN, **chosen}]
         session = ProjectSession(cloud, tmp_path)
-        session.connect()
-        assert service.environment_requests == [{"lean_toolchain": TOOLCHAIN}]
+        # The choice is the connection's: switching it means connecting again.
+        with pytest.raises(SessionError, match="disconnect"):
+            session.connect(mathlib=not mathlib)
         session.sync()
         source.unlink()
         session.sync()
@@ -1067,16 +1107,24 @@ def test_plain_project_can_sync_deletion_of_its_last_file(tmp_path):
 def test_mcp_offers_toolchains_environments_and_connect_without_selection(tmp_path):
     from leanwarp_cloud.mcp_server import create_server
 
-    with api() as (_, cloud):
+    with api() as (service, cloud):
         server = create_server(cloud, str(tmp_path))
 
         async def call():
             tools = {tool.name: tool for tool in await server.list_tools()}
             assert {"versions", "environments", "doctor", "connect"} <= set(tools)
             assert "environment" not in json.dumps(tools["connect"].inputSchema["properties"])
+            assert "libraries" in tools["connect"].inputSchema["properties"]
             result = await server.call_tool("versions", {})
             blocks = result[0] if isinstance(result, tuple) else result
             assert json.loads(blocks[0].text)["toolchains"][0]["lean_toolchain"] == TOOLCHAIN
+            # Core Lean alone is asked for by name, and reaches the environment request.
+            (tmp_path / "Main.lean").write_text("example : True := by trivial")
+            await server.call_tool("connect", {"mathlib": False})
+            assert service.environment_requests[-1] == {
+                "lean_toolchain": TOOLCHAIN,
+                "mathlib": False,
+            }
 
         asyncio.run(call())
 
@@ -1277,3 +1325,178 @@ def test_resumed_workspace_rechecks_helpers_used_to_select_its_environment(tmp_p
         with pytest.raises(SessionError, match="changed"):
             resumed.connect()
         assert resumed.doctor()["compatible"] is False
+
+
+@contextmanager
+def sealed_api(paths):
+    """A ready set requires the project's observations before it can be attached."""
+    with api() as (service, cloud):
+
+        def handle(request):
+            if request.method == "POST" and request.url.path.endswith("/environments"):
+                answers = json.loads(request.content).get("inputs", {})
+                if set(paths) - answers.keys():
+                    return httpx.Response(
+                        409, json={"error": {"code": "inputs_required", "paths": paths}}
+                    )
+            if request.method in {"POST", "PUT"} and request.url.path.endswith(("/files", "/run")):
+                body = json.loads(request.content)
+                if set(body["files"]) & set(paths):
+                    return httpx.Response(
+                        409, json={"error": {"code": "sealed_configuration_path"}}
+                    )
+            return service.handle(request)
+
+        cloud._client._transport = httpx.MockTransport(handle)
+        yield service, cloud
+
+
+@pytest.mark.parametrize("command", ["sync", "submit"])
+def test_first_source_update_keeps_configuration_sources_in_the_sealed_set(tmp_path, command):
+    project = lake_project(tmp_path)
+    (project / "Config.lean").write_text("def selected := true\n")
+    source = project / "Main.lean"
+    source.write_text("example : True := by trivial\n")
+    with sealed_api(["Config.lean"]) as (service, cloud):
+        session = ProjectSession(cloud, project)
+        session.connect()
+        assert json.loads(session.path.read_text())["files"] == {}
+        if command == "sync":
+            session.sync()
+        else:
+            session.submit("check", {"file": "Main.lean"})
+        assert service.sources == {"Main.lean": source.read_text()}
+        updates = [r for r in service.requests if r.url.path.endswith(("/files", "/run"))]
+        assert len(updates) == 1
+        assert updates[0].url.path.endswith("/files" if command == "sync" else "/run")
+        assert json.loads(updates[0].content)["files"] == service.sources
+        assert set(json.loads(session.path.read_text())["files"]) == {"Main.lean"}
+        revision = service.revision
+        session.sync()
+        assert service.revision == revision
+        source.write_text("example : False := by sorry\n")
+        session.submit("check", {"file": "Main.lean"})
+        assert service.sources == {"Main.lean": source.read_text()}
+        assert service.revision == revision + 1
+
+
+@pytest.mark.parametrize("command", ["sync", "submit"])
+@pytest.mark.parametrize("change", ["edit", "delete"])
+def test_changed_sealed_source_requires_reconnect_before_first_update(tmp_path, command, change):
+    from leanwarp_cloud.errors import SessionError
+
+    project = lake_project(tmp_path)
+    helper = project / "Config.lean"
+    helper.write_text("def selected := true\n")
+    (project / "Main.lean").write_text("example : True := by trivial\n")
+    with sealed_api(["Config.lean"]) as (service, cloud):
+        session = ProjectSession(cloud, project)
+        session.connect()
+        if change == "edit":
+            helper.write_text("def selected := false\n")
+        else:
+            helper.unlink()
+        before = session.path.read_bytes()
+        service.requests.clear()
+        with pytest.raises(SessionError, match=r"disconnect.*connect"):
+            if command == "sync":
+                session.sync()
+            else:
+                session.submit("check", {"file": "Main.lean"})
+        assert service.requests == []
+        assert session.path.read_bytes() == before
+
+
+def test_sealed_directory_listing_keeps_existing_source_bytes_mutable(tmp_path):
+    from leanwarp_cloud.errors import SessionError
+
+    project = lake_project(tmp_path)
+    directory = project / "Sources"
+    directory.mkdir()
+    source = directory / "Main.lean"
+    source.write_text("example : True := by trivial\n")
+    with sealed_api(["Sources"]) as (service, cloud):
+        session = ProjectSession(cloud, project)
+        session.connect()
+        session.submit("check", {"file": "Sources/Main.lean"})
+        assert service.sources["Sources/Main.lean"] == source.read_text()
+        source.write_text("example : False := by sorry\n")
+        session.submit("check", {"file": "Sources/Main.lean"})
+        assert service.sources["Sources/Main.lean"] == source.read_text()
+        (directory / "New.lean").write_text("def added := 1\n")
+        service.requests.clear()
+        with pytest.raises(SessionError, match=r"disconnect.*connect"):
+            session.submit("check", {"file": "Sources/Main.lean"})
+        assert service.requests == []
+
+
+def test_committed_sealed_source_keeps_its_build_bytes_until_reconnect(tmp_path):
+    from leanwarp_cloud.errors import SessionError
+
+    project = lake_project(tmp_path)
+    helper = project / "Config.lean"
+    helper.write_text("def selected := true\n")
+
+    def git(*args):
+        subprocess.run(  # noqa: S603
+            [  # noqa: S607
+                "git",
+                "-C",
+                str(project),
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                *args,
+            ],
+            check=True,
+            capture_output=True,
+        )
+
+    git("init", "-q")
+    git("add", "Config.lean")
+    git("commit", "-qm", "configuration")
+    with sealed_api(["Config.lean"]) as (service, cloud):
+        session = ProjectSession(cloud, project)
+        session.connect()
+        observed = json.loads(session.path.read_text())["input_observations"]
+        assert observed["Config.lean"].startswith("git:")
+        # A build answered from Git stays bound to that commit, even when its
+        # working copy changes. Never overlay the dirty copy onto the sealed set.
+        helper.write_text("def selected := false\n")
+        session.submit("check", {"file": "Main.lean"})
+        assert set(service.sources) == {"Main.lean"}
+        git("commit", "-qam", "new configuration")
+        service.requests.clear()
+        with pytest.raises(SessionError, match=r"disconnect.*connect"):
+            session.submit("check", {"file": "Main.lean"})
+        assert service.requests == []
+
+
+@pytest.mark.parametrize("mathlib,expected", [(True, "4.36.0"), (False, "4.37.0")])
+def test_plain_connect_selects_newest_stable_compatible_with_requested_libraries(
+    tmp_path, monkeypatch, mathlib, expected
+):
+    from leanwarp_cloud.session import check_project
+
+    prefix = "leanprover/lean4:v"
+    versions = {
+        "toolchains": [
+            {"lean_toolchain": prefix + version, "public_mathlib_commits": commits}
+            for version, commits in [
+                ("4.36.0", ["a" * 40]),
+                ("4.37.0", []),
+                ("4.38.0-rc1", ["b" * 40]),
+            ]
+        ]
+    }
+    (tmp_path / "Main.lean").write_text("example : True := by trivial")
+    with api() as (service, cloud):
+        monkeypatch.setattr(cloud, "versions", lambda: versions)
+        assert check_project(tmp_path, versions)["project"]["lean_toolchain"] == prefix + "4.36.0"
+        ProjectSession(cloud, tmp_path).connect(mathlib=mathlib)
+        assert service.environment_requests[0]["lean_toolchain"] == prefix + expected
+    (tmp_path / "lean-toolchain").write_text(prefix + "4.37.0")
+    report = check_project(tmp_path, versions)
+    assert report["compatible"] is False
+    assert report["project"]["lean_toolchain"] == prefix + "4.37.0"

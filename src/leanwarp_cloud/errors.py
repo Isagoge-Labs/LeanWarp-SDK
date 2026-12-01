@@ -108,7 +108,8 @@ class ConnectTimeout(LeanWarpError, TimeoutError):
 
     def __init__(self) -> None:
         super().__init__(
-            "connect timed out; run connect again in the same project to rejoin any ongoing build",
+            "connect timed out; run the same connect again in the same project, with the same "
+            "options, such as --no-mathlib or --library, to rejoin any ongoing build",
             retryable=True,
         )
 

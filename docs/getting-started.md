@@ -16,7 +16,7 @@ You can check whether a project will run on LeanWarp before you sign up: run
 `leanwarp doctor` in the project's folder. Without a key, it compares your
 project with the environments LeanWarp offers. It uploads nothing.
 
-New connections require LeanWarp SDK 0.2.10 or later. Check your installed version with `leanwarp --version`.
+New connections require LeanWarp SDK 0.2.10 or later; `--no-mathlib` and `--library` require 0.2.11. Check your installed version with `leanwarp --version`, and run `leanwarp update` if it is older.
 
 ## 1. Sign in
 
@@ -65,14 +65,21 @@ leanwarp connect
 ```
 
 Plain Lean files use a ready environment with Mathlib. Connecting them is free;
-the first proof operation starts a worker and uses prepaid credit.
+the first proof operation starts a worker and uses prepaid credit. If your files
+need only core Lean (`Init`, `Std` and `Lean`), `leanwarp connect --no-mathlib`
+connects them without Mathlib instead, and the worker starts faster. LeanWarp
+does not read this choice from your imports: in such a workspace, `import
+Mathlib` fails with Lean's `unknown module prefix 'Mathlib'`. To switch later,
+run `leanwarp stop`, `leanwarp disconnect` and `leanwarp connect` again.
 
 **Using your own Lake project?** Run `leanwarp doctor` in its folder to check
 the toolchain. Where project builds are available, `leanwarp connect` uses
 prepaid credit to build a new environment and reuses a matching ready one for
 free. A workspace spending cap applies to workspace operations; the environment
 build is billed separately. If the service returns `project_builds_unavailable`,
-you can still try the plain-file example above.
+you can still try the plain-file example above. `--no-mathlib` is refused on a
+Lake project, whose libraries are the ones its `lake-manifest.json` locks; for
+some libraries but not Mathlib, make a Lake project that requires only those.
 
 A Lake project needs a `lake-manifest.json`; run `lake update` locally if it is
 missing. Git dependencies use pinned commits. To use a private GitHub repository,
@@ -80,6 +87,11 @@ connect it in the dashboard with a GitHub account that administers it. If access
 is paused, reconnect it there to use your existing workspaces again. Path dependencies are sent
 by content. If a build fails, fix the reported problem and run
 `leanwarp connect --retry`.
+
+Each dependency's default libraries are built. To use a module from another of
+its libraries, name that library when connecting, such as
+`leanwarp connect --library mathlib/Archive` (repeatable). Other libraries make
+another environment: run `leanwarp stop`, `leanwarp disconnect` and connect again.
 
 Add `.leanwarp/` to `.gitignore`. It holds this project's connection.
 
@@ -90,8 +102,8 @@ checking, such as `debug.*` and `warn.sorry`, are not applied: `leanwarp status`
 lists them under `lean_options_ignored`. LeanWarp checks every file with one set
 of options, so an option that only some of your libraries or executables set, or
 that they set differently, is listed there too instead of reaching the others. A `lakefile.lean`
-must write its options as literal lists, or definitions of them, for the SDK to read them
-from your local file. If LeanWarp cannot read every option the lakefile sets, including a
+must write its options as literal lists, or earlier `Array LeanOption` definitions of them,
+for the SDK to read them from your local file. If LeanWarp cannot read every option the lakefile sets, including a
 `-D` argument in `moreLeanArgs`, it applies none and lists `leanOptions` there.
 
 `leanwarp files` lists workspace source files for sync. Environment inputs are sent separately. Files listed in `.gitignore` are left
@@ -201,7 +213,7 @@ From Python, `verify_many` checks each proof against its own statement and
 writes one JSON line per verdict as it arrives:
 
 ```python
-from leanwarp_cloud import LeanWarpCloud
+from leanwarp_cloud import load_client
 
 items = [
     {
@@ -214,7 +226,8 @@ items = [
         },
     },
 ]
-with LeanWarpCloud(api_key) as client:
+with load_client() as client:
+    environment_id = client.toolchain_environment()["environment_id"]
     summary = client.verify_many(
         items, output="verdicts.jsonl", environment_id=environment_id, workspaces=4
     )

@@ -1,6 +1,6 @@
 [project]
 name = "leanwarp"
-version = "0.2.10"
+version = "0.2.11"
 description = "Check and verify Lean proofs on LeanWarp from the command line, MCP or Python"
 readme = "README.md"
 license = "MIT"

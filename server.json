@@ -9,13 +9,13 @@
     "source": "github",
     "id": "1447677520"
   },
-  "version": "0.2.10",
+  "version": "0.2.11",
   "packages": [
     {
       "registryType": "pypi",
       "registryBaseUrl": "https://pypi.org",
       "identifier": "leanwarp",
-      "version": "0.2.10",
+      "version": "0.2.11",
       "runtimeHint": "uvx",
       "transport": {
         "type": "stdio"

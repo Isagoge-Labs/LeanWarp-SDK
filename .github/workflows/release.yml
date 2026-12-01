@@ -15,7 +15,7 @@ permissions:
 jobs:
   on-main:
     name: Tagged commit is on main
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -40,7 +40,7 @@ jobs:
   pypi:
     name: Publish to PyPI
     needs: [on-main, checks]
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     environment:
       name: pypi

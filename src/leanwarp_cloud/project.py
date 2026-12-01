@@ -1,4 +1,4 @@
-"""Lakefile options, the release dependency fingerprint and conservative source discovery.
+"""Lakefile options, the dependency fingerprint and conservative source discovery.
 
 Only `.lean` sources are uploaded to a workspace. The project's own environment,
 built from its toolchain, lakefile and lockfile, supplies Lean and every dependency.
@@ -24,6 +24,8 @@ from . import _toml
 from .errors import ProjectError, UsageError
 
 _EXCLUDED = {".git", ".lake", ".env", ".ssh", ".aws", ".venv", "node_modules", "vendor"}
+# Lake's configuration files, in the order it selects them: the first present is read.
+LAKEFILES = ("lakefile.lean", "lakefile.toml")
 # Package fields that record how a dependency was requested rather than which
 # sources were locked: they never change the dependency's identity.
 _PROVENANCE_FIELDS = frozenset({"inputRev", "inherited"})
@@ -44,6 +46,23 @@ LEAN_OPTION_NAMES = frozenset(
     }
 )
 LEAN_OPTION_PREFIXES = ("pp.", "linter.", "backward.")
+# Module roots the service reserves for Lean and the libraries environments build.
+RESERVED_MODULE_ROOTS = frozenset(
+    {
+        "Init",
+        "Lean",
+        "Lake",
+        "Std",
+        "Mathlib",
+        "Aesop",
+        "Batteries",
+        "Qq",
+        "ProofWidgets",
+        "ImportGraph",
+        "LeanSearchClient",
+        "Plausible",
+    }
+)
 # One literal `LeanOption`, such as ⟨`maxSynthPendingDepth, .ofNat 3⟩. A string value
 # is the placeholder `_lean_skeleton` leaves for a string literal.
 _LAKEFILE_OPTION = re.compile(
@@ -54,7 +73,7 @@ _LAKEFILE_TARGET = re.compile(r"(?:@\[[^\]]*\]\s*)*(package|lean_lib|lean_exe)\b
 # A definition without parameters, whose name a field can refer to.
 _LAKEFILE_DEFINITION = re.compile(
     r"(?:@\[[^\]]*\]\s*)*(?:(?:private|protected|noncomputable)\s+)*(?:abbrev|def)\s+"
-    r"([A-Za-z_][A-Za-z0-9_']*)\s*(?::[^\n]*?)?:=(.*)",
+    r"([A-Za-z_][A-Za-z0-9_']*)\s*(?::([^\n]*?))?:=(.*)",
     re.DOTALL,
 )
 _LAKEFILE_FIELD = re.compile(
@@ -240,15 +259,17 @@ def _top_level_parts(expression: str, separator: str) -> list[str]:
 
 def _lean_option_list(
     expression: str,
-    definitions: Mapping[str, str],
+    definition: Callable[[str], tuple[bool, list[tuple[str, Any]] | None]],
     strings: Sequence[str],
-    seen: frozenset[str] = frozenset(),
 ) -> list[tuple[str, Any]] | None:
-    """The options an expression lists, or None if any part of it cannot be read."""
+    """The options an expression lists, or None if any part of it cannot be read.
+
+    ``definition(name)`` says whether ``name`` is a definition the expression can
+    use, and its options."""
     found: list[tuple[str, Any]] = []
     for part in (part.strip() for part in _top_level_parts(expression, "++")):
-        if part in definitions and part not in seen:
-            listed = _lean_option_list(definitions[part], definitions, strings, seen | {part})
+        known, listed = definition(part)
+        if known:
             if listed is None:
                 return None
             found += listed
@@ -262,7 +283,11 @@ def _lean_option_list(
                     found.append(
                         (
                             match[1],
-                            strings[int(value[1:-1])] if value[0] == '"' else json.loads(value),
+                            strings[int(value[1:-1])]
+                            if value[0] == '"'
+                            else value == "true"
+                            if value in {"true", "false"}
+                            else int(value),
                         )
                     )
         else:
@@ -274,13 +299,13 @@ def _lean_options(text: str) -> _LakefileOptions:
     """The options a Lean lakefile's package and targets set, read without running it.
 
     Only a narrow form is read: top-level `package`, `lean_lib` and `lean_exe` declarations
-    whose indented `leanOptions` fields are literal lists, `++` and in-file
-    definitions without parameters, and whose Lean arguments are literal strings
-    without `-D`. Anything else that could set an option, such as an unresolved
+    whose indented `leanOptions` fields are literal lists, `++` and earlier in-file
+    `Array LeanOption` definitions without parameters, and whose Lean arguments are
+    literal strings without `-D`. Anything else that could set an option, such as an unresolved
     or namespaced name, a computed argument or a declaration this reader does not
     find, makes the whole file unreadable: no option's value could then be certain.
     """
-    skeleton = _lean_skeleton(text)
+    skeleton = _lean_skeleton(text.replace("\r\n", "\n"))
     if skeleton is None:
         return [], [], False
     source, strings = skeleton
@@ -292,15 +317,43 @@ def _lean_options(text: str) -> _LakefileOptions:
             declarations[-1] += line
     named = [m for m in map(_LAKEFILE_DEFINITION.match, declarations) if m is not None]
     names = Counter(match[1] for match in named)
-    scoped = re.search(r"\b(?:namespace|section|open|export)\b", source) is not None
-    definitions = {} if scoped else {m[1]: m[2] for m in named if names[m[1]] == 1}
+    # Lake's own header opens only Lake's namespaces, where a unique local definition
+    # of the type a field takes is still the one Lean uses. Any other scope change
+    # could make a name mean something else.
+    unscoped = re.sub(r"^open Lake DSL[ \t]*$", "", source, flags=re.MULTILINE)
+    scoped = re.search(r"\b(?:namespace|section|open|export)\b", unscoped) is not None
+    # Each usable definition's declaration index and expression. One is read once,
+    # only when an option field uses it, as its options (None if unreadable); a name
+    # refers only to an earlier declaration, as in Lean.
+    written: dict[str, tuple[int, str]] = {}
+    read: dict[str, list[tuple[str, Any]] | None] = {}
+
+    def before(index: int) -> Callable[[str], tuple[bool, list[tuple[str, Any]] | None]]:
+        def definition(name: str) -> tuple[bool, list[tuple[str, Any]] | None]:
+            entry = written.get(name)
+            if entry is None or entry[0] >= index:
+                return False, None
+            if name not in read:
+                read[name] = _lean_option_list(entry[1], before(entry[0]), strings)
+            return True, read[name]
+
+        return definition
+
     package: list[tuple[str, Any]] = []
     libraries: list[list[tuple[str, Any]]] = []
     fields = targets = 0
     readable = True
-    for declaration in declarations:
+    for index, declaration in enumerate(declarations):
         target = _LAKEFILE_TARGET.match(declaration)
         if target is None:
+            definition = _LAKEFILE_DEFINITION.match(declaration)
+            if (
+                definition is not None
+                and not scoped
+                and names[definition[1]] == 1
+                and (definition[2] or "").strip() == "Array LeanOption"
+            ):
+                written[definition[1]] = index, definition[3].strip()
             continue
         targets += 1
         options: list[tuple[str, Any]] = []
@@ -325,7 +378,7 @@ def _lean_options(text: str) -> _LakefileOptions:
                     )
                 )
                 continue
-            listed = _lean_option_list(expression, definitions, strings)
+            listed = _lean_option_list(expression, before(index), strings)
             readable = readable and listed is not None
             options += listed or []
         if target[1] == "package":
@@ -356,7 +409,9 @@ def _supported_lean_option(name: str, value: Any) -> bool:
 
 
 def project_lean_options(root: str | Path) -> ProjectLeanOptions:
-    """The Lean options the project's lakefile sets, read without executing it.
+    """The Lean options the project's lakefile sets, read without executing it: the
+    lakefile Lake selects, never through a link. One that cannot be read sets
+    options this cannot see.
 
     Lake builds each library and executable with the package's options and then
     its own, the later value of an option winning. LeanWarp checks every file with
@@ -365,13 +420,18 @@ def project_lean_options(root: str | Path) -> ProjectLeanOptions:
     be read, none is applied: an unread override could change any of them.
     """
     project = Path(root)
-    text = _lakefile_text(project, "lakefile.toml")
-    if text is not None:
-        package, libraries, complete = _toml_options(text)
-    elif (text := _lakefile_text(project, "lakefile.lean")) is not None:
-        package, libraries, complete = _lean_options(text)
-    else:
+    name = next((name for name in LAKEFILES if os.path.lexists(project / name)), None)
+    if name is None:
         return ProjectLeanOptions({}, ())
+    text = _lakefile_text(project, name)
+    if text is None:
+        return ProjectLeanOptions({}, ("leanOptions",))
+    read = _toml_options if name == "lakefile.toml" else _lean_options
+    try:
+        package, libraries, complete = read(text)
+    except RecursionError:
+        # Definitions nested deeper than this reader follows.
+        return ProjectLeanOptions({}, ("leanOptions",))
     scopes = [dict(package + library) for library in libraries] or [dict(package)]
     named = set().union(*scopes)
     applied = {
@@ -453,8 +513,19 @@ def dependency_fingerprint(raw: bytes) -> str:
     return hashlib.sha256(canonical).hexdigest()
 
 
+def listed_toolchains(versions: Mapping[str, Any], *, require_mathlib: bool = False) -> list[str]:
+    """Served Lean toolchains, optionally only those with ready-built Mathlib."""
+    return sorted(
+        row["lean_toolchain"]
+        for row in versions.get("toolchains", [])
+        if isinstance(row, Mapping)
+        and isinstance(row.get("lean_toolchain"), str)
+        and (not require_mathlib or bool(row.get("public_mathlib_commits")))
+    )
+
+
 def newest_toolchain(toolchains: Sequence[str]) -> str | None:
-    """The newest stable Lean release among qualified toolchains, for plain files."""
+    """The newest stable Lean version among served toolchains, for plain files."""
     releases: list[tuple[tuple[int, int, int], str]] = []
     for toolchain in toolchains:
         match = re.fullmatch(
@@ -609,17 +680,22 @@ def _scan_upload(
 
 def _module_path_problem(relative: str) -> str | None:
     module_root = relative.split("/", 1)[0].removesuffix(".lean")
+    if module_root in RESERVED_MODULE_ROOTS:
+        return (
+            f"{relative} is under {module_root}, a module root reserved for Lean and its "
+            "libraries. Rename it, or exclude it in .leanwarpignore if it is not part of "
+            "the project"
+        )
     if (
         len(relative) <= 240
         and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(?:/[A-Za-z_][A-Za-z0-9_]*)*\.lean", relative)
         is not None
-        and module_root not in {"Init", "Lean", "Lake", "Std", "Mathlib"}
     ):
         return None
     return (
         f"{relative} is not an uploadable Lean module path: use ASCII letters, digits and "
-        "underscores, at most 240 characters, outside Init, Lean, Lake, Std and Mathlib. "
-        "Exclude it in .leanwarpignore if it is not part of the project"
+        "underscores, at most 240 characters. Exclude it in .leanwarpignore if it is not "
+        "part of the project"
     )
 
 

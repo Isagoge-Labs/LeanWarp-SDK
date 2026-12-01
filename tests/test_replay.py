@@ -82,18 +82,39 @@ def test_the_next_command_resends_the_saved_request_with_its_key(project, lost, 
     assert one.content == two.content
 
 
-def test_repeating_the_same_command_after_a_lost_response_pays_once(project):
+@pytest.mark.parametrize("lost", ["/operations", "/run"])
+def test_repeating_the_same_command_after_a_lost_response_pays_once(project, lost):
     root, service, session = project
     session.connect()
-    session.sync()
-    service.lose = "/operations"
+    if lost == "/operations":
+        session.sync()
+    service.lose = lost
+    # A tuple is sent, and saved, as a JSON list: the same request.
     with pytest.raises(LeanWarpTransportError):
-        session.submit("check", {"file": "Main.lean"})
+        session.submit("check_files", {"files": ("Main.lean",)})
     first = service.operation["operation_id"]
-    again = session.submit("check", {"file": "Main.lean"})
+    again = session.submit("check_files", {"files": ("Main.lean",)})
     assert again["operation_id"] == first
-    assert len(posts(service, "/operations")) == 2
+    assert len(posts(service, lost)) == 2
     assert journal(root)["operation_id"] == first
+    # The request is the payload as passed, even if the caller changes it while
+    # the previous operation is read.
+    payload = {"files": ["Main.lean"]}
+    read = session._previous_operation
+
+    def changing(state):
+        payload["files"].append("Other.lean")
+        return read(state)
+
+    session._previous_operation = changing
+    session.submit("check_files", payload)
+    assert json.loads(posts(service, "/operations")[-1].content)["payload"]["files"] == [
+        "Main.lean"
+    ]
+    # Python's `1 == True` is not JSON's: they are different requests.
+    saved = {"method": "submit", "arguments": {"kind": "check", "payload": {"limit": 1}}}
+    other = {"kind": "check", "payload": {"limit": True}}
+    assert not session_module._same_submission(saved, other)
 
 
 @pytest.mark.parametrize("lost", ["/operations", "/run"])

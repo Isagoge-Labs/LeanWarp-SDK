@@ -555,7 +555,7 @@ def test_doctor_checks_a_project_against_the_public_catalog_before_sign_in(
     assert not (tmp_path / ".leanwarp").exists()
     (tmp_path / "lean-toolchain").write_text("leanprover/lean4:v4.99.0\n")
     assert cli.main(["--project", str(tmp_path), "doctor"]) == 1
-    assert "does not support" in json.loads(capsys.readouterr().out)["message"]
+    assert "does not serve" in json.loads(capsys.readouterr().out)["message"]
 
 
 def _batch(status: str, entries: list[str]) -> dict[str, Any]:
@@ -1186,7 +1186,7 @@ def test_mcp_connect_returns_while_the_build_goes_on_answering(tmp_path, monkeyp
             first, second, _ = await asyncio.gather(call("connect"), call("connect"), ready_soon())
             outcomes = sorted([first, second], key=lambda item: "workspace_id" not in item)
             assert outcomes[0]["workspace_id"] == "w"
-            assert outcomes[1]["state"] == "reported"
+            assert outcomes[1]["state"] == "reported" and "doctor" in outcomes[1]["message"]
 
         asyncio.run(exercise())
     assert service.workspace_count == 1

@@ -234,6 +234,8 @@ def test_upload_plan_lists_files_and_every_problem(tmp_path: Path) -> None:
     (tmp_path / "Ignored.lean").write_text("-- ignored\n")
     (tmp_path / "Bad-Name.lean").write_text("-- bad\n")
     (tmp_path / "Latin1.lean").write_bytes(b"-- caf\xe9\n")
+    (tmp_path / "Batteries").mkdir()
+    (tmp_path / "Batteries" / "Demo.lean").write_text("-- reserved\n")
     (tmp_path / ".leanwarpignore").write_text("Ignored.lean\n")
 
     plan = plan_upload(tmp_path).public()
@@ -244,9 +246,10 @@ def test_upload_plan_lists_files_and_every_problem(tmp_path: Path) -> None:
     assert plan["limits"] == {"files": 256, "bytes": 1024 * 1024}
     assert plan["ignored_lean_files"] == 1
     assert plan["ignore_files"] == [".leanwarpignore"]
-    assert len(plan["problems"]) == 2
+    assert len(plan["problems"]) == 3
     assert plan["problems"][0].startswith("Bad-Name.lean is not an uploadable Lean module path")
     assert plan["problems"][1] == "Latin1.lean is not UTF-8 text"
+    assert plan["problems"][2].startswith("Batteries/Demo.lean is under Batteries, a module root")
 
 
 def test_too_many_files_points_to_the_preview_and_the_ignore_file(tmp_path: Path) -> None:
@@ -385,7 +388,8 @@ def test_reads_literal_options_from_a_lean_lakefile(tmp_path):
     options = _options(
         tmp_path,
         "lakefile.lean",
-        "abbrev opts := #[\n  ⟨`pp.unicode.fun, true⟩,\n  ⟨`autoImplicit, false⟩,\n"
+        "abbrev opts : Array LeanOption := #[\n  ⟨`pp.unicode.fun, true⟩,\n"
+        "  ⟨`autoImplicit, false⟩,\n"
         "  ⟨`maxSynthPendingDepth, .ofNat 3⟩,\n  ⟨`debug.skipKernelTC, true⟩]\n"
         "package p where\n  leanOptions := opts\n",
     )
@@ -395,6 +399,17 @@ def test_reads_literal_options_from_a_lean_lakefile(tmp_path):
         "maxSynthPendingDepth": 3,
     }
     assert options.ignored == ("debug.skipKernelTC",)
+
+
+def test_reads_the_lakefile_lake_selects_when_both_exist(tmp_path):
+    (tmp_path / "lakefile.toml").write_text('name = "p"\nleanOptions = { autoImplicit = true }\n')
+    options = _options(
+        tmp_path, "lakefile.lean", "package p where\n  leanOptions := #[⟨`autoImplicit, false⟩]\n"
+    )
+    assert options.applied == {"autoImplicit": False} and options.ignored == ()
+    # An active lakefile the SDK cannot read never falls back to the inactive one.
+    (tmp_path / "lakefile.lean").write_bytes(b"\xff")
+    assert project_lean_options(tmp_path) == ProjectLeanOptions({}, ("leanOptions",))
 
 
 def test_reports_lean_options_it_cannot_read(tmp_path):
@@ -469,17 +484,22 @@ def test_reads_the_array_forms_lake_accepts(tmp_path, form):
     assert options.applied == {"maxRecDepth": 9} and options.ignored == ()
 
 
-def test_a_lean_lakefile_reads_only_the_options_its_targets_set(tmp_path):
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_a_lean_lakefile_reads_only_the_options_its_targets_set(tmp_path, newline):
     options = _options(
         tmp_path,
         "lakefile.lean",
-        "-- ⟨`autoImplicit, true⟩ is how Lean defaults\n"
-        "/- An older setting: #[⟨`maxRecDepth, 1⟩] /- nested -/ -/\n"
-        "abbrev unused : Array LeanOption := #[⟨`pp.all, true⟩]\n"
-        "abbrev shared := #[⟨`autoImplicit, false⟩, -- trailing note\n"
-        "  ⟨`maxSynthPendingDepth, (.ofNat 3)⟩]\n"
-        "package p where\n  leanOptions := shared\n"
-        "@[default_target]\nlean_lib P where\n  roots := #[`P]\n",
+        (
+            "import Lake\nopen Lake DSL\n\n"
+            "-- ⟨`autoImplicit, true⟩ is how Lean defaults\n"
+            "/- An older setting: #[⟨`maxRecDepth, 1⟩] /- nested -/ -/\n"
+            # Never used, so never read: Lean takes 001 as 1, JSON refuses it.
+            "abbrev unused : Array LeanOption := #[⟨`maxRecDepth, .ofNat 001⟩]\n"
+            "abbrev shared : Array LeanOption := #[⟨`autoImplicit, false⟩, -- trailing note\n"
+            "  ⟨`maxSynthPendingDepth, (.ofNat 3)⟩]\n"
+            "package p where\n  leanOptions := shared\n"
+            "@[default_target]\nlean_lib P where\n  roots := #[`P]\n"
+        ).replace("\n", newline),
     )
     assert options.applied == {"autoImplicit": False, "maxSynthPendingDepth": 3}
     assert options.ignored == ()
@@ -489,8 +509,8 @@ def test_a_lean_lakefile_reports_options_it_must_run_code_to_read(tmp_path):
     options = _options(
         tmp_path,
         "lakefile.lean",
-        "abbrev linters := #[⟨`linter.style.header, true⟩]\n"
-        "abbrev opts := #[⟨`autoImplicit, false⟩] ++\n"
+        "abbrev linters : Array LeanOption := #[⟨`linter.style.header, true⟩]\n"
+        "abbrev opts : Array LeanOption := #[⟨`autoImplicit, false⟩] ++\n"
         "  linters.map fun s ↦ { s with name := `weak ++ s.name }\n"
         "package p\nlean_lib P where\n  leanOptions := opts\n",
     )
@@ -518,9 +538,27 @@ UNREADABLE_LAKEFILES = {
         "lean_lib P where\n  leanOptions := (#[⟨`autoImplicit, true⟩] : Array LeanOption).map id\n"
     ),
     "namespaced definitions": (
-        "abbrev opts := #[⟨`autoImplicit, false⟩]\n"
-        "namespace Internal\nabbrev opts := #[⟨`autoImplicit, true⟩]\nend Internal\n"
+        "abbrev opts : Array LeanOption := #[⟨`autoImplicit, false⟩]\n"
+        "namespace Internal\nabbrev opts : Array LeanOption := #[⟨`autoImplicit, true⟩]\n"
+        "end Internal\npackage p where\n  leanOptions := opts\n"
+    ),
+    "another open": (
+        "import Lake\nopen Lake DSL\nopen Internal\n"
+        "abbrev opts : Array LeanOption := #[⟨`autoImplicit, false⟩]\n"
         "package p where\n  leanOptions := opts\n"
+    ),
+    "a later definition": (
+        "import Lake\nopen Lake DSL\npackage p where\n  leanOptions := opts\n"
+        "abbrev opts : Array LeanOption := #[⟨`autoImplicit, false⟩]\n"
+    ),
+    # Lean reads a name only from an earlier declaration.
+    "a definition naming a later one": (
+        "import Lake\nopen Lake DSL\nabbrev a : Array LeanOption := b\n"
+        "abbrev b : Array LeanOption := #[⟨`autoImplicit, false⟩]\npackage p where\n"
+        "  leanOptions := a\n"
+    ),
+    "an untyped definition": (
+        "abbrev opts := #[⟨`autoImplicit, false⟩]\npackage p where\n  leanOptions := opts\n"
     ),
     "a -D argument": (
         "package p where\n  leanOptions := #[⟨`autoImplicit, false⟩]\n"

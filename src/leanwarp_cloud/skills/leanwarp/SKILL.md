@@ -1,6 +1,6 @@
 ---
 name: leanwarp
-description: Check and formally verify Lean 4 proofs on hosted Lean workers, with Mathlib ready or a Lake project's own pinned libraries, private GitHub dependencies included. Use it for any Lean 4 work, with or without Mathlib - compiling files, reading goals, trying tactics, closing sorrys and verifying that a proof proves an exact statement. Warm workers reuse loaded imports and prior work, without requiring a local Lean installation. Check many proofs in one operation, or a whole dataset from Python, for proof search, evaluation and RL rollouts. Includes setup - install, sign in and connect.
+description: Check and formally verify Lean 4 proofs on hosted Lean workers, on the Lean 4 versions LeanWarp serves, stable versions and release candidates, with Mathlib ready or a Lake project's own pinned libraries, private GitHub dependencies included. Use it for any Lean 4 work, with or without Mathlib - compiling files, reading goals, trying tactics, closing sorrys and verifying that a proof proves an exact statement. Warm workers reuse loaded imports and prior work, without requiring a local Lean installation. Check many proofs in one operation, or a whole dataset from Python, for proof search, evaluation and RL rollouts. Includes setup - install, sign in and connect.
 ---
 
 # LeanWarp
@@ -12,9 +12,10 @@ without installing Lean. Use it whenever you work on Lean 4 proofs:
   user asked for, checked by Lean's kernel.
 - Faster proving: Mathlib stays loaded on a warm worker, and a draft check
   redoes only the part of the file you changed.
-- The user's own project: a Lake project runs against the exact libraries it
-  pins (Mathlib, other packages, private GitHub repositories), built once on
-  LeanWarp. Plain `.lean` files run on a ready-built Mathlib.
+- The user's own project: a Lake project on any Lean version LeanWarp serves
+  runs against the exact libraries it pins (Mathlib, other packages, private GitHub repositories), built once on
+  LeanWarp. Plain `.lean` files run on a ready-built Mathlib, or on core Lean
+  alone.
 - Many attempts at once: check up to 64 files, or verify up to 64 proofs, in
   one operation, for proof search, evaluation or RL rollouts.
 
@@ -23,7 +24,7 @@ as workspace sources; the environment supplies Lean and every dependency.
 
 ## Set up
 
-New connections require SDK 0.2.10 or later. Check `leanwarp --version` before connecting. If the package index only offers an older version, wait for 0.2.10.
+New connections require SDK 0.2.10 or later; `--no-mathlib` and `--library` require 0.2.11. Check `leanwarp --version` before connecting, and run `leanwarp update` if it is older.
 
 Skip any step that is already done.
 
@@ -67,10 +68,27 @@ Skip any step that is already done.
    `lake update`), then run `leanwarp connect --retry`. Never edit the project's
    `lean-toolchain` or `lake-manifest.json` to make it match anything.
 
+   `unsupported_toolchain` means LeanWarp doesn't serve the project's Lean
+   version: `leanwarp versions` lists the ones it serves, stable versions and
+   release candidates, and no nightlies. Tell the user; never change
+   the project's toolchain to fit.
+
+   Plain `.lean` files outside a Lake project connect to Mathlib by default.
+   When the work needs only core Lean (`Init`, `Std`, `Lean`), connect with
+   `leanwarp connect --no-mathlib` (MCP `connect` with `mathlib: false`): the
+   workspace starts faster and builds nothing. LeanWarp never infers this from
+   imports; in a core-only workspace `import Mathlib` fails with `unknown
+   module prefix 'Mathlib'`. If the work needs some libraries but not Mathlib,
+   make it a Lake project that requires only those; `--no-mathlib` is refused
+   on a Lake project. The choice is part of the workspace's environment: to
+   switch, run `leanwarp stop`, `leanwarp disconnect`, then `leanwarp connect`
+   with or without `--no-mathlib`. Results from one environment are not reused
+   in the other, so check and verify again after switching.
+
    The CLI `connect` waits up to four hours for a build. If your shell stops
    long commands, pass `--timeout SECONDS` below that limit. Exit code `3` with
-   `connect_timeout` means only the wait ended: run `leanwarp connect` again,
-   with the project unchanged: it starts the build or rejoins one under way,
+   `connect_timeout` means only the wait ended: run the same `leanwarp connect`
+   again with the same options (`--no-mathlib`, `--library`), with the project unchanged: it starts the build or rejoins one under way,
    and answers any files it asked for. Never run `leanwarp wait` for it. If the build then fails with
    `input_unanswered`, run `leanwarp connect --retry`.
 
@@ -79,8 +97,22 @@ Skip any step that is already done.
    in the LeanWarp dashboard, under Private repositories, with a GitHub account
    that administers the repository. Then run `leanwarp connect --retry` (MCP
    `connect(retry=True)`).
+   `environment_reconnect_required` means the workspace's environment was built
+   for an earlier LeanWarp release. Its files and results are kept. Tell the
+   user it needs one new environment build, charged from prepaid credit like any
+   other. Run `leanwarp stop`, then `leanwarp disconnect`, then `leanwarp connect`
+   with the original connection options, including any `--library` selections or
+   `--no-mathlib`. Continue in the new workspace.
    `private_host_unsupported` means a private dependency is hosted somewhere
    other than GitHub; tell the user, since LeanWarp reaches only GitHub.
+
+   A check refused because a module is in a dependency's library the
+   environment does not build names that library: connect with it, as
+   `leanwarp connect --library package/Target` (MCP `connect(libraries=[...])`).
+   That makes a new environment, so on a connected project first run `leanwarp
+   stop` and `leanwarp disconnect`. A lakefile that reads files of the project
+   itself builds and loads; a workspace file at a path it read is refused with
+   `sealed_configuration_path`.
 
 If the user gives a budget, set it when first connecting: `leanwarp connect
 --max-spend 2` caps that workspace at $2, including reserved credit. MCP takes
@@ -227,7 +259,8 @@ leanwarp verify-batch proofs.jsonl
 `check-files` checks up to 64 project files in one operation, strictly by
 default; `success` is true only if every file passed. `verify-batch` checks up
 to 64 proofs without uploading them as files, one `{"custom_id": ..., "proof":
-...}` per line; they may import Mathlib but not the project's own modules.
+...}` per line; they may import the environment's packages, such as
+Mathlib, but not the project's own modules.
 Without a target, an entry's `ok` only means it compiles soundly, not that it
 proves what was meant. Add `"target": {"context": "import Mathlib",
 "statement": "...", "declaration": "..."}` to check it against a statement, as
@@ -298,10 +331,13 @@ is `blocking`, `worked_around` or `minor` (the default).
 ## Recover and stop
 
 - A lost response, `transport_error` or another error with `retryable: true`:
-  run the same command again (after `retry_after` seconds, if given). Each
-  command first resends any request whose response was lost, with the same key,
-  so nothing runs twice; the same operation again returns the one already
-  started. `leanwarp recover` resends it on its own.
+  for a request saved days ago, or an upload with its operation that answered
+  `revision_conflict`, first look for its result with `leanwarp export` (MCP
+  `history`), since it may have run. Otherwise run the same command again (after
+  `retry_after` seconds, if given). Each command first resends any request whose
+  response was lost, with the same key, so nothing runs twice while its replay
+  record lasts; the same operation again returns the one already started.
+  `leanwarp recover` resends it on its own.
 - `project_busy`: another LeanWarp command is using the project; run yours
   again once it finishes.
 - Credit or spending-cap failures: tell the user; they add credit or raise the

@@ -48,7 +48,7 @@ from .errors import (
     ProjectError,
     UsageError,
 )
-from .project import newest_toolchain
+from .project import listed_toolchains, newest_toolchain
 from .transport import DeadlineTransport
 from .updates import record as record_releases
 
@@ -444,11 +444,11 @@ class LeanWarpCloud:
         return self._owner
 
     def versions(self) -> dict[str, Any]:
-        """Qualified Lean toolchains under `toolchains`."""
+        """The Lean versions LeanWarp serves, under `toolchains`."""
         return self._request("GET", "versions")
 
     def resources(self) -> dict[str, Any]:
-        """Raw release billing catalog for wire integrations; starts no compute."""
+        """Worker prices and billing terms, as the API returns them; starts no compute."""
         return self._request("GET", "resources")
 
     def upload_project_inputs(
@@ -700,14 +700,23 @@ class LeanWarpCloud:
         poll_seconds: float = 5,
         progress: Callable[[Mapping[str, Any]], None] | None = None,
         retry: bool = False,
+        mathlib: bool = True,
+        libraries: Sequence[str] = (),
     ) -> dict[str, Any]:
         """The ready environment for the project at ``root``, waiting while it builds.
 
         Its toolchain, lakefile, lockfile and path dependencies define it; LeanWarp
-        fetches pinned Git dependencies and builds it once. Raises
-        ``EnvironmentBuildError`` with the logical file or package if it fails; with
-        ``retry``, a failed or cancelled build is retried once first.
+        fetches pinned Git dependencies and builds it once. Each dependency's default
+        libraries are built, and each of ``libraries`` (`package/Target`, such as
+        `mathlib/Archive`) beside them. Plain files use Mathlib by default or core Lean with
+        ``mathlib=False``. Raises ``EnvironmentBuildError`` with the
+        logical file or package if it fails; with ``retry``, a failed or cancelled
+        build is retried once first.
         """
+        default = functools.cache(functools.partial(self._default_toolchain, mathlib=mathlib))
+        read = functools.partial(
+            project_inputs, libraries=libraries, mathlib=mathlib, default_toolchain=default
+        )
         # One deadline, one restart budget and one record of what each build read
         # for the whole exchange: submission, waiting, replay, a retry and the final
         # check alike, every resend included.
@@ -715,7 +724,7 @@ class LeanWarpCloud:
         bound = _CONNECT_DEADLINE.set(min(exchange.deadline, _CONNECT_DEADLINE.get()))
         try:
             try:
-                return self._connect(root, exchange, poll_seconds)
+                return self._connect(root, exchange, poll_seconds, read)
             except EnvironmentBuildError as error:
                 failed = error.environment
                 if (
@@ -733,28 +742,28 @@ class LeanWarpCloud:
                     exchange.restore = True
                     # A stored copy of an input was lost: every input is offered
                     # again, and the service asks for those it no longer holds.
-                    current = project_inputs(root, default_toolchain=self._default_toolchain)
+                    current = read(root)
                     if current.digest != failed.get("inputs_sha256"):
                         # The project changed since: its own environment, not a retry.
-                        return self._connect(root, exchange, poll_seconds)
+                        return self._connect(root, exchange, poll_seconds, read)
                     self.upload_project_inputs(current, before=exchange.check)
-                    if project_inputs(root, default_toolchain=self._default_toolchain).digest != (
-                        current.digest
-                    ):
-                        return self._connect(root, exchange, poll_seconds)
+                    if read(root).digest != current.digest:
+                        return self._connect(root, exchange, poll_seconds, read)
                     exchange.check()
                 self.retry_environment(str(failed["environment_id"]), str(failed["attempt_id"]))
-                return self._connect(root, exchange, poll_seconds)
+                return self._connect(root, exchange, poll_seconds, read)
         finally:
             _CONNECT_DEADLINE.reset(bound)
 
     def _connect(
-        self, root: str | Path, exchange: _Exchange, poll_seconds: float
+        self,
+        root: str | Path,
+        exchange: _Exchange,
+        poll_seconds: float,
+        read: Callable[..., ProjectInputs],
     ) -> dict[str, Any]:
-        # One lookup per connect: the final check asks nothing new.
-        toolchain = functools.cache(self._default_toolchain)
         while True:
-            inputs = project_inputs(root, default_toolchain=toolchain)
+            inputs = read(root)
             environment, answered = self._submit(inputs, root, exchange)
             environment, answered = self._attach(
                 environment, answered, inputs, root, exchange, poll_seconds
@@ -762,7 +771,7 @@ class LeanWarpCloud:
             # Attached only if the project still is what was keyed and answered: a
             # file answered from its commit holds while that commit does; any other
             # answered file must still be as it was read.
-            if project_inputs(root, default_toolchain=toolchain).digest != inputs.digest:
+            if read(root).digest != inputs.digest:
                 exchange.restart()
                 continue
             exchange.changed(root, answered)
@@ -820,11 +829,13 @@ class LeanWarpCloud:
             environment, answered = self._submit(inputs, root, exchange)
 
     def toolchain_environment(self, lean_toolchain: str | None = None) -> dict[str, Any]:
-        """The ready environment plain Lean files run in: the toolchain's public
-        Mathlib, by default on the newest supported Lean."""
+        """The ready environment plain Lean files run in: the toolchain's ready-built
+        Mathlib, by default on the newest served stable Lean version that has one."""
         chosen = lean_toolchain or self._default_toolchain()
         if chosen is None:
-            raise LeanWarpCloudError(503, "unsupported_toolchain", "no toolchain is supported")
+            raise LeanWarpCloudError(
+                503, "unsupported_toolchain", "no served stable Lean version has Mathlib ready"
+            )
         environment = self.submit_environment(
             ProjectInputs(request={"lean_toolchain": chosen}, blobs={})
         )
@@ -832,14 +843,9 @@ class LeanWarpCloud:
             raise EnvironmentBuildError(environment)
         return environment
 
-    def _default_toolchain(self) -> str | None:
-        """The newest qualified stable toolchain, for plain Lean files."""
-        versions = [
-            item.get("lean_toolchain")
-            for item in self.versions().get("toolchains", [])
-            if isinstance(item, dict)
-        ]
-        return newest_toolchain([item for item in versions if isinstance(item, str)])
+    def _default_toolchain(self, *, mathlib: bool = True) -> str | None:
+        """The newest served stable Lean version, for plain Lean files."""
+        return newest_toolchain(listed_toolchains(self.versions(), require_mathlib=mathlib))
 
     def create_workspace_for_project(
         self,
@@ -849,10 +855,11 @@ class LeanWarpCloud:
         max_resource_profile: str | None = None,
         max_spend_microusd: int | None = None,
         idempotency_key: str | None = None,
+        libraries: Sequence[str] = (),
     ) -> dict[str, Any]:
         """Create a workspace in the project's own environment, waiting for it."""
         validate_spending_cap(max_spend_microusd)
-        environment = self.connect_environment(root)
+        environment = self.connect_environment(root, libraries=libraries)
         return self.create_workspace(
             str(environment["environment_id"]),
             resource_profile=resource_profile,

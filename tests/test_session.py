@@ -65,7 +65,14 @@ class Service:
         if path.endswith("/resources"):
             return httpx.Response(200, json={"resources": [{"name": "standard"}]})
         if path.endswith("/versions"):
-            return httpx.Response(200, json={"toolchains": [{"lean_toolchain": TOOLCHAIN}]})
+            return httpx.Response(
+                200,
+                json={
+                    "toolchains": [
+                        {"lean_toolchain": TOOLCHAIN, "public_mathlib_commits": ["a" * 40]}
+                    ]
+                },
+            )
         if path.endswith("/environment-uploads"):
             blobs = json.loads(request.content)["blobs"]
             return httpx.Response(
@@ -1380,15 +1387,21 @@ def test_prune_deletes_only_the_list_that_was_confirmed(account):
     assert "Local.lean" in service.sources
 
 
-def test_a_prune_token_is_refused_once_the_list_has_changed(account):
+def test_a_prune_waits_for_a_reconcile_once_the_workspace_moved_ahead(account):
     _, service, session = account
     session.connect(workspace_id="w")
     token = session.prune()["confirm"]
     service.sources["Added.lean"] = "def added := 1"
     service.revision += 1
-    with pytest.raises(SessionError, match="changed since that list"):
-        session.prune(token)
+    # Neither the earlier token nor a new preview can delete at a stale revision.
+    for confirm in (token, None):
+        with pytest.raises(SessionError, match="run `leanwarp reconcile`, then `leanwarp prune`"):
+            session.prune(confirm)
     assert "Old.lean" in service.sources
+    session.reconcile()
+    preview = session.prune()
+    assert preview["revision"] == service.revision
+    assert session.prune(preview["confirm"])["status"] == "pruned"
 
 
 def test_prune_never_lists_a_tracked_file_removed_locally(project):

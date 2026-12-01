@@ -7,7 +7,7 @@ import threading
 from collections.abc import Awaitable, Callable
 from functools import partial, wraps
 from importlib.resources import files
-from typing import Annotated, Any, Literal, ParamSpec, cast, get_args
+from typing import Annotated, Any, Literal, ParamSpec, TypeVar, cast, get_args
 
 from pydantic import Field
 
@@ -41,8 +41,24 @@ DEFAULT_WAIT_SECONDS = 20.0
 # How long one `connect` call waits on a build before reporting it as building.
 CONNECT_WAIT_SECONDS = MAX_INLINE_WAIT_SECONDS
 P = ParamSpec("P")
+T = TypeVar("T")
 #: How much of an operation a tool returns: the verdict and a shortened result, or all.
 Detail = Literal["compact", "full"]
+
+
+async def _in_thread(function: Callable[[], T]) -> T:  # noqa: UP047 - as _safe_tool
+    """Run blocking client work off the connection's event loop.
+
+    A cancelled call's thread still finishes, since it may own a journaled write.
+    Its outcome is then dropped for the cancellation: MCP answers a cancelled
+    request itself, and a second answer would close the connection.
+    """
+    import anyio
+
+    try:
+        return await anyio.to_thread.run_sync(function)
+    finally:
+        await anyio.lowlevel.checkpoint_if_cancelled()
 
 
 def _safe_tool(  # noqa: UP047 - PEP 695 needs Python 3.12; the SDK supports 3.10
@@ -50,7 +66,6 @@ def _safe_tool(  # noqa: UP047 - PEP 695 needs Python 3.12; the SDK supports 3.1
 ) -> Callable[P, Awaitable[dict[str, Any]]]:
     @wraps(function)
     async def call(*args: P.args, **kwargs: P.kwargs) -> dict[str, Any]:
-        import anyio
         from mcp.server.fastmcp.exceptions import ToolError
 
         try:
@@ -58,7 +73,7 @@ def _safe_tool(  # noqa: UP047 - PEP 695 needs Python 3.12; the SDK supports 3.1
                 return noted(await function(*args, **kwargs))
             # HTTP polling must not block the MCP connection's event loop.
             blocking = cast(Callable[P, dict[str, Any]], function)
-            return noted(await anyio.to_thread.run_sync(partial(blocking, *args, **kwargs)))
+            return noted(await _in_thread(partial(blocking, *args, **kwargs)))
         except OperationTimeout as error:
             raise ToolError(
                 f"still_running: operation {error.operation_id} is still running; call wait again"
@@ -73,7 +88,10 @@ def _safe_tool(  # noqa: UP047 - PEP 695 needs Python 3.12; the SDK supports 3.1
             raise ToolError("the request could not be prepared") from None
         except Exception:
             # Never forward HTTP exception representations, key material or source.
-            raise ToolError("unexpected client error; preserve the journal for recovery") from None
+            raise ToolError(
+                "unexpected client error; keep the project's .leanwarp folder as it is "
+                "and call recover"
+            ) from None
 
     return call
 
@@ -168,7 +186,11 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
                         "arguments to follow it, then again with these once it has finished"
                     )
                 return running
-            effective = {**arguments, "retry": bool(arguments["retry"])}
+            effective = {
+                **arguments,
+                "retry": bool(arguments["retry"]),
+                "mathlib": arguments["mathlib"] is not False,
+            }
             job: dict[str, Any] = {"arguments": effective}
 
             def run() -> None:
@@ -283,12 +305,19 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
         max_spend_microusd: Annotated[int, Field(strict=True, ge=0, le=10**12)] | None = None,
         workspace_id: str | None = None,
         retry: bool | None = None,
+        mathlib: bool | None = None,
+        libraries: list[str] | None = None,
     ) -> dict[str, Any]:
         """Connect this project. A new environment build uses prepaid credit.
 
         The project's toolchain, lakefile, lockfile and path dependencies define its
         environment; LeanWarp builds it once and this waits up to 40 seconds. Pass
-        retry after fixing what made a build fail.
+        retry after fixing what made a build fail. Each dependency's default
+        libraries are built; pass libraries (each package/Target, such as
+        mathlib/Archive) to build others too, as a check refusing an import names.
+        Plain files run with Mathlib; pass mathlib false for core Lean alone, which
+        starts faster and builds nothing. Changing it later means stop, disconnect
+        and connect again.
         Optionally cap workspace spending in microdollars ($1 = 1000000), excluding the build.
         Omit the cap to keep an existing connection's cap. A different supplied
         cap is rejected; change an existing cap in the account dashboard.
@@ -302,7 +331,14 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
         # The limit runs from this call's start, whatever starting the job takes.
         deadline = anyio.current_time() + CONNECT_WAIT_SECONDS
         job = joined(
-            {"max_spend_microusd": max_spend_microusd, "workspace_id": workspace_id, "retry": retry}
+            {
+                "max_spend_microusd": max_spend_microusd,
+                "workspace_id": workspace_id,
+                "retry": retry,
+                "mathlib": mathlib,
+                # As the journal keeps it: the same libraries in any order are one selection.
+                "libraries": None if libraries is None else sorted(set(libraries)),
+            }
         )
         # On the event loop, timed from this call's start and holding no worker
         # thread; a caller that stops waiting claims nothing, only one that resumes
@@ -318,8 +354,9 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
             if job.get("claimed"):
                 return {
                     "state": "reported",
-                    "message": "another call reported this connect's outcome; call connect "
-                    "again to see this project's connection",
+                    # doctor reads the connection without choosing an environment.
+                    "message": "another call reported this connect's outcome; call doctor "
+                    "to see this project's connection",
                 }
             job["claimed"] = True
             if jobs and jobs[0] is job:
@@ -734,12 +771,16 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
 
         Refuses if the file changed since the result was computed. If the upload
         response was lost, retry apply. For revision_conflict, inspect the local file,
-        run reconcile, review the changes, then sync. Run check or verify_target
-        afterwards to confirm the proof.
+        run reconcile, review the changes, then run any operation (it uploads first).
+        Run check or verify_target afterwards to confirm the proof.
         """
         return session().apply()
 
-    @server.tool(annotations=read)
+    # Without an operation_id it first resends a saved request, which can delete
+    # workspace files, so clients should treat it as they treat apply.
+    @server.tool(
+        annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True)
+    )
     @_safe_tool
     def wait(
         timeout: float = 30, operation_id: str | None = None, detail: Detail = "compact"
@@ -747,6 +788,9 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
         """Wait up to timeout seconds (at most 40) for an operation: the latest, or operation_id.
 
         If it is still running, success is null: call wait again with its operation_id.
+        With operation_id, wait only reads that operation. Without it, wait first
+        resends a saved request whose response was lost, which can upload source
+        changes, including deletions, and start the operation it carried.
         """
         if isinstance(timeout, bool) or not 0 < timeout <= MAX_INLINE_WAIT_SECONDS:
             raise WaitError(
@@ -831,8 +875,6 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
         between steps, then continue the task. Free; starts no compute. If recorded
         is false, carry on without retrying.
         """
-        import anyio
-
         if not isinstance(summary, str) or not summary.strip():
             return {"recorded": False, "reason": "a one-line summary is required"}
         # A list or object is unhashable, so check the type before membership.
@@ -845,7 +887,7 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
         )
         try:
             return noted(
-                await anyio.to_thread.run_sync(
+                await _in_thread(
                     partial(
                         session().feedback,
                         report_kind,

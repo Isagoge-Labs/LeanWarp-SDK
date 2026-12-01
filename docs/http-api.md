@@ -17,9 +17,11 @@ Authorization: Bearer lw_live_…
 1. `POST /environments` with your project's inputs finds or builds its
    environment: `lean_toolchain` (the text of `lean-toolchain`), `lakefile`
    (`name` and the SHA-256 of its bytes), `manifest` (the text of
-   `lake-manifest.json`), optional `package_overrides` and, per path dependency,
-   `path_trees` (its `dir` and the SHA-256 of its canonical file listing). Plain
-   Lean files send only `lean_toolchain`. A `409 upload_required` asks for the
+   `lake-manifest.json`), optional `package_overrides`, per path dependency
+   `path_trees` (its `dir` and the SHA-256 of its canonical file listing), and
+   optional `libraries`: dependencies' libraries to build beside their default
+   ones, each `package/Target` (`unknown_library` if Lake finds no such library).
+   Plain Lean files send `lean_toolchain`, with optional `"mathlib": false` for core Lean alone. A `409 upload_required` asks for the
    named files first: `POST /environment-uploads` with `{"blobs": {sha256:
    size}}` lists the ones missing, and `PUT
    /environment-uploads/{upload_id}/blobs/{sha256}` sends each. The reply is `200`
@@ -36,7 +38,8 @@ Authorization: Bearer lw_live_…
    revision `0` in a ready environment. No worker (the server that runs Lean)
    starts.
 3. `PUT /workspaces/{workspace_id}/files` uploads `.lean` files and returns the
-   new `revision`.
+   new `revision`. A file at a path the environment's lakefile read in the
+   project (or found absent) is refused with `409 sealed_configuration_path`.
 4. `POST /workspaces/{workspace_id}/operations` submits an operation against
    that revision. It returns `202 Accepted` with an `operation_id`.
 5. `GET /operations/{operation_id}?wait_seconds=20` until `state` is
@@ -52,7 +55,9 @@ files to upload or delete (`files`, `delete_paths`) with the operation (`kind`,
 does not count against it (see below). It returns the new `revision` and the
 `operation`. Add `?wait_seconds=20` to hold it until the operation ends. One
 `Idempotency-Key` covers the upload and the operation; resending replays
-whichever already happened. Use a new key for each different
+whichever already happened. The upload's record can leave history before the
+operation's, so a late resend can answer `revision_conflict` although the
+operation ran: look for it in `GET /workspaces/{workspace_id}/operations` first. Use a new key for each different
 request: the upload commits first, so files sent under a key already used for
 another operation are committed before that conflict is reported. After a
 rejected request, `GET /workspaces/{workspace_id}/files` shows whether the upload
@@ -97,7 +102,7 @@ axioms. Send `"strict": false` for a faster draft check while editing.
 | `GET` | `/operations?ids=A,B,…` | read | Up to 100 operations at once. `&wait_seconds=N` returns as soon as any of them ends, waiting up to 20 seconds. See [Waiting on many operations](#waiting-on-many-operations). |
 | `POST` | `/operations/{operation_id}/cancel` | execute | Ask to cancel, then poll until it ends. |
 | `DELETE` | `/operations/{operation_id}` | write or execute | Delete a finished operation's stored request and result. See [Releasing results](#releasing-results). |
-| `POST` | `/workspaces/{workspace_id}/stop` | write or execute | End billing and request cleanup. An optional `generation` query parameter scopes a retry to the generation from the first answer. A retry returns the saved close even if new work has queued. Disconnect sends `require_idle=true` to check for active work on that generation. Files are kept. |
+| `POST` | `/workspaces/{workspace_id}/stop` | write or execute | End billing and request cleanup. An optional `generation` query parameter scopes a retry to the generation from the first answer. A retry returns the saved close even if new work has queued, and answers `409 generation_superseded` once a newer worker has replaced that generation. Disconnect sends `require_idle=true` to check for active work on that generation. Files are kept. |
 | `DELETE` | `/workspaces/{workspace_id}` | write | Delete a workspace. |
 | `POST` | `/feedback` | any | Report a problem with LeanWarp itself. See [Feedback](#feedback). |
 
@@ -313,7 +318,7 @@ and limits. Charges are billed by the second. One dollar is 1,000,000 microdolla
 
 When `usage_based` is true, CPU and RAM charges rise independently above their
 reserved baselines. The starting rate remains a paid minimum while the worker
-runs, including idle time. Bursting depends on available host capacity. When
+runs, including idle time. When
 `usage_based` is false, the starting minute quote is the fixed rate for the time
 the worker runs.
 
@@ -375,6 +380,9 @@ delete it, history keeps a finished result for at least an hour (a day for
 `check_files` and `verify_batch`), or a minute with
 [short retention](#releasing-results). After deletion or removal by history,
 replaying the submission returns `operation_expired` for at least 7 days.
+After that, the same key can be accepted as a new request and run again: before
+resending an older request, look for its result in
+`GET /workspaces/{workspace_id}/operations`.
 Reading the removed operation returns `not_found`. `retention` is part of the
 request: leaving it out is the same as `"standard"`, and resending a key with a
 different `retention` is an `idempotency_conflict`.
@@ -410,10 +418,10 @@ do next. It may change. Common codes:
 | `leanwarp_key_scope_denied` | 403 | The key lacks the permission, or is limited to another workspace. |
 | `invalid_request` | 422 | The body doesn't match the API. The message names the field. |
 | `invalid_cursor` | 422 | The page cursor was altered. Pass `next_cursor` unchanged. |
-| `unsupported_toolchain` | 422 | LeanWarp does not support the project's Lean toolchain yet; `GET /versions` lists the supported ones. |
+| `unsupported_toolchain` | 422 | LeanWarp doesn't serve this Lean version, or serves it without Mathlib for plain files. `GET /versions` lists the served versions and their Mathlib commits; plain files on a version without Mathlib need `"mathlib": false`. |
 | `invalid_project_input` | 422 | A project file LeanWarp reads is not valid; `file` and `package` name it. |
 | `environment_not_ready` | 409 | The environment is still building, failed or was cancelled. |
-| `environment_reconnect_required` | 409 | The workspace predates project environments; connect the project again. |
+| `environment_reconnect_required` | 409 | The workspace's environment was built for an earlier LeanWarp release; stop, disconnect, then connect with the original options. The new build uses prepaid credit. |
 | `project_builds_unavailable` | 503 | The project needs a build, and builds are not available yet. Plain Lean files still run. |
 | `upload_required` | 409 | Send project input hashes and sizes to `POST /environment-uploads`, then upload the missing blobs it lists using `PUT`. |
 | `inputs_required` | 409 | Submit again with `inputs` for the listed paths outside the project. |
@@ -445,9 +453,9 @@ answers `200`). It can carry `grant_required` or `private_host_unsupported` when
 a dependency turns out to be private only while the build fetches it.
 `stored_file_missing` means LeanWarp lost a file it held: retry with the files
 uploaded again (`leanwarp connect --retry` does both). `configuration_not_reproducible`
-means a worker cannot load the project the same way from `lean-toolchain`, the
-lakefile and `lake-manifest.json` alone, for example because the lakefile reads
-other files when Lake loads it.
+means a worker cannot load the project the same way from its configuration and
+the project's files the lakefile read, for example because the lakefile reads
+files outside the project when Lake loads it.
 
 ## Results and failed operations
 
@@ -458,7 +466,7 @@ An accepted operation runs after the request returns. When it ends in state
   renew a worker.
 - `leanwarp_budget_exceeded` means the workspace reached its spending cap.
 
-A denied elastic renewal can stop an operation that is already running. The
+A credit hold that can't be renewed can stop an operation that is already running. The
 failure keeps the financial reason.
 
 Worker time lost to a failure LeanWarp's own systems raise (its storage being
@@ -466,8 +474,8 @@ unavailable, no capacity to start a worker, or a LeanWarp update stopping the
 worker) is credited back automatically, once the worker's billing settles: the
 time at that worker's average charged rate (its charge divided by its charged
 time), never more than the worker charged, and up to $20 per operation. Other
-failures, such as a worker that exits, stops responding or stops because its
-lease ran out, are not credited automatically; contact LeanWarp to have one
+failures, such as a worker that exits, stops responding or is stopped because its
+credit hold lapsed, are not credited automatically; contact LeanWarp to have one
 reviewed. After an incident on LeanWarp's side, LeanWarp credits the affected
 accounts itself. `GET /account` reports the automatic
 credits as `infrastructure_credit_microusd`. Time a worker spends starting is
@@ -511,7 +519,7 @@ produced it. The operation's `build` field names the same build as soon as the
 operation is dispatched to a worker, while it runs, and is `null` until then. An
 operation that was interrupted and rerun names the worker that reran it. A workspace's
 `environment_id` names its environment. After a build update, the next operation starts a
-new worker; the environment's libraries are never rebuilt for it. The operation's own fields are under `result.result`, and the
+new worker. LeanWarp never rebuilds the environment on its own; an update that needs a new build answers `environment_reconnect_required`. The operation's own fields are under `result.result`, and the
 [reference](../src/leanwarp_cloud/skills/leanwarp/references/usage.md#results)
 lists them. Completed operations also have `execution`, which says which worker
 ran them and what was reused, and `timing`, with `queued_ms`, `worker_ms`,

@@ -2,6 +2,56 @@
 
 Update an installed SDK with `leanwarp update`.
 
+## 0.2.11
+
+- LeanWarp serves the Lean 4 versions from 4.26.0 that `leanwarp versions`
+  lists, stable versions and release candidates. Plain files without a
+  `lean-toolchain` use the newest served stable version that has Mathlib.
+- After this update, an existing project environment must be connected again
+  once before it runs, and that build is charged like any other.
+- Uploads leave out the project files the environment's Lake configuration
+  read when it was built, so an update no longer fails with
+  `sealed_configuration_path`. With an earlier SDK, add such a file to
+  `.leanwarpignore`.
+- Cancelling an MCP tool call no longer closes the connection. The server's
+  other tools stay usable, so `status` finds any operation the cancelled call
+  submitted and `cancel` or `stop` ends it.
+- Lean options are read from the lakefile Lake uses: `lakefile.lean` when both
+  formats exist. In a `lakefile.lean`, options named by an earlier
+  `Array LeanOption` definition are read under the standard `open Lake DSL`
+  header.
+- `leanwarp files` reports every module root the service reserves, such as
+  `Batteries`, naming the root, instead of listing the file as uploadable.
+- In Python, resending `submit` after a lost response matches the earlier
+  payload by its JSON value: a tuple matches a list, and `1` no longer matches
+  `true`.
+- MCP `wait` is marked destructive, not read-only: without an `operation_id` it
+  first resends a saved request whose response was lost, as `recover` does, and
+  that request can delete workspace files.
+- `prune` gives no confirmation token once another client has moved the
+  workspace ahead; run `leanwarp reconcile`, then `prune` again.
+- A stop retried with a `generation` that a newer worker has replaced is
+  refused with `generation_superseded`, instead of answering with the newer
+  worker's state.
+- `leanwarp connect --no-mathlib` (`mathlib=False` in Python, `mathlib: false`
+  in MCP `connect`) runs plain Lean files on core Lean alone, without Mathlib.
+  The environment is ready at once, starts faster and builds nothing. Mathlib
+  stays the default, and the choice is never read from the files' imports.
+- `--no-mathlib` on a Lake project is refused before anything is sent: its
+  libraries are the ones its `lake-manifest.json` locks.
+- The choice is part of the workspace's environment. To change it, run
+  `leanwarp stop`, `leanwarp disconnect`, then `leanwarp connect` again; a
+  connect with the other choice while connected is refused.
+- `connect --library package/Target` (repeatable; `libraries=[...]` in Python
+  and MCP) builds a dependency's other library beside its default ones, such as
+  `mathlib/Archive`. The libraries are part of the environment. A library Lake
+  does not find is refused with `unknown_library` before anything is built, and
+  a check that imports a module from a library the environment does not build
+  names the `--library` to add.
+- A lakefile that reads files of the project itself builds and loads: workers
+  keep those files as the build read them. The SDK skips unchanged configuration
+  files when syncing your proofs.
+
 ## 0.2.10
 
 - Connect plain Lean files to a ready environment, or connect a Lake project to

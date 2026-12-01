@@ -58,7 +58,7 @@ repair or simplification edits complete, with no axiom beyond Lean's own.
 
 ## Install in two steps
 
-New connections and the examples below require `leanwarp` 0.2.10 or later.
+New connections require `leanwarp` 0.2.10 or later; `--no-mathlib` and `--library` require 0.2.11.
 
 **1. Install.** In a terminal, with [uv](https://docs.astral.sh/uv/getting-started/installation/):
 
@@ -152,8 +152,12 @@ An **environment** is the Lean toolchain and built libraries your proofs compile
 against. You don't pick one from a list: your project defines it.
 
 - **Plain `.lean` files** outside any Lake project run on a ready-built Mathlib
-  on the newest supported Lean, or the supported toolchain a `lean-toolchain`
-  beside them names. Nothing to build.
+  on the newest stable Lean version LeanWarp serves with Mathlib, or the version a
+  `lean-toolchain` beside them names. Nothing to build. A Lean version marked
+  "(no Mathlib)" on the environments page runs plain files only with
+  `--no-mathlib`. Use `leanwarp connect --no-mathlib` for core Lean alone
+  (`Init`, `Std` and `Lean`). The choice is never read from
+  the files' imports.
 - **A Lake project** runs against the Lean toolchain and libraries it pins:
   `leanwarp connect` sends its `lean-toolchain`, lakefile, `lake-manifest.json`
   and any path dependencies, LeanWarp builds the pinned libraries once, and
@@ -161,7 +165,9 @@ against. You don't pick one from a list: your project defines it.
   Lake never runs on your machine. A path dependency sends its files except
   what its own `.gitignore` and `.leanwarpignore` leave out, build outputs,
   version control and credential files; `leanwarp files --dependencies` lists
-  them.
+  them. Its libraries are the ones its lockfile pins, so `--no-mathlib` is
+  refused there: for some libraries but not Mathlib, make a Lake project that
+  requires only those.
 - **Private GitHub dependencies** are built like the rest once you connect them
   in the [dashboard](https://isagoge.in/dashboard), under Private repositories,
   with a GitHub account that administers them. Until then `connect` stops with
@@ -173,6 +179,11 @@ the same inputs: if a build is under way, it rejoins it and answers any files
 it asks for.
 If a build fails, the error names the package or file; fix it locally and run
 `leanwarp connect --retry`. `leanwarp environments` lists your environments.
+
+A workspace stays on its environment. To switch plain files between Mathlib and
+core Lean, run `leanwarp stop`, `leanwarp disconnect`, then `leanwarp connect`
+with or without `--no-mathlib`; results from one environment are not reused in
+the other.
 
 Only your `.lean` files are uploaded to the workspace. `leanwarp files` lists
 them; patterns in `.gitignore` and `.leanwarpignore` leave files out.
@@ -192,25 +203,44 @@ the file. Files committed in their git
 repository are read as the commit holds them. Edit any other file the build read
 while `connect` runs and it stops, so you can run it again or commit.
 
-Workers load the project from `lean-toolchain`, the lakefile and
-`lake-manifest.json` alone. A lakefile that reads other files when Lake loads it
-(outside the project, or files of the project itself) is refused with
-`configuration_not_reproducible`, naming the file.
+Workers load the project from `lean-toolchain`, the lakefile,
+`lake-manifest.json` and the files of the project the lakefile read while it was
+built, each kept as the build read it (with what it found absent and each
+directory it listed). The SDK leaves unchanged configuration files in place
+when you check your code. Reconnect if the configuration inputs change.
+The API rejects uploads that overwrite one of those configuration files with
+`sealed_configuration_path`. A sibling path dependency such as `../shared`
+can be built. If the configuration needs to read outside the project when a
+worker loads it, or the build observes a named input two or more levels up,
+the build stops with `configuration_not_reproducible` and names the path.
 
 Each dependency is built as `lake build` of it would build it: its default
-libraries. Modules only in its other libraries (tests, examples, documentation)
-are not in the environment, and a check that imports one is refused with an
-error naming the module and its package.
+libraries. To build one of its other libraries too, name it with `--library
+package/Target` (repeatable; `libraries=["mathlib/Archive"]` in Python):
+
+```sh
+leanwarp connect --library mathlib/Archive
+```
+
+The package is named as `lake-manifest.json` names it; a library Lake does not
+find there is refused with `unknown_library` before anything is built. The
+libraries are part of the environment, so other ones need `stop`, `disconnect`
+and `connect` again. A check that imports a module from a library the
+environment does not build is refused with an error naming the module, its
+package and the `--library` to add.
 
 ### Lean versions
 
-The LeanWarp engine supports every stable Lean 4 release from 4.26.0.
-`leanwarp doctor` shows whether your project's toolchain is supported, and
-`leanwarp versions` lists the toolchains the service offers now. The ready-built Mathlib environments are
+LeanWarp serves the Lean 4 stable versions and release candidates from 4.26.0
+that `leanwarp versions` lists, and adds new versions once they pass its checks. A Lake
+project's `lean-toolchain` must name one; `connect` refuses any other with
+`unsupported_toolchain` before anything is built or charged. `leanwarp doctor`
+shows whether your project's toolchain is supported. The ready-built Mathlib
+environments are
 [listed on the website](https://isagoge.in/leanwarp/docs/environments). To start
 a new Mathlib project, copy one of the
 [examples](https://github.com/Isagoge-Labs/LeanWarp-SDK/tree/main/examples). If
-you need a Lean release that isn't supported,
+you need a Lean version that isn't supported,
 [open an issue](https://github.com/Isagoge-Labs/LeanWarp-SDK/issues) with your
 project's `lean-toolchain`.
 
@@ -258,13 +288,13 @@ You pay from prepaid credit, billed by the second while a worker runs. Run
 `leanwarp resources` to see the published worker's starting minute price, whether
 charges depend on usage, startup credit hold and idle timeout. LeanWarp selects
 the worker. Use `leanwarp connect --max-spend 2` to create a workspace with a $2
-cap, or edit an existing cap in the dashboard. When available, a first-time Lake
+cap, or edit an existing cap in the dashboard. A first-time Lake
 project build uses prepaid credit separately from this cap. Reusing a ready environment is free. Reconnecting without a cap keeps
 the saved cap.
 
 When the worker uses usage billing, CPU and RAM charges increase independently
 above their reserved baselines. The starting rate is a paid minimum while the
-worker runs, including idle time. Bursting depends on available host capacity.
+worker runs, including idle time.
 Otherwise, the listed minute rate applies for the time the worker runs. Existing
 workspaces keep their saved billing terms.
 
@@ -282,7 +312,7 @@ setup for your team, email contact@isagoge.in or tell us with `leanwarp feedback
 
 | Term | Meaning |
 | --- | --- |
-| Environment | The Lean toolchain and libraries a workspace uses. Plain Lean files use a ready environment with Mathlib. |
+| Environment | The Lean toolchain and libraries a workspace uses. Plain Lean files use a ready environment with Mathlib, or core Lean alone with `--no-mathlib`. |
 | Workspace | Your project's files on LeanWarp. One per project; creating it starts no compute. |
 | Worker | The machine that runs Lean for a workspace. It starts on demand and stays warm. |
 | Operation | One request, such as a check or a verification, and its result. |

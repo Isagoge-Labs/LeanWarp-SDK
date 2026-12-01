@@ -111,8 +111,8 @@ def _build_progress(environment: Mapping[str, Any]) -> None:
 
 
 _BLOCK_HELP = (
-    "wait until the operation finishes, or its execution timeout and five minutes "
-    "to start a worker pass (for CI)"
+    "wait until the operation finishes, at most its execution timeout plus five "
+    "minutes to start a worker (for CI)"
 )
 
 
@@ -210,10 +210,24 @@ def parser() -> argparse.ArgumentParser:
         help="a new workspace for this run alone, deleted by `leanwarp stop --delete` (for CI)",
     )
     connect.add_argument(
+        "--no-mathlib",
+        dest="mathlib",
+        action="store_false",
+        help="plain Lean files only: core Lean alone, which starts faster and builds nothing",
+    )
+    connect.add_argument(
         "--max-spend",
         metavar="USD",
         type=_spending_cap,
         help="cap total workspace spending in USD (up to six decimals); no cap by default",
+    )
+    connect.add_argument(
+        "--library",
+        metavar="PACKAGE/TARGET",
+        action="append",
+        dest="libraries",
+        help="also build this library of a dependency, such as mathlib/Archive "
+        "(repeatable; a new environment)",
     )
 
     check = commands.add_parser("check", help="compile a file and report Lean errors and warnings")
@@ -897,6 +911,8 @@ def main(argv: list[str] | None = None) -> int:
                         ephemeral=args.ephemeral,
                         timeout=args.timeout,
                         retry=args.retry,
+                        mathlib=args.mathlib,
+                        libraries=args.libraries,
                         # A build can take a while: say where it is, on a terminal only.
                         progress=_build_progress if sys.stderr.isatty() else None,
                     )

@@ -19,15 +19,14 @@ import re
 import stat
 import subprocess
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NamedTuple
 
 from .errors import ProjectError
-from .project import _IGNORE_FILE_BYTES, IGNORE_FILES, _has_lean_files, _ignore_matcher
+from .project import _IGNORE_FILE_BYTES, IGNORE_FILES, LAKEFILES, _has_lean_files, _ignore_matcher
 
-LAKEFILES = ("lakefile.lean", "lakefile.toml")
 TREE_SCHEMA = "leanwarp.tree.v1"
 # One blob is one request body; the service refuses larger ones.
 MAX_BLOB_BYTES = 8 * 1024 * 1024
@@ -86,16 +85,49 @@ def lake_root(start: str | Path) -> Path | None:
     return None
 
 
+def refuse_core_lake(root: str | Path) -> None:
+    """Core Lean alone is for plain files: a Lake project's libraries are the ones
+    its lockfile pins."""
+    project = lake_root(root)
+    if project is not None:
+        raise _core_lake_refused(project)
+
+
+def _core_lake_refused(project: Path) -> ProjectError:
+    return ProjectError(
+        f"{project} is a Lake project, whose libraries are the ones its "
+        "lake-manifest.json locks; core Lean alone (no Mathlib) is for plain Lean "
+        "files outside a Lake project"
+    )
+
+
 def project_inputs(
     root: str | Path,
     *,
     default_toolchain: Callable[[], str | None] | None = None,
     allow_empty: bool = False,
+    mathlib: bool = True,
+    libraries: Iterable[str] = (),
 ) -> ProjectInputs:
     """Read a project's inputs. A directory of plain Lean files outside any Lake
     project sends only its toolchain: its own `lean-toolchain`, or else the one
-    ``default_toolchain`` gives, asked only then."""
+    ``default_toolchain`` gives, asked only then. ``libraries`` names dependencies'
+    libraries, each `package/Target`, to build beside their default ones. Plain
+    files use Mathlib by default, or core Lean when ``mathlib`` is false."""
+    selected = sorted(set(libraries))
+    for library in selected:
+        package, _, target = library.partition("/")
+        if not package or not target or "/" in target:
+            raise ProjectError(f"name a library as package/Target, not {library!r}")
     project = lake_root(root)
+    if project is None and selected:
+        raise ProjectError(
+            "--library selects a dependency's library, which needs a Lake project; run from "
+            "your Lake project or pass --project"
+        )
+    if project is not None and not mathlib:
+        # The same discovery the request is read from.
+        raise _core_lake_refused(project)
     if project is None:
         directory = Path(root).resolve(strict=True)
         if not allow_empty and not _has_lean_files(directory):
@@ -114,7 +146,11 @@ def project_inputs(
                 "this directory is not in a Lake project and has no lean-toolchain; "
                 "add one, or run from your Lake project"
             )
-        return ProjectInputs(request={"lean_toolchain": chosen}, blobs={})
+        # Only the choice to leave Mathlib out is sent: every other request keys as before.
+        plain = (
+            {"lean_toolchain": chosen} if mathlib else {"lean_toolchain": chosen, "mathlib": False}
+        )
+        return ProjectInputs(request=plain, blobs={})
     # Every read below goes through descriptors opened from "/" on this one real path,
     # never resolved again and never through a link.
     parts = project.parts[1:]
@@ -158,6 +194,8 @@ def project_inputs(
     }
     if overrides is not None:
         request["package_overrides"] = overrides.decode("utf-8")
+    if selected:
+        request["libraries"] = selected
     trees = []
     declared = _path_trees(manifest, overrides)
     snapshots = [(dependency, _snapshot(parts, dependency)) for dependency, _ in declared]

@@ -65,6 +65,50 @@ def test_parallel_tool_calls_take_turns_instead_of_failing(served):
     assert json.loads(results[2][0][0].text)["dependencies"] == []
 
 
+def test_a_cancelled_tool_call_leaves_the_connection_usable(served):
+    import threading
+
+    import anyio
+    from mcp import types
+    from mcp.shared.exceptions import McpError
+    from mcp.shared.memory import create_connected_server_and_client_session
+
+    service, server = served
+    entered, release = threading.Event(), threading.Event()
+    handle = service.handle
+
+    def held(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/versions") and not release.is_set():
+            entered.set()
+            release.wait(5)
+        return handle(request)
+
+    service.handle = held
+    cancelled = types.CancelledNotification(
+        params=types.CancelledNotificationParams(requestId=1)  # after initialize, 0
+    )
+
+    async def run() -> types.CallToolResult:
+        async with create_connected_server_and_client_session(server) as client:
+            async with anyio.create_task_group() as calls:
+
+                async def first() -> None:
+                    with pytest.raises(McpError, match="cancelled"):
+                        await client.call_tool("versions", {})
+
+                calls.start_soon(first)
+                await anyio.to_thread.run_sync(entered.wait, 5)
+                await client.send_notification(types.ClientNotification(cancelled))
+                await anyio.sleep(0.1)
+                # The shielded thread finishes after MCP has answered the cancellation.
+                release.set()
+            with anyio.fail_after(5):
+                return await client.call_tool("versions", {})
+
+    following = asyncio.run(run())
+    assert not following.isError and "toolchains" in following.content[0].text
+
+
 OPERATION_TOOLS = {
     "check": {"file": "Main.lean"},
     "inspect": {"file": "Main.lean", "line": 1, "column": 30},
@@ -100,19 +144,32 @@ def test_every_operation_tool_returns_its_operation_id(served, tool):
         assert json.loads(sent.content)["retention"] == "short"
 
 
-def test_wait_status_and_cancel_accept_an_operation_id(served):
+def test_wait_status_and_cancel_accept_an_operation_id(served, tmp_path):
     service, server = served
     call(server, "connect")
+    (tmp_path / "Main.lean").write_text("theorem t : True := by simp\n")
+    service.lose = "/run"
+    with pytest.raises(Exception, match="transport_error"):
+        call(server, "check", {"file": "Main.lean"})
+    lost = service.operation["operation_id"]
+    runs = [r for r in service.requests if r.url.path.endswith("/run")]
+    # A named wait only reads that operation; an unnamed one first resends the saved run.
+    assert call(server, "wait", {"operation_id": lost})["operation_id"] == lost
+    assert [r for r in service.requests if r.url.path.endswith("/run")] == runs
+    assert call(server, "wait")["operation_id"] == lost
+    assert len([r for r in service.requests if r.url.path.endswith("/run")]) == len(runs) + 1
     first = call(server, "check", {"file": "Main.lean"})["operation_id"]
     second = call(server, "holes", {"file": "Main.lean"})["operation_id"]
     assert first != second
     service.operation = {**service.operation, "operation_id": first, "kind": "check"}
     assert call(server, "wait", {"operation_id": first})["operation_id"] == first
     assert call(server, "status", {"operation_id": first})["operation"]["operation_id"] == first
-    schemas = {tool.name: tool.inputSchema for tool in asyncio.run(server.list_tools())}
+    tools = {tool.name: tool for tool in asyncio.run(server.list_tools())}
     for name in ("wait", "status", "cancel"):
-        assert "operation_id" in schemas[name]["properties"]
-        assert "operation_id" not in schemas[name].get("required", [])
+        assert "operation_id" in tools[name].inputSchema["properties"]
+        assert "operation_id" not in tools[name].inputSchema.get("required", [])
+    assert tools["wait"].annotations.readOnlyHint is False
+    assert tools["wait"].annotations.destructiveHint is True
 
 
 def test_recover_returns_the_full_operation_on_request(served, tmp_path):

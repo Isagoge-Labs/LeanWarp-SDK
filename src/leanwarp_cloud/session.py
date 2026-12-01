@@ -10,7 +10,7 @@ import re
 import stat
 import tempfile
 import time
-from collections.abc import Callable, Collection, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
@@ -32,7 +32,7 @@ from .client import (
 )
 from .compact import summary
 from .edits import EDITING_KINDS, edited_sha256, edited_source
-from .environment import ProjectInputs, observations_match, project_inputs
+from .environment import ProjectInputs, observations_match, project_inputs, refuse_core_lake
 from .errors import (
     EditError,
     LeanWarpCloudError,
@@ -47,6 +47,7 @@ from .errors import (
 from .outcome import BATCH_COUNTERS, OperationOutcome, judge_batch, reported
 from .project import (
     collect_lean_sources,
+    listed_toolchains,
     newest_toolchain,
     plan_upload,
     project_lean_options,
@@ -191,7 +192,9 @@ class ProjectSession:
                     "workspace_id",
                     "revision",
                     "environment",
+                    "mathlib",
                     "input_observations",
+                    "libraries",
                     "operation_id",
                     "operation_revision",
                 }
@@ -276,16 +279,24 @@ class ProjectSession:
         return pending, self._replay(state)
 
     def _inputs(self, state: Mapping[str, Any] | None = None) -> ProjectInputs:
-        """The project's environment inputs; plain files keep the toolchain chosen
-        when they connected."""
+        """The project's environment inputs; plain files keep the toolchain, and the
+        choice of Mathlib or core Lean alone, made when they connected."""
         journal = (state or {}).get("environment")
         if isinstance(journal, list) and len(journal) == 3:
             connected = str(journal[2])
             # A connected project may have deleted its last file and still sync that.
-            return project_inputs(self.root, default_toolchain=lambda: connected, allow_empty=True)
+            return project_inputs(
+                self.root,
+                default_toolchain=lambda: connected,
+                allow_empty=True,
+                mathlib=_mathlib(state or {}),
+                libraries=(state or {}).get("libraries", ()),
+            )
         return project_inputs(
             self.root,
-            default_toolchain=lambda: newest_toolchain(_toolchains(self.cloud.versions())),
+            default_toolchain=lambda: newest_toolchain(
+                listed_toolchains(self.cloud.versions(), require_mathlib=True)
+            ),
         )
 
     def _environment(self, state: dict[str, Any]) -> None:
@@ -364,6 +375,8 @@ class ProjectSession:
         retry: bool = False,
         timeout: float = DEFAULT_CONNECT_TIMEOUT_SECONDS,
         progress: Callable[[Mapping[str, Any]], None] | None = None,
+        mathlib: bool = True,
+        libraries: Sequence[str] | None = None,
     ) -> dict[str, Any]:
         """Connect the project to a workspace. A new environment build uses prepaid
         credit separately from the workspace cap. ``progress`` reports build changes.
@@ -371,9 +384,14 @@ class ProjectSession:
         The project's `lean-toolchain`, lakefile, `lake-manifest.json` and path
         dependencies define its environment: LeanWarp builds it once from them,
         fetching pinned Git dependencies itself, and this waits until it is ready.
+        Each dependency's default libraries are built; ``libraries`` names others
+        to build beside them, each `package/Target` (such as `mathlib/Archive`).
+        They define the environment too: other libraries need a new connection.
         Plain Lean files outside a Lake project run on the newest supported Lean with
-        Mathlib. LeanWarp never runs Lake on this machine. ``retry`` retries a build
-        that failed once its cause is fixed.
+        Mathlib, or with ``mathlib`` false on core Lean alone, which builds nothing.
+        The choice is the connection's: changing it means stopping, disconnecting and
+        connecting again. LeanWarp never runs Lake on this machine. ``retry``
+        retries a build that failed once its cause is fixed.
 
         With ``workspace_id``, connect to an existing workspace in the same
         environment instead, such as one from another machine. Its current files
@@ -398,6 +416,9 @@ class ProjectSession:
             raise UsageError("an existing workspace keeps its own worker size")
         if workspace_id is not None and ephemeral:
             raise UsageError("only a workspace this project creates can be ephemeral")
+        if not mathlib:
+            # Before anything is sent or replayed.
+            refuse_core_lake(self.root)
         with self._locked() as state:
             self._settle(state)
             if state.get("workspace_id") and ephemeral and not self._ephemeral_matches(state):
@@ -411,11 +432,25 @@ class ProjectSession:
                     "`leanwarp stop` and `leanwarp disconnect` before connecting to another"
                 )
             if state.get("workspace_id"):
+                if libraries is not None and sorted(set(libraries)) != state.get("libraries", []):
+                    raise SessionError(
+                        "this project is connected with other libraries; run `leanwarp stop`, "
+                        "`leanwarp disconnect` and `leanwarp connect` with the ones you need"
+                    )
+                if _mathlib(state) != mathlib:
+                    connected = "Mathlib" if _mathlib(state) else "core Lean alone"
+                    raise SessionError(
+                        f"this project's environment is {connected}; to change it, run "
+                        "`leanwarp stop` and `leanwarp disconnect`, then connect again"
+                    )
                 self._environment(state)
                 workspace = self.cloud.workspace(self._workspace(state))
                 _check_cap(workspace, max_spend_microusd)
                 return workspace
-            environment = self._ready_environment(retry=retry, timeout=timeout, progress=progress)
+            selected = sorted(set(libraries or ()))
+            environment = self._ready_environment(
+                retry=retry, timeout=timeout, progress=progress, libraries=selected, mathlib=mathlib
+            )
             # Nothing is connected or being created, so any earlier mark is stale.
             self.ephemeral.unlink(missing_ok=True)
             journal = [
@@ -424,6 +459,11 @@ class ProjectSession:
                 environment["lean_toolchain"],
             ]
             state["input_observations"] = environment["input_observations"]
+            if mathlib:
+                state.pop("mathlib", None)
+            else:
+                state["mathlib"] = False
+            state["libraries"] = selected
             if workspace_id is not None:
                 return self._attach(state, journal, workspace_id, max_spend_microusd)
             state["environment"] = journal
@@ -448,9 +488,16 @@ class ProjectSession:
         retry: bool,
         timeout: float,
         progress: Callable[[Mapping[str, Any]], None] | None = None,
+        mathlib: bool = True,
+        libraries: Sequence[str] = (),
     ) -> dict[str, Any]:
         return self.cloud.connect_environment(
-            self.root, timeout=timeout, progress=progress, retry=retry
+            self.root,
+            timeout=timeout,
+            progress=progress,
+            retry=retry,
+            libraries=libraries,
+            mathlib=mathlib,
         )
 
     def _attach(
@@ -616,7 +663,7 @@ class ProjectSession:
         versions = self.cloud.versions()
         resources = self.cloud.resources()
         report: dict[str, Any] = {
-            "toolchains": _toolchains(versions),
+            "toolchains": listed_toolchains(versions),
             **published_worker_resources(resources),
             "base_url": self.cloud.base_url,
             "connected": bool(state.get("workspace_id")),
@@ -674,7 +721,16 @@ class ProjectSession:
         _check_apply_recovery(self.directory)
         workspace = self._workspace(state)
         self._environment(state)
-        sources = collect_lean_sources(self.root)
+        # Files the configuration read are supplied by the environment as the
+        # build read them, not by workspace sources. Validate their observations
+        # above before omitting them. A listed directory fixes its entries, not the contents
+        # of every source below it, so exclude only exact observed paths.
+        observed = state.get("input_observations", {})
+        sources = {
+            name: text
+            for name, text in collect_lean_sources(self.root).items()
+            if name not in observed
+        }
         hashes = {name: hashlib.sha256(text.encode()).hexdigest() for name, text in sources.items()}
         files = {
             name: text for name, text in sources.items() if state["files"].get(name) != hashes[name]
@@ -736,6 +792,9 @@ class ProjectSession:
             # sent, and a resend compares the same request however it was asked for.
             if retention == "short":
                 body["retention"] = retention
+            # One owned copy, as JSON: compared and sent as asked for now, whatever
+            # the caller's objects become while the previous operation is read.
+            body = json.loads(json.dumps(body, ensure_ascii=False, allow_nan=False))
             # Running the same command again after a lost response asks for the work
             # the resent request just started; submitting it too would pay twice.
             if update is None and settled is not None and _same_submission(settled[0], body):
@@ -1267,11 +1326,19 @@ class ProjectSession:
         files may be a teammate's, so show the list to whoever owns the decision
         before passing the token. A token approves one list at one revision; if
         either changes, it is refused and the new list must be approved instead.
+        A workspace another client changed since this project's revision gets no
+        token: the deletion would be refused, so the project must reconcile first.
         """
         with self._locked() as state:
             self._settle(state)
             workspace = self._workspace(state)
             revision, remote = self._manifest(workspace)
+            if revision != state["revision"]:
+                raise SessionError(
+                    f"the workspace is at revision {revision}, ahead of this project's "
+                    f"revision {state['revision']}; run `leanwarp reconcile`, then "
+                    "`leanwarp prune` again"
+                )
             local = collect_lean_sources(self.root)
             remote_only = sorted(set(remote) - set(local) - set(state["files"]))
             token = hashlib.sha256(json.dumps([revision, remote_only]).encode()).hexdigest()[:16]
@@ -1599,19 +1666,21 @@ def check_project(root: str | Path, versions: Mapping[str, Any]) -> dict[str, An
     """
     try:
         inputs = project_inputs(
-            root, default_toolchain=lambda: newest_toolchain(_toolchains(versions))
+            root,
+            default_toolchain=lambda: newest_toolchain(
+                listed_toolchains(versions, require_mathlib=True)
+            ),
         )
     except ProjectError as error:
-        return {"toolchains": _toolchains(versions), "compatible": False, "message": str(error)}
-    return {"toolchains": _toolchains(versions), **_project_report(Path(root), inputs, versions)}
-
-
-def _toolchains(versions: Mapping[str, Any]) -> list[str]:
-    return sorted(
-        str(item["lean_toolchain"])
-        for item in versions.get("toolchains", [])
-        if isinstance(item, Mapping) and isinstance(item.get("lean_toolchain"), str)
-    )
+        return {
+            "toolchains": listed_toolchains(versions),
+            "compatible": False,
+            "message": str(error),
+        }
+    return {
+        "toolchains": listed_toolchains(versions),
+        **_project_report(Path(root), inputs, versions),
+    }
 
 
 def _project_report(
@@ -1619,7 +1688,9 @@ def _project_report(
 ) -> dict[str, Any]:
     upload = plan_upload(root)
     toolchain = str(inputs.request["lean_toolchain"])
-    supported = toolchain in _toolchains(versions)
+    supported = toolchain in listed_toolchains(
+        versions, require_mathlib=inputs.plain and inputs.request.get("mathlib", True) is not False
+    )
     report: dict[str, Any] = {
         "project": {
             "lean_toolchain": toolchain,
@@ -1635,8 +1706,11 @@ def _project_report(
     }
     if not supported:
         report["message"] = (
-            f"LeanWarp does not support {toolchain} yet; `leanwarp versions` lists the "
-            "supported toolchains"
+            f"{toolchain} has no ready Mathlib; connect with --no-mathlib for core Lean "
+            "alone, or pin a Lean version with Mathlib (see `leanwarp versions`)"
+            if toolchain in listed_toolchains(versions)
+            else f"LeanWarp does not serve {toolchain}; `leanwarp versions` lists the Lean "
+            "versions it serves"
         )
     return report
 
@@ -1679,10 +1753,15 @@ def block_seconds(timeout_seconds: int | None) -> float:
 def _same_submission(pending: Mapping[str, Any], body: Mapping[str, Any]) -> bool:
     """Whether a resent request submitted exactly the operation now being asked for."""
     arguments = pending["arguments"]
+
+    # As the JSON sent: a tuple is the list the journal saved, and `1` is not `true`.
+    def sent(value: Any) -> str:
+        return json.dumps(value, sort_keys=True, ensure_ascii=False)
+
     return (
         pending["method"] in {"submit", "run"}
         and all(
-            arguments.get(field) == body.get(field)
+            sent(arguments.get(field)) == sent(body.get(field))
             for field in ("kind", "payload", "resource_profile", "timeout_seconds")
         )
         # Leaving retention out asks for the standard one.
@@ -1699,6 +1778,11 @@ def _check_cap(workspace: Mapping[str, Any], max_spend_microusd: int | None) -> 
             "this project's workspace has a different spending cap; "
             "change it in the account dashboard, or omit the cap to keep it"
         )
+
+
+def _mathlib(state: Mapping[str, Any]) -> bool:
+    """Whether the connection's plain files run with Mathlib, its default."""
+    return state.get("mathlib", True) is not False
 
 
 def _validate_journal(state: dict[str, Any]) -> None:
@@ -1718,6 +1802,8 @@ def _validate_journal(state: dict[str, Any]) -> None:
         )
 
     valid = text(state.get("owner_id")) and hashes(state.get("files"))
+    # Recorded only for core Lean alone; Mathlib is the default.
+    valid = valid and state.get("mathlib", False) is False
     if "input_observations" in state:
         observed = state["input_observations"]
         valid = (
@@ -1729,6 +1815,12 @@ def _validate_journal(state: dict[str, Any]) -> None:
                 and re.fullmatch(r"(?:git:)?[0-9a-f]{64}", digest)
                 for path, digest in observed.items()
             )
+        )
+    if "libraries" in state:
+        valid = (
+            valid
+            and isinstance(state["libraries"], list)
+            and all(text(library) for library in state["libraries"])
         )
     environment = state.get("environment")
     valid = (

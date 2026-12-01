@@ -1328,8 +1328,10 @@ def test_resumed_workspace_rechecks_helpers_used_to_select_its_environment(tmp_p
 
 
 @contextmanager
-def sealed_api(paths):
-    """A ready set requires the project's observations before it can be attached."""
+def environment_api(paths, selected=None):
+    """A ready set requires the project's observations before it can be attached.
+    With ``selected``, the reply names the paths the selected set read, as a
+    service does that chose among sets with different reads."""
     with api() as (service, cloud):
 
         def handle(request):
@@ -1339,9 +1341,14 @@ def sealed_api(paths):
                     return httpx.Response(
                         409, json={"error": {"code": "inputs_required", "paths": paths}}
                     )
+                if selected is not None:
+                    reply = service.handle(request)
+                    return httpx.Response(
+                        reply.status_code, json={**reply.json(), "observed_paths": selected}
+                    )
             if request.method in {"POST", "PUT"} and request.url.path.endswith(("/files", "/run")):
                 body = json.loads(request.content)
-                if set(body["files"]) & set(paths):
+                if set(body["files"]) & set(paths if selected is None else selected):
                     return httpx.Response(
                         409, json={"error": {"code": "sealed_configuration_path"}}
                     )
@@ -1352,12 +1359,12 @@ def sealed_api(paths):
 
 
 @pytest.mark.parametrize("command", ["sync", "submit"])
-def test_first_source_update_keeps_configuration_sources_in_the_sealed_set(tmp_path, command):
+def test_first_source_update_keeps_configuration_sources_out_of_source_sync(tmp_path, command):
     project = lake_project(tmp_path)
     (project / "Config.lean").write_text("def selected := true\n")
     source = project / "Main.lean"
     source.write_text("example : True := by trivial\n")
-    with sealed_api(["Config.lean"]) as (service, cloud):
+    with environment_api(["Config.lean"]) as (service, cloud):
         session = ProjectSession(cloud, project)
         session.connect()
         assert json.loads(session.path.read_text())["files"] == {}
@@ -1382,14 +1389,14 @@ def test_first_source_update_keeps_configuration_sources_in_the_sealed_set(tmp_p
 
 @pytest.mark.parametrize("command", ["sync", "submit"])
 @pytest.mark.parametrize("change", ["edit", "delete"])
-def test_changed_sealed_source_requires_reconnect_before_first_update(tmp_path, command, change):
+def test_changed_environment_file_requires_reconnect_before_first_update(tmp_path, command, change):
     from leanwarp_cloud.errors import SessionError
 
     project = lake_project(tmp_path)
     helper = project / "Config.lean"
     helper.write_text("def selected := true\n")
     (project / "Main.lean").write_text("example : True := by trivial\n")
-    with sealed_api(["Config.lean"]) as (service, cloud):
+    with environment_api(["Config.lean"]) as (service, cloud):
         session = ProjectSession(cloud, project)
         session.connect()
         if change == "edit":
@@ -1407,7 +1414,62 @@ def test_changed_sealed_source_requires_reconnect_before_first_update(tmp_path, 
         assert session.path.read_bytes() == before
 
 
-def test_sealed_directory_listing_keeps_existing_source_bytes_mutable(tmp_path):
+@pytest.mark.parametrize("selected", [None, ["Config.lean"]])
+def test_only_the_selected_sets_reads_are_left_out_of_sources(tmp_path, selected):
+    project = lake_project(tmp_path)
+    (project / "Config.lean").write_text("def selected := true\n")
+    # Read only by a ready set the answers ruled out.
+    extra = project / "Extra.lean"
+    extra.write_text("def extra := 1\n")
+    (project / "Main.lean").write_text("import Extra\n")
+    with environment_api(["Config.lean", "Extra.lean"], selected) as (service, cloud):
+        session = ProjectSession(cloud, project)
+        session.connect()
+        session.sync()
+        if selected is None:
+            # A service that does not name the selected set's reads: all stay out of source sync.
+            assert set(service.sources) == {"Main.lean"}
+            return
+        assert set(service.sources) == {"Extra.lean", "Main.lean"}
+        # It is an ordinary source: an edit syncs, never a configuration change.
+        extra.write_text("def extra := 2\n")
+        session.submit("check", {"file": "Main.lean"})
+        assert service.sources["Extra.lean"] == extra.read_text()
+
+
+def test_environment_files_count_against_no_upload_limit(tmp_path, monkeypatch):
+    from leanwarp_cloud.session import project_upload_plan
+
+    project = lake_project(tmp_path)
+    helpers = ["HelperA.lean", "HelperB.lean"]
+    for helper in helpers:
+        (project / helper).write_text("-- " + "x" * 550 * 1024 + "\n")
+    source = project / "Main.lean"
+    source.write_text("example : True := by trivial\n")
+    with environment_api(helpers) as (service, cloud):
+        session = ProjectSession(cloud, project)
+        session.connect()
+        report = session.doctor()
+        assert (report["compatible"], report["upload"]["file_count"]) == (True, 1)
+        session.sync()
+        assert service.sources == {"Main.lean": source.read_text()}
+        assert set(project_upload_plan(project).sizes) == {"Main.lean"}
+        assert session.reconcile()["upload"] == []
+
+        def check_chunk(kind, payload, **kwargs):
+            assert (kind, payload["files"]) == ("check_files", ["Main.lean"])
+            return {"state": "cancelled", "kind": kind, "operation_id": "cancelled"}
+
+        monkeypatch.setattr(session, "submit_and_wait", check_chunk)
+        assert session.check_all()["files"] == 1
+        # Connected and ready, a source its next sync refuses still makes it not ready.
+        (project / "Big.lean").write_text("-- " + "x" * 1024 * 1024 + "\n")
+        report = session.doctor()
+        assert report["compatible"] is False
+        assert report["message"].startswith("Big.lean is larger than")
+
+
+def test_environment_directory_listing_keeps_existing_source_bytes_mutable(tmp_path):
     from leanwarp_cloud.errors import SessionError
 
     project = lake_project(tmp_path)
@@ -1415,7 +1477,7 @@ def test_sealed_directory_listing_keeps_existing_source_bytes_mutable(tmp_path):
     directory.mkdir()
     source = directory / "Main.lean"
     source.write_text("example : True := by trivial\n")
-    with sealed_api(["Sources"]) as (service, cloud):
+    with environment_api(["Sources"]) as (service, cloud):
         session = ProjectSession(cloud, project)
         session.connect()
         session.submit("check", {"file": "Sources/Main.lean"})
@@ -1430,7 +1492,7 @@ def test_sealed_directory_listing_keeps_existing_source_bytes_mutable(tmp_path):
         assert service.requests == []
 
 
-def test_committed_sealed_source_keeps_its_build_bytes_until_reconnect(tmp_path):
+def test_committed_environment_file_keeps_its_build_bytes_until_reconnect(tmp_path):
     from leanwarp_cloud.errors import SessionError
 
     project = lake_project(tmp_path)
@@ -1456,21 +1518,40 @@ def test_committed_sealed_source_keeps_its_build_bytes_until_reconnect(tmp_path)
     git("init", "-q")
     git("add", "Config.lean")
     git("commit", "-qm", "configuration")
-    with sealed_api(["Config.lean"]) as (service, cloud):
+    with environment_api(["Config.lean"]) as (service, cloud):
         session = ProjectSession(cloud, project)
         session.connect()
         observed = json.loads(session.path.read_text())["input_observations"]
-        assert observed["Config.lean"].startswith("git:")
+        assert observed["Config.lean"].startswith("gitblob:")
         # A build answered from Git stays bound to that commit, even when its
-        # working copy changes. Never overlay the dirty copy onto the sealed set.
+        # working copy changes. Never overlay the dirty copy onto what the build read.
         helper.write_text("def selected := false\n")
         session.submit("check", {"file": "Main.lean"})
         assert set(service.sources) == {"Main.lean"}
-        git("commit", "-qam", "new configuration")
-        service.requests.clear()
-        with pytest.raises(SessionError, match=r"disconnect.*connect"):
-            session.submit("check", {"file": "Main.lean"})
-        assert service.requests == []
+        # Commits that keep the build-read file's committed bytes keep the session.
+        git("commit", "-q", "--allow-empty", "-m", "nothing")
+        git("add", "Main.lean")
+        git("commit", "-qm", "a proof")
+        session.submit("check", {"file": "Main.lean"})
+        # A committed edit or deletion of it needs a reconnect; committing its
+        # built bytes again does not.
+        changes = [
+            (("commit", "-qam", "edit"), False),
+            (("commit", "-qam", "back"), True),
+            (("rm", "-q", "--cached", "Config.lean"), False),
+        ]
+        for change, kept in changes:
+            if kept:
+                helper.write_text("def selected := true\n")
+            git(*change)
+            git("commit", "-q", "--allow-empty", "-m", "change")
+            service.requests.clear()
+            if kept:
+                session.submit("check", {"file": "Main.lean"})
+                continue
+            with pytest.raises(SessionError, match=r"disconnect.*connect"):
+                session.submit("check", {"file": "Main.lean"})
+            assert service.requests == []
 
 
 @pytest.mark.parametrize("mathlib,expected", [(True, "4.36.0"), (False, "4.37.0")])

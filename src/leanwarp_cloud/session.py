@@ -46,6 +46,7 @@ from .errors import (
 )
 from .outcome import BATCH_COUNTERS, OperationOutcome, judge_batch, reported
 from .project import (
+    UploadPlan,
     collect_lean_sources,
     listed_toolchains,
     newest_toolchain,
@@ -165,47 +166,12 @@ class ProjectSession:
             os.close(fd)
 
     def _read(self) -> dict[str, Any]:
-        try:
-            fd = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        except FileNotFoundError:
-            return {"schema": 1, "base_url": self.cloud.base_url, "files": {}, "pending": None}
-        with os.fdopen(fd, "rb") as stream:
-            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-                raise SessionError("project journal must be a regular file")
-            raw = stream.read(_MAX_JOURNAL_BYTES + 1)
-        try:
-            state = json.loads(raw) if len(raw) <= _MAX_JOURNAL_BYTES else None
-        except ValueError as error:
-            raise SessionError(_JOURNAL_DAMAGED) from error
-        if (
-            not isinstance(state, dict)
-            or state.get("schema") != 1
-            or state.get("base_url") != self.cloud.base_url
-            or not isinstance(state.get("files"), dict)
-            or not set(state).issubset(
-                {
-                    "schema",
-                    "base_url",
-                    "owner_id",
-                    "files",
-                    "pending",
-                    "workspace_id",
-                    "revision",
-                    "environment",
-                    "mathlib",
-                    "input_observations",
-                    "libraries",
-                    "operation_id",
-                    "operation_revision",
-                }
-            )
-        ):
-            raise SessionError(
-                ".leanwarp/session.json belongs to another LeanWarp service or is damaged; "
-                "keep it and sign in with a key for the service it was created with"
-            )
-        _validate_journal(state)
-        return state
+        return _read_journal(self.path, self.cloud.base_url)
+
+    def _sources(self, state: Mapping[str, Any]) -> dict[str, str]:
+        return collect_lean_sources(
+            self.root, environment_files=state.get("input_observations", {})
+        )
 
     def _cached(self, name: str) -> Any:
         """A value saved by `_cache`, or None. The cache only saves requests: a
@@ -517,7 +483,7 @@ class ProjectSession:
                 "run `leanwarp connect` without a workspace to create one"
             )
         revision, remote = self._manifest(workspace_id)
-        files, changes = self._baseline(remote, tracked=())
+        files, changes = self._baseline(state, remote, tracked=())
         state.update(workspace_id=workspace_id, revision=revision, files=files, environment=journal)
         self._save(state)
         return {**workspace, "connected_existing": True, **changes}
@@ -543,7 +509,7 @@ class ProjectSession:
         return remote["revision"], dict(files)
 
     def _baseline(
-        self, remote: Mapping[str, str], *, tracked: Collection[str]
+        self, state: Mapping[str, Any], remote: Mapping[str, str], *, tracked: Collection[str]
     ) -> tuple[dict[str, str], dict[str, list[str]]]:
         """The baseline adopting ``remote`` gives this project, and what the next sync does.
 
@@ -553,7 +519,7 @@ class ProjectSession:
         """
         local = {
             name: hashlib.sha256(text.encode()).hexdigest()
-            for name, text in collect_lean_sources(self.root).items()
+            for name, text in self._sources(state).items()
         }
         remote_only = {name for name in remote if name not in local and name not in tracked}
         return {name: digest for name, digest in remote.items() if name not in remote_only}, {
@@ -679,7 +645,11 @@ class ProjectSession:
             inputs = self._inputs(state if state.get("workspace_id") else None)
         except ProjectError as error:
             return {**report, "compatible": False, "message": str(error)}
-        report.update(_project_report(self.root, inputs, versions))
+        report.update(
+            _project_report(
+                self.root, inputs, versions, environment_files=state.get("input_observations", {})
+            )
+        )
         if not state.get("workspace_id"):
             return report
         owner = self.cloud.owner_id()
@@ -701,7 +671,8 @@ class ProjectSession:
         environment = self.cloud.environment(str(state["environment"][0]))
         return {
             **report,
-            "compatible": environment.get("state") == "ready",
+            # A ready environment still cannot take sources its next sync refuses.
+            "compatible": environment.get("state") == "ready" and not report["upload"]["problems"],
             "environment": _environment_report(environment),
         }
 
@@ -725,12 +696,7 @@ class ProjectSession:
         # build read them, not by workspace sources. Validate their observations
         # above before omitting them. A listed directory fixes its entries, not the contents
         # of every source below it, so exclude only exact observed paths.
-        observed = state.get("input_observations", {})
-        sources = {
-            name: text
-            for name, text in collect_lean_sources(self.root).items()
-            if name not in observed
-        }
+        sources = self._sources(state)
         hashes = {name: hashlib.sha256(text.encode()).hexdigest() for name, text in sources.items()}
         files = {
             name: text for name, text in sources.items() if state["files"].get(name) != hashes[name]
@@ -1277,7 +1243,7 @@ class ProjectSession:
             if not OperationOutcome(operation).successful:
                 raise SessionError("the latest result is not a verified edit")
             promised = edited_sha256(str(kind), result)
-            current = collect_lean_sources(self.root).get(file)
+            current = self._sources(state).get(file)
             digest = hashlib.sha256(current.encode()).hexdigest() if current is not None else None
             # An earlier apply whose response was lost can have uploaded the edit;
             # settling recorded that upload, so only other changed files remain.
@@ -1339,7 +1305,7 @@ class ProjectSession:
                     f"revision {state['revision']}; run `leanwarp reconcile`, then "
                     "`leanwarp prune` again"
                 )
-            local = collect_lean_sources(self.root)
+            local = self._sources(state)
             remote_only = sorted(set(remote) - set(local) - set(state["files"]))
             token = hashlib.sha256(json.dumps([revision, remote_only]).encode()).hexdigest()[:16]
             if confirm is None or not remote_only:
@@ -1506,7 +1472,7 @@ class ProjectSession:
         wait (see `block_seconds`); its files and the rest are then
         ``not_checked``, and ``running`` names it.
         """
-        files = sorted(collect_lean_sources(self.root))
+        files = sorted(self._sources(self._read()))
         if not files:
             raise UsageError("this project has no .lean files to check")
         report: dict[str, Any] = {
@@ -1646,7 +1612,7 @@ class ProjectSession:
             workspace = self._workspace(state)
             self._environment(state)
             revision, remote = self._manifest(workspace)
-            files, changes = self._baseline(remote, tracked=state["files"])
+            files, changes = self._baseline(state, remote, tracked=state["files"])
             previous = state["revision"]
             state["revision"] = revision
             state["files"] = files
@@ -1657,6 +1623,60 @@ class ProjectSession:
                 "previous_revision": previous,
                 **changes,
             }
+
+
+def _read_journal(path: Path, base_url: str | None = None) -> dict[str, Any]:
+    if path.parent.is_symlink():
+        raise SessionError(".leanwarp must be a directory, not a symlink")
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return {"schema": 1, "base_url": base_url, "files": {}, "pending": None}
+    with os.fdopen(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise SessionError("project journal must be a regular file")
+        raw = stream.read(_MAX_JOURNAL_BYTES + 1)
+    try:
+        state = json.loads(raw) if len(raw) <= _MAX_JOURNAL_BYTES else None
+    except ValueError as error:
+        raise SessionError(_JOURNAL_DAMAGED) from error
+    if (
+        not isinstance(state, dict)
+        or state.get("schema") != 1
+        or not isinstance(state.get("base_url"), str)
+        or (base_url is not None and state["base_url"] != base_url)
+        or not isinstance(state.get("files"), dict)
+        or not set(state).issubset(
+            {
+                "schema",
+                "base_url",
+                "owner_id",
+                "files",
+                "pending",
+                "workspace_id",
+                "revision",
+                "environment",
+                "mathlib",
+                "input_observations",
+                "libraries",
+                "operation_id",
+                "operation_revision",
+            }
+        )
+    ):
+        raise SessionError(
+            ".leanwarp/session.json belongs to another LeanWarp service or is damaged; "
+            "keep it and sign in with a key for the service it was created with"
+        )
+    _validate_journal(state)
+    return state
+
+
+def project_upload_plan(root: str | Path) -> UploadPlan:
+    """Preview workspace sources from the local journal without signing in."""
+    state = _read_journal(Path(root) / ".leanwarp" / "session.json")
+    environment_files = state.get("input_observations", {}) if state.get("workspace_id") else ()
+    return plan_upload(root, environment_files=environment_files)
 
 
 def check_project(root: str | Path, versions: Mapping[str, Any]) -> dict[str, Any]:
@@ -1684,9 +1704,13 @@ def check_project(root: str | Path, versions: Mapping[str, Any]) -> dict[str, An
 
 
 def _project_report(
-    root: Path, inputs: ProjectInputs, versions: Mapping[str, Any]
+    root: Path,
+    inputs: ProjectInputs,
+    versions: Mapping[str, Any],
+    *,
+    environment_files: Collection[str] = (),
 ) -> dict[str, Any]:
-    upload = plan_upload(root)
+    upload = plan_upload(root, environment_files=environment_files)
     toolchain = str(inputs.request["lean_toolchain"])
     supported = toolchain in listed_toolchains(
         versions, require_mathlib=inputs.plain and inputs.request.get("mathlib", True) is not False
@@ -1712,6 +1736,10 @@ def _project_report(
             else f"LeanWarp does not serve {toolchain}; `leanwarp versions` lists the Lean "
             "versions it serves"
         )
+    elif upload.problems:
+        # The first sync refuses the project for the same reason.
+        report["compatible"] = False
+        report["message"] = upload.problems[0]
     return report
 
 
@@ -1812,7 +1840,7 @@ def _validate_journal(state: dict[str, Any]) -> None:
             and all(
                 isinstance(path, str)
                 and isinstance(digest, str)
-                and re.fullmatch(r"(?:git:)?[0-9a-f]{64}", digest)
+                and re.fullmatch(r"(?:git:|gitblob:)?[0-9a-f]{64}", digest)
                 for path, digest in observed.items()
             )
         )

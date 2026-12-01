@@ -31,9 +31,8 @@ from .errors import (
     WaitError,
 )
 from .outcome import reported
-from .project import plan_upload
 from .resources import published_worker_resources
-from .session import MAX_INLINE_WAIT_SECONDS, ProjectSession
+from .session import MAX_INLINE_WAIT_SECONDS, ProjectSession, project_upload_plan
 from .updates import noted
 
 # Warm checks usually finish within this; a cold start returns a pending operation.
@@ -270,7 +269,7 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
         also each path dependency connect sends: its dir and its files with sizes.
         Needs no key and uploads nothing.
         """
-        report = plan_upload(root).public()
+        report = project_upload_plan(root).public()
         if dependencies:
             report["dependencies"] = dependency_files(root)
         return report

@@ -140,6 +140,12 @@ part of the file. It treats `sorry` as a warning. Before you call a file done,
 run `leanwarp check FILE` without `--draft`: it fails on any error, any `sorry`,
 and any axiom beyond Lean's standard ones.
 
+LeanWarp keeps state, so when you time it, for a benchmark or to compare it
+with local Lean, compare like with like. The first operation on a worker loads
+the project; later ones reuse it, and a draft check redoes only what changed.
+Time first runs against first runs and warm repeats against warm repeats, with
+the same file, mode and Lean version, and say which you measured.
+
 Each operation uploads changed files, waits for the result (30 seconds in the
 CLI, 20 in MCP) and returns it. Read `success` first:
 

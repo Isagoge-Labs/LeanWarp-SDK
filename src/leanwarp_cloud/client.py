@@ -779,6 +779,14 @@ class LeanWarpCloud:
             exchange.check()
             observations = {path: value[0] for path, value in exchange.given.items()}
             observations.update(answered)
+            selected = environment.get("observed_paths")
+            if isinstance(selected, list):
+                # Only what the selected set's build read stays out of source sync; other ready
+                # sets' reads were answered only to choose between them. A service
+                # that does not name them keeps every answer out of source sync.
+                observations = {
+                    path: answer for path, answer in observations.items() if path in selected
+                }
             commits = dict(exchange.committed)
             for path, (_, commit, _) in exchange.given.items():
                 if commit is None:

@@ -13,7 +13,7 @@ import os
 import re
 import stat
 from collections import Counter
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -572,14 +572,21 @@ def collect_lean_sources(
     *,
     max_file_bytes: int = MAX_UPLOAD_BYTES,
     max_total_bytes: int = MAX_UPLOAD_BYTES,
+    environment_files: Collection[str] = (),
 ) -> dict[str, str]:
     """Read regular UTF-8 .lean files below root, excluding links, hidden and ignored paths.
 
-    The selected environment supplies the toolchain and dependencies.
+    The selected environment supplies the toolchain and dependencies, and the
+    ``environment_files``, the files its build read: those are neither read nor
+    counted.
     Symlinks are errors rather than silently dereferenced outside the project.
     """
     plan, sources = _scan_upload(
-        root, max_file_bytes=max_file_bytes, max_total_bytes=max_total_bytes, collect=True
+        root,
+        max_file_bytes=max_file_bytes,
+        max_total_bytes=max_total_bytes,
+        collect=True,
+        environment_files=environment_files,
     )
     if plan.problems:
         raise ProjectError(plan.problems[0])
@@ -591,20 +598,30 @@ def plan_upload(
     *,
     max_file_bytes: int = MAX_UPLOAD_BYTES,
     max_total_bytes: int = MAX_UPLOAD_BYTES,
+    environment_files: Collection[str] = (),
 ) -> UploadPlan:
     """Preview every selected file and problem, without retaining file contents.
 
     Paths matching the project's top-level ``.gitignore`` or ``.leanwarpignore``
-    are skipped, as git would skip them.
+    are skipped, as git would skip them, and so are the ``environment_files``.
     """
     plan, _ = _scan_upload(
-        root, max_file_bytes=max_file_bytes, max_total_bytes=max_total_bytes, collect=False
+        root,
+        max_file_bytes=max_file_bytes,
+        max_total_bytes=max_total_bytes,
+        collect=False,
+        environment_files=environment_files,
     )
     return plan
 
 
 def _scan_upload(
-    root: str | Path, *, max_file_bytes: int, max_total_bytes: int, collect: bool
+    root: str | Path,
+    *,
+    max_file_bytes: int,
+    max_total_bytes: int,
+    collect: bool,
+    environment_files: Collection[str] = (),
 ) -> tuple[UploadPlan, dict[str, str]]:
     """One validation path; only a bounded upload retains source bodies."""
     project = Path(root).resolve(strict=True)
@@ -638,6 +655,9 @@ def _scan_upload(
             if not name.endswith(".lean") or name.startswith(".") or name == "lakefile.lean":
                 continue
             relative = f"{prefix}{name}"
+            if relative in environment_files:
+                # The environment holds it as its build read it; never a source.
+                continue
             if ignored_by(relative):
                 ignored += 1
                 continue

@@ -908,14 +908,24 @@ def _readable_parts(project: Path, readable: tuple[str, ...], path: str) -> list
 
 @dataclass(frozen=True)
 class Commit:
-    """The repository a file was answered from, and its commit then."""
+    """The repository a file was answered from, its commit then, and the file's
+    object in that commit."""
 
     repository: str
     head: str
+    blob: str
 
 
 def _commit_fingerprint(file: str, repository: str, head: str) -> str:
+    """A journal's identity of a file answered from git before ``_blob_fingerprint``:
+    bound to the whole commit, so any later commit needs a reconnect."""
     return "git:" + _sha256(_canonical([os.path.relpath(file, repository), head]))
+
+
+def _blob_fingerprint(file: str, repository: str, blob: str) -> str:
+    """A file answered from git, by its place in the repository and its committed
+    object: a commit that leaves that object there keeps it."""
+    return "gitblob:" + _sha256(_canonical([os.path.relpath(file, repository), blob]))
 
 
 def answer_fingerprints(
@@ -927,7 +937,7 @@ def answer_fingerprints(
         for path, commit in commits.items():
             if path in answers:
                 file = os.path.normpath(project / path)
-                fingerprints[path] = _commit_fingerprint(file, commit.repository, commit.head)
+                fingerprints[path] = _blob_fingerprint(file, commit.repository, commit.blob)
     return fingerprints
 
 
@@ -941,7 +951,7 @@ def observations_match(root: str | Path, saved: Mapping[str, str]) -> bool:
     heads: dict[str, str | None] = {}
     for path, expected in saved.items():
         parts = _readable_parts(project, readable, path)
-        if expected.startswith("git:"):
+        if expected.startswith(("git:", "gitblob:")):
             directory = "/" + "/".join(parts[:-1])
             # Refuse redirected parents before locating the current checkout.
             os.close(_open_path(parts[:-1], path))
@@ -953,7 +963,15 @@ def observations_match(root: str | Path, saved: Mapping[str, str]) -> bool:
             head = heads[top]
             if not head:
                 return False
-            actual = _commit_fingerprint("/" + "/".join(parts), top, head)
+            file = "/" + "/".join(parts)
+            if expected.startswith("git:"):
+                actual = _commit_fingerprint(file, top, head)
+            else:
+                # Never the working copy: the build read the committed bytes.
+                blob = _committed_blob(top, head, os.path.relpath(file, top))
+                if blob is None:
+                    return False
+                actual = _blob_fingerprint(file, top, blob)
         else:
             # Release each file buffer after computing its identity.
             actual = _sha256(_canonical(_answer_at(parts, path, {})))
@@ -1016,22 +1034,27 @@ def _commit_of(parts: list[str], data: bytes, *, deadline: float = math.inf) -> 
     relative = os.path.relpath("/" + "/".join(parts), top)
     if relative.startswith("../"):
         return None
+    blob = hashlib.new(form, b"blob %d\0" % len(data) + data).hexdigest()
+    if _committed_blob(top, head, relative, deadline=deadline) != blob:
+        return None
+    return Commit(top, head, blob)
+
+
+def _committed_blob(
+    top: str, head: str, relative: str, *, deadline: float = math.inf
+) -> str | None:
+    """The object ``head`` holds at ``relative`` if it is a regular file there."""
+    if relative.startswith("../"):
+        return None
     listed = _git(top, "ls-tree", "-z", head, "--", relative, deadline=deadline)
     if not listed:
         return None
     # One entry, for exactly this path: names are matched literally, never as patterns.
     metadata, _, named = listed.split("\0")[0].partition("\t")
     entry = metadata.split(" ")
-    blob = hashlib.new(form, b"blob %d\0" % len(data) + data).hexdigest()
-    if (
-        named != relative
-        or len(entry) != 3
-        or entry[0] not in _REGULAR
-        or entry[1] != "blob"
-        or entry[2] != blob
-    ):
+    if named != relative or len(entry) != 3 or entry[0] not in _REGULAR or entry[1] != "blob":
         return None
-    return Commit(top, head)
+    return entry[2]
 
 
 def committed_bytes(

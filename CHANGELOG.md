@@ -2,6 +2,34 @@
 
 Update an installed SDK with `leanwarp update`.
 
+## 0.2.12
+
+- A connected project whose build read a file committed to Git stays connected
+  across commits that keep that file's committed contents, such as a commit that
+  changes only a proof. A commit that edits, deletes or replaces the file still
+  needs `leanwarp disconnect` and `leanwarp connect`. A project connected with an
+  earlier SDK keeps its earlier behaviour until it connects again.
+- When several ready environments could serve a project, only the files the
+  selected environment's build read are kept out of source sync. A Lean file
+  only another environment read is synced like any other source, so its imports
+  resolve and editing it no longer asks for a reconnect.
+- `AsyncLeanWarpCloud` runs its calls on its own threads, one per slot of
+  `concurrency`, instead of the event loop's default executor, so held calls
+  no longer delay the application's own `asyncio.to_thread` work. A call that
+  has not started when `close()` begins never starts, a call the threads refuse
+  gives its slot back, and a call whose caller stopped waiting no longer
+  reports an unhandled error when it fails.
+- `leanwarp doctor` reports a project as not ready (`compatible: false`, exit
+  1) when its first sync would refuse it, such as for an oversized source, and
+  names the problem in `message`.
+- Files the environment's build read are no longer counted against the upload
+  limits, or read, when sources sync; `leanwarp doctor` counts the same files.
+  A small proof file next to large configuration files now syncs.
+- `leanwarp versions` works without an API key, as the list it prints is
+  public.
+- The agent skill explains how to time LeanWarp fairly: it keeps state, so
+  compare first runs with first runs and warm repeats with warm repeats.
+
 ## 0.2.11
 
 - LeanWarp serves the Lean 4 versions from 4.26.0 that `leanwarp versions`

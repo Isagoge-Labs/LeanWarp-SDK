@@ -40,9 +40,14 @@ from .errors import (
     UsageError,
 )
 from .outcome import Judgement, OperationOutcome, reported
-from .project import plan_upload
 from .resources import published_worker_resources
-from .session import MAX_INLINE_WAIT_SECONDS, ProjectSession, block_seconds, check_project
+from .session import (
+    MAX_INLINE_WAIT_SECONDS,
+    ProjectSession,
+    block_seconds,
+    check_project,
+    project_upload_plan,
+)
 from .updates import noted, update
 
 DEFAULT_WAIT_SECONDS = 30.0
@@ -570,7 +575,9 @@ def parser() -> argparse.ArgumentParser:
     commands.add_parser(
         "environments", help="list this account's environments and their build status"
     )
-    commands.add_parser("versions", help="list the Lean toolchains LeanWarp supports")
+    commands.add_parser(
+        "versions", help="list the Lean toolchains LeanWarp supports (no key needed)"
+    )
     commands.add_parser("resources", help="show worker resources and pricing")
     report = commands.add_parser(
         "feedback",
@@ -839,7 +846,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 0
         if args.command == "files":
-            plan = plan_upload(args.project)
+            plan = project_upload_plan(args.project)
             report = plan.public()
             if args.dependencies:
                 report["dependencies"] = dependency_files(args.project)
@@ -886,6 +893,11 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "doctor" and not signed_in():
             return _check_before_sign_in(args.project)
+        if args.command == "versions" and not signed_in():
+            # The catalog is public, as `doctor` reads it before sign-in.
+            with LeanWarpCloud(None, interface="cli") as cloud:
+                _emit(cloud.versions())
+            return 0
         with load_client(interface="cli") as cloud:
             if args.command == "doctor":
                 return _doctor(cloud, args.project)

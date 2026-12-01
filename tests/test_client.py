@@ -905,7 +905,7 @@ def test_after_a_lost_input_a_reused_committed_answer_carries_its_commits_bytes(
                    "input_requests": sorted(committed)}  # fmt: skip
     for start, restore in ((project, False), (project / "Sub", True)):
         exchange = _Exchange(deadline=time.monotonic() + 30)
-        exchange.give(answers, dict.fromkeys(committed, Commit(str(tmp_path), head)))
+        exchange.give(answers, dict.fromkeys(committed, Commit(str(tmp_path), head, "")))
         exchange.restore = restore
         uploads.clear()
         puts.clear()

@@ -192,7 +192,9 @@ fails with `capacity_unavailable` if it is still waiting for capacity 10 minutes
 after the operation's submission, queueing included (whenever the service
 reclaims an operation and must start a worker for it, the wait starts afresh).
 It then has up to 15 minutes to create the worker and 5 more for it to become
-ready (`worker_start_timeout`). Both failures are retryable, and nothing ran.
+ready (`worker_start_timeout`). If LeanWarp's storage is briefly unavailable while
+a worker starts, the operation fails with `worker_start_unavailable`. All three
+failures are retryable, and nothing ran.
 Uploading files counts against neither limit.
 
 `suggest`, `check_files` and `verify_batch` start new work until the operation's

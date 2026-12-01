@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
+import gc
 import json
 import os
 import re
 import threading
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import httpx
@@ -253,6 +256,113 @@ def test_dataset_runs_need_a_statement_unless_told_otherwise(tmp_path: Path) -> 
     assert asyncio.run(cancelled_then_next()) == 1
     (line,) = (tmp_path / "b.jsonl").read_text().splitlines()
     assert json.loads(line)["target_sha256"] is None
+
+
+def test_async_calls_run_on_their_own_threads_and_release_every_slot() -> None:
+    gate = threading.Event()
+
+    paths: list[str] = []
+
+    def held(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        gate.wait(5)
+        if request.url.path.endswith("/w-fails"):
+            return httpx.Response(400, json={"error": {"code": "invalid_request"}})
+        return httpx.Response(200, json={"workspace_id": "w0", "revision": 0})
+
+    async def exercise() -> list[object]:
+        loop = asyncio.get_running_loop()
+        unhandled: list[object] = []
+        loop.set_exception_handler(lambda _, context: unhandled.append(context["message"]))
+        # The application's default pool is small and shared; held calls never fill it.
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        client = AsyncLeanWarpCloud(
+            "secret",
+            base_url="https://cloud.example",
+            transport=httpx.MockTransport(held),
+            concurrency=2,
+        )
+        calls = [asyncio.create_task(client.workspace(name)) for name in ("w0", "w-fails")]
+        await asyncio.sleep(0.1)
+        assert await asyncio.wait_for(asyncio.to_thread(lambda: "free"), 2) == "free"
+        # A call whose caller stopped waiting fails without an unhandled error.
+        calls[1].cancel()
+        gate.set()
+        assert (await calls[0])["workspace_id"] == "w0"
+        # A call the pool queues but cannot start a thread for is refused: it never
+        # runs, and its slot comes back.
+        threads = client._threads
+        assert threads is not None
+        sent = len(paths)
+
+        def no_thread() -> None:
+            raise RuntimeError("can't start new thread")
+
+        threads._adjust_thread_count = no_thread  # type: ignore[method-assign]
+        with pytest.raises(RuntimeError):
+            await client.workspace("w1")
+        del threads._adjust_thread_count
+        # Close runs on the client's threads, not the application's busy pool.
+        busy = threading.Event()
+        blocked = asyncio.ensure_future(asyncio.to_thread(busy.wait, 5))
+        await asyncio.wait_for(client.close(), 5)
+        busy.set()
+        await blocked
+        assert len(paths) == sent
+        # A close cancelled before its transport fails leaves no unhandled error, and
+        # the transport closes with the closing caller's context variables.
+        seen: list[str | None] = []
+        caller = contextvars.ContextVar[str]("caller")
+
+        class FailingClose(httpx.MockTransport):
+            def close(self) -> None:
+                seen.append(caller.get(None))
+                raise RuntimeError("transport close failed")
+
+        failing = AsyncLeanWarpCloud(
+            "secret", base_url="https://cloud.example", transport=FailingClose(held)
+        )
+        caller.set("closing")
+        closing = asyncio.ensure_future(failing.close())
+        await asyncio.sleep(0)
+        closing.cancel()
+        cleanup = failing._cleanup
+        assert cleanup is not None
+        await asyncio.wait([cleanup])
+        del failing, cleanup, closing
+        gc.collect()
+        assert seen == ["closing"]
+        return unhandled
+
+    assert asyncio.run(exercise()) == []
+
+
+def test_async_close_can_retry_a_refused_thread_start(monkeypatch):
+    closed = []
+
+    class CountingTransport(httpx.MockTransport):
+        def close(self):
+            closed.append(True)
+
+    async def exercise():
+        client = AsyncLeanWarpCloud(
+            "secret",
+            base_url="https://cloud.example",
+            transport=CountingTransport(lambda _: httpx.Response(200)),
+        )
+        with monkeypatch.context() as patch:
+
+            def refuse_start(thread):
+                raise RuntimeError("thread refused")
+
+            patch.setattr(threading.Thread, "start", refuse_start)
+            with pytest.raises(RuntimeError, match="thread refused"):
+                await client.close()
+        assert not closed
+        await asyncio.gather(client.close(), client.close())
+        assert closed == [True]
+
+    asyncio.run(exercise())
 
 
 def test_a_chunk_cut_off_while_writing_is_replayed_exactly_as_sent(

@@ -2,9 +2,11 @@
 
 Every method of `LeanWarpCloud` is available as a coroutine with the same
 arguments, retries, deadlines and result. Calls made together run together, up
-to ``concurrency`` at a time, over one connection pool. Cancelling a coroutine
-stops waiting for its call; the call itself still ends by its own deadline and
-keeps its place in ``concurrency`` until then. ``close`` waits for such calls.
+to ``concurrency`` at a time, over one connection pool, on the client's own
+threads: never the event loop's default executor, which the application's own
+thread work shares. Cancelling a coroutine stops waiting for its call; the call
+itself still ends by its own deadline and keeps its place in ``concurrency``
+until then. ``close`` waits for such calls.
 """
 
 from __future__ import annotations
@@ -12,7 +14,9 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import functools
+import threading
 from collections.abc import Awaitable, Callable
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from .client import LeanWarpCloud
@@ -48,6 +52,10 @@ class AsyncLeanWarpCloud:
         self._idle = asyncio.Event()
         self._idle.set()
         self._closing = False
+        # One thread per slot, made as calls need them: an admitted call starts at once.
+        self._threads: ThreadPoolExecutor | None = None
+        # Close's one cleanup, shared by every close and finished even if they are cancelled.
+        self._cleanup: asyncio.Future[None] | None = None
 
     def __getattr__(self, name: str) -> Callable[..., Awaitable[Any]]:
         method = getattr(LeanWarpCloud, name, None)
@@ -75,30 +83,75 @@ class AsyncLeanWarpCloud:
             except BaseException:
                 leave()
                 raise
-            if self.closing():
-                slots.release()
-                leave()
-                raise UsageError("the client is closed")
+            released = False
 
             def finished() -> None:
-                slots.release()
-                leave()
+                # Exactly once, whether the call ran or never started.
+                nonlocal released
+                if not released:
+                    released = True
+                    slots.release()
+                    leave()
+
+            if self.closing():
+                finished()
+                raise UsageError("the client is closed")
 
             def work() -> Any:
                 # The slot follows the thread, not the await: a cancelled caller's
                 # call keeps its place until it ends by its own deadline.
                 try:
+                    if self._closing:
+                        # Close began before this call started: it never starts.
+                        raise UsageError("the client is closed")
                     return method(self.client, *args, **kwargs)
                 finally:
                     loop.call_soon_threadsafe(finished)
 
-            # Shielded, so a cancellation never stops the work before it starts:
-            # its thread always runs, and always gives the slot back.
-            # The caller's context variables go with it, as asyncio.to_thread does.
-            context = contextvars.copy_context()
-            return await asyncio.shield(loop.run_in_executor(None, context.run, work))
+            def settled(future: asyncio.Future[Any]) -> None:
+                if future.cancelled():
+                    # Cancelled before its thread took it: ``work`` never ran.
+                    finished()
+                else:
+                    # Observed here, so a call whose caller stopped waiting is never
+                    # reported as an unhandled failure; a waiting caller still gets it.
+                    future.exception()
+
+            try:
+                future = self._submit(work)
+            except BaseException:
+                finished()
+                raise
+            future.add_done_callback(settled)
+            # Shielded, so a cancellation never stops the work once it is handed over.
+            return await asyncio.shield(future)
 
         return call
+
+    def _executor(self) -> ThreadPoolExecutor:
+        if self._threads is None:
+            self._threads = ThreadPoolExecutor(self._concurrency, thread_name_prefix="leanwarp")
+        return self._threads
+
+    def _submit(self, work: Callable[[], Any]) -> asyncio.Future[Any]:
+        # ThreadPoolExecutor can queue a call and then raise when starting a thread.
+        # Only an accepted submission may touch the transport.
+        handed = threading.Event()
+        accepted = False
+        context = contextvars.copy_context()
+
+        def run() -> Any:
+            handed.wait()
+            if accepted:
+                return context.run(work)
+            return None
+
+        try:
+            future = asyncio.get_running_loop().run_in_executor(self._executor(), run)
+            accepted = True
+            return future
+        finally:
+            handed.set()
 
     def closing(self) -> bool:
         """Whether close has begun: new calls, and calls still queued, are refused."""
@@ -107,8 +160,27 @@ class AsyncLeanWarpCloud:
     async def close(self) -> None:
         """Refuse new calls, wait for running ones to end, then close the pool."""
         self._closing = True
-        await asyncio.shield(self._idle.wait())
-        await asyncio.to_thread(self.client.close)
+        if self._cleanup is None:
+            self._cleanup = asyncio.ensure_future(self._close())
+            # Observed, so a failure no close is still awaiting is never reported as
+            # unhandled; every close awaiting it still raises it.
+            self._cleanup.add_done_callback(lambda done: done.cancelled() or done.exception())
+        await asyncio.shield(self._cleanup)
+
+    async def _close(self) -> None:
+        await self._idle.wait()
+        try:
+            try:
+                cleanup = self._submit(self.client.close)
+            except BaseException:
+                # The transport was never touched. A later close can submit again.
+                self._cleanup = None
+                raise
+            await cleanup
+        finally:
+            if self._threads is not None:
+                self._threads.shutdown(wait=False)
+                self._threads = None
 
     async def __aenter__(self) -> AsyncLeanWarpCloud:
         return self

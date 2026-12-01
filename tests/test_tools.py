@@ -553,9 +553,24 @@ def test_doctor_checks_a_project_against_the_public_catalog_before_sign_in(
     assert request.url == "https://public.example/v1/leanwarp/versions"
     assert "Authorization" not in request.headers
     assert not (tmp_path / ".leanwarp").exists()
+    # A source the first sync would refuse makes the project not ready.
+    oversized = tmp_path / "Big.lean"
+    oversized.write_text("-- " + "x" * 1024 * 1024 + "\n")
+    assert cli.main(["--project", str(tmp_path), "doctor"]) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["compatible"] is False
+    assert report["message"] == report["upload"]["problems"][0]
+    assert report["message"].startswith("Big.lean is larger than")
+    oversized.unlink()
     (tmp_path / "lean-toolchain").write_text("leanprover/lean4:v4.99.0\n")
     assert cli.main(["--project", str(tmp_path), "doctor"]) == 1
     assert "does not serve" in json.loads(capsys.readouterr().out)["message"]
+    # The catalog is public: listing it needs no key either.
+    service.requests.clear()
+    assert cli.main(["versions"]) == 0
+    assert json.loads(capsys.readouterr().out)["toolchains"]
+    (request,) = service.requests
+    assert "Authorization" not in request.headers
 
 
 def _batch(status: str, entries: list[str]) -> dict[str, Any]:

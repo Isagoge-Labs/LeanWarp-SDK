@@ -14,7 +14,7 @@ A **workspace** holds the project's uploaded files and results on LeanWarp. A
 | `auth login [--no-browser]`, `auth logout` | Open the dashboard to create a key, then save the key you paste. `logout` forgets the key on this machine. |
 | `setup [--agent NAME] [--no-mcp]` | Install the skill and MCP server for the agents installed here: Claude Code, Codex, Cursor and `~/.agents`. No key needed. |
 | `setup --remove [--agent NAME]` | Remove what `setup` recorded installing in `~/.config/leanwarp/setup.json`, and only what is still as it wrote it: a changed file or entry stays and is reported `modified`. Without a record, nothing is removed. |
-| `update` | Upgrade `leanwarp` to the latest release and refresh the skills `setup` installed. |
+| `update` | Upgrade `leanwarp` to the latest release and refresh the skills `setup` installed. An MCP server running the installed command from 0.2.13 picks up compatible updates between calls. |
 | `doctor` | Show the project's toolchain, its environment and whether it runs, and summarise the upload. Starts no worker. Before you sign in, it checks the toolchain against the supported ones. |
 | `files [--dependencies]` | List the workspace Lean files that would upload, their sizes and any problems. `--dependencies` adds the path-dependency files `connect` sends, with their sizes. No key needed. |
 | `connect [--timeout SECONDS] [--retry] [--max-spend USD] [--ephemeral] [--no-mathlib] [--library PACKAGE/TARGET]` | Build the project's environment once, wait until it is ready, and create the project's workspace. `--retry` builds again after a failure you fixed. The default wait is four hours. If it expires, run the same `connect` again to rejoin the build. `--max-spend` caps workspace use; a new environment build uses account credit separately. `--ephemeral` makes it this run's alone, for `stop --delete` to delete. `--no-mathlib` runs plain Lean files on core Lean alone. `--library` also builds that library of a dependency, such as `mathlib/Archive`; repeat it for more. |
@@ -352,7 +352,15 @@ Any result, from the CLI or MCP, can also carry `update_available` (with
 `current`, `latest` and `command`) when the service names a newer SDK release,
 and `sunset`, the date it stops accepting this one, when it names that.
 An SDK older than the service's minimum is refused with `sdk_upgrade_required`
-until you update it with `leanwarp update`. An SDK installed from GitHub before
+until you update it with `leanwarp update`. If the running MCP server is 0.2.12
+or earlier, restart the client once after the update. From 0.2.13 the installed
+command switches to a compatible release on the same connection when idle. If it cannot, it keeps
+serving on the older release and tries again on later requests; meanwhile its
+successful results carry `update_installed` (`installed`, `running` and
+`message`). Only a switch that keeps failing needs the MCP client restarted.
+A server run with `uvx leanwarp` without installing comes from uv's cache, which
+`leanwarp update` does not change; install the command (`uv tool install
+leanwarp`) and point the MCP client at it so updates reach the running server. An SDK installed from GitHub before
 the PyPI package (`leanwarp-sdk`) has no `update`. Replace it with `uv tool
 uninstall leanwarp-sdk && uv tool install leanwarp`.
 

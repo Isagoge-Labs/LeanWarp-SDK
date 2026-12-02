@@ -165,6 +165,7 @@ def test_update_upgrades_then_refreshes_skills_with_the_new_release(monkeypatch)
     report = updates.update(run=run)
     assert report["status"] == "updated" and report["version"] == "9.9.9"
     assert report["previous"] == __version__ and report["skills_refreshed"] == ["/s"]
+    assert "compatible updates" in report["next"] and "uvx" in report["next"]
     assert commands[0] == ["uv", "tool", "upgrade", "leanwarp"]
     assert commands[1][0].endswith("/leanwarp") and commands[2][-2:] == ["setup", "--refresh"]
     failed = updates.update(run=lambda command: completed(1))

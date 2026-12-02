@@ -24,7 +24,7 @@ as workspace sources; the environment supplies Lean and every dependency.
 
 ## Set up
 
-New connections require SDK 0.2.10 or later; `--no-mathlib` and `--library` require 0.2.11. Check `leanwarp --version` before connecting, and run `leanwarp update` if it is older.
+New connections require LeanWarp SDK 0.2.13 or later. Check `leanwarp --version` before connecting, and run `leanwarp update` if it is older.
 
 Skip any step that is already done.
 
@@ -121,11 +121,14 @@ without a cap keeps the existing one. A new environment build uses prepaid credi
 separately from the workspace cap; plain files and ready environments need no build. Change an existing cap in the dashboard;
 don't create another workspace to get around it.
 
-When a result includes `update_available`, tell the user once that a new
-LeanWarp release is out and that `leanwarp update` installs it. Don't update in
-the middle of their task unless they ask; an MCP client must be restarted after
-an update. If a command fails with `sdk_upgrade_required`, stop and ask the user
-to run `leanwarp update` and restart.
+When a result includes `update_available`, a new LeanWarp release is out. Run
+`leanwarp update` yourself between tasks, never in the middle of the user's
+work, and tell the user in one line that you did. If a command fails with
+`sdk_upgrade_required`, run `leanwarp update` yourself and retry the command;
+only an agent without a shell asks the user to run it. A server running 0.2.12
+or earlier needs one client restart after updating. From 0.2.13 the installed
+command picks up compatible updates between calls. For a separately cached or
+version-pinned `uvx` command, update the client configuration and relaunch it.
 
 ## Work in a loop
 

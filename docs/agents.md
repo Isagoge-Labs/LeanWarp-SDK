@@ -30,6 +30,8 @@ as setup wrote it; anything you have changed since stays and is reported. Add
 
 Then run `leanwarp auth login` yourself and restart the agent. Later,
 `leanwarp update` upgrades the command and refreshes the installed skills.
+Restart the client once when upgrading a server running 0.2.12 or earlier. From
+0.2.13 the installed command picks up compatible updates between calls.
 
 ## The instruction
 
@@ -105,6 +107,9 @@ without installing the command, let
   }
 }
 ```
+
+That copy comes from uv's cache, so `leanwarp update` does not reach it; with
+the installed command, a server running 0.2.13 or later picks up compatible updates between calls.
 
 The server starts even before you sign in, so the agent can read its guides.
 Tools that need LeanWarp then explain how to sign in.

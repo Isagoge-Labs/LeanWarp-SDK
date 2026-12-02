@@ -27,6 +27,8 @@ _latest: list[str] = []
 # When the service stops accepting this release, once a response has named a date.
 _sunset: list[str] = []
 _sunset_lock = threading.Lock()
+# A release installed while this MCP server ran that it could not switch to.
+_unswitched: list[str] = []
 
 
 def release(version: str) -> tuple[tuple[int, ...], bool] | None:
@@ -77,10 +79,29 @@ def notice() -> dict[str, Any] | None:
     }
 
 
+def unswitched(installed: str | None) -> None:
+    """Record the installed release this MCP server could not switch to, or None."""
+    _unswitched[:] = [] if installed is None else [installed]
+
+
 def noted(result: dict[str, Any]) -> dict[str, Any]:
-    """The result, with `update_available` added when there is a newer release."""
+    """The result, with `update_available` added when there is a newer release, and
+    `update_installed` when this MCP server could not switch to an installed one."""
     update = notice()
-    return {**result, "update_available": update} if update is not None else result
+    if update is not None:
+        result = {**result, "update_available": update}
+    if _unswitched:
+        result = {
+            **result,
+            "update_installed": {
+                "installed": _unswitched[0],
+                "running": __version__,
+                "message": "this MCP server could not switch to the installed release yet "
+                "and keeps running the older one; it tries again on later requests, and "
+                "only if this persists does restarting the MCP client run the new one",
+            },
+        }
+    return result
 
 
 def upgrade_command(
@@ -166,7 +187,7 @@ def update(*, run: Run = _run) -> dict[str, Any]:
             **report,
             "status": "skills_not_refreshed",
             "message": "leanwarp was upgraded, but its installed skills were not refreshed; "
-            "run `leanwarp setup --refresh`, then restart your agent",
+            "run `leanwarp setup --refresh`",
         }
     if left:
         # Setup never writes over a file that is not its own, so these keep old text.
@@ -177,11 +198,15 @@ def update(*, run: Run = _run) -> dict[str, Any]:
             "skill_files_left": left,
             "message": "leanwarp was upgraded, but some installed skill files were left as "
             "they are because they are no longer the ones setup wrote; replace or remove "
-            "them, run `leanwarp setup --refresh`, then restart your agent",
+            "them, then run `leanwarp setup --refresh`",
         }
+    if version == __version__:
+        return {**report, "status": "current", "skills_refreshed": skills}
     return {
         **report,
-        "status": "updated" if version != __version__ else "current",
+        "status": "updated",
         "skills_refreshed": skills,
-        "next": "restart your agent or MCP client so it runs the new version",
+        "next": "MCP servers using this installation from 0.2.13 pick up compatible updates "
+        "between calls. Restart a server running 0.2.12 or earlier once. For a separate "
+        "uvx installation, update the client configuration and relaunch it.",
     }

@@ -30,6 +30,7 @@ from .errors import (
     UsageError,
     WaitError,
 )
+from .mcp_stdio import WORK
 from .outcome import reported
 from .resources import published_worker_resources
 from .session import MAX_INLINE_WAIT_SECONDS, ProjectSession, project_upload_plan
@@ -50,12 +51,13 @@ async def _in_thread(function: Callable[[], T]) -> T:  # noqa: UP047 - as _safe_
 
     A cancelled call's thread still finishes, since it may own a journaled write.
     Its outcome is then dropped for the cancellation: MCP answers a cancelled
-    request itself, and a second answer would close the connection.
+    request itself, and a second answer would close the connection. The server
+    never switches to a newly installed release while such a thread runs.
     """
     import anyio
 
     try:
-        return await anyio.to_thread.run_sync(function)
+        return await anyio.to_thread.run_sync(partial(WORK.run, function))
     finally:
         await anyio.lowlevel.checkpoint_if_cancelled()
 
@@ -201,8 +203,15 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
                     job["error"] = error
 
             job["thread"] = threading.Thread(target=run, name="leanwarp-connect", daemon=True)
+            # Its outcome and the arguments a follow-up joins exist only in memory, so
+            # the server switches to a new release only once a call has claimed it.
+            WORK.enter()
+            try:
+                job["thread"].start()
+            except BaseException:
+                WORK.leave()
+                raise
             jobs.append(job)
-            job["thread"].start()
             return job
 
     def shown(operation: dict[str, Any], detail: Detail) -> dict[str, Any]:
@@ -358,6 +367,7 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
                     "to see this project's connection",
                 }
             job["claimed"] = True
+            WORK.leave()
             if jobs and jobs[0] is job:
                 jobs.clear()
         if "error" in job:
@@ -960,6 +970,10 @@ def _summarized(status: dict[str, Any]) -> dict[str, Any]:
 
 
 def serve(root: str) -> None:
+    import anyio
+
+    from .mcp_stdio import serve as serve_stdio
+
     clients: list[LeanWarpCloud] = []
 
     def connect() -> LeanWarpCloud:
@@ -967,7 +981,7 @@ def serve(root: str) -> None:
         return clients[-1]
 
     try:
-        create_server(connect, root).run(transport="stdio")
+        anyio.run(serve_stdio, create_server(connect, root))
     finally:
         for client in clients:
             client.close()

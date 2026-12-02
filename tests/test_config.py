@@ -63,7 +63,7 @@ def test_unknown_interface_is_rejected_before_any_request():
 def test_entry_points_name_their_interface(monkeypatch):
     from contextlib import nullcontext
 
-    from leanwarp_cloud import cli, mcp_server
+    from leanwarp_cloud import cli, mcp_server, mcp_stdio
 
     loaded = []
 
@@ -83,12 +83,12 @@ def test_entry_points_name_their_interface(monkeypatch):
         def __init__(self, connect, _root):
             self.connect = connect
 
-        def run(self, *, transport):
-            assert transport == "stdio"
-            self.connect()
+    async def serve(server):
+        server.connect()
 
     monkeypatch.setattr(mcp_server, "load_client", load)
     monkeypatch.setattr(mcp_server, "create_server", Server)
+    monkeypatch.setattr(mcp_stdio, "serve", serve)
     mcp_server.serve("/tmp/project")  # noqa: S108 - never touched; the server is replaced
     assert loaded == ["cli", "mcp"]
 

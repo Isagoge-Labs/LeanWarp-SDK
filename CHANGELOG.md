@@ -2,6 +2,26 @@
 
 Update an installed SDK with `leanwarp update`.
 
+## 0.2.13
+
+- `leanwarp mcp` switches to a release installed while it runs, such as by
+  `leanwarp update`, by itself: between requests, once none of its work is still
+  running, on the same connection, and then tells the client its tools changed.
+  Operations started before the switch can still be waited on and cancelled.
+  Updating no longer means restarting the agent or MCP client. If the server
+  cannot switch, it keeps serving on the older release, tries again on later
+  requests, and its successful results carry `update_installed`.
+- The agent skill runs `leanwarp update` itself: between tasks when a result
+  carries `update_available`, and straight away, retrying the command, when the
+  service answers `sdk_upgrade_required`.
+- LeanWarp requires 0.2.13: older SDKs are refused new work with
+  `sdk_upgrade_required` (they can still read results, cancel, stop and delete).
+  Coming from 0.2.12 or earlier, restart your agent or MCP client once after
+  updating. From this release, the installed command picks up compatible updates
+  between calls. A separate `uvx` installation has its own version.
+- If your workspace’s worker is starting or stopping, the API returns HTTP 503
+  (`workspace_busy`). Retry after the delay in the `Retry-After` header.
+
 ## 0.2.12
 
 - A connected project whose build read a file committed to Git stays connected

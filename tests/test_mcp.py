@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +13,7 @@ import pytest
 from leanwarp_cloud import LeanWarpCloud
 from leanwarp_cloud.compact import compact
 from leanwarp_cloud.mcp_server import create_server
+from leanwarp_cloud.mcp_stdio import WORK
 
 from .test_session import Service
 
@@ -100,6 +102,8 @@ def test_a_cancelled_tool_call_leaves_the_connection_usable(served):
                 await anyio.to_thread.run_sync(entered.wait, 5)
                 await client.send_notification(types.ClientNotification(cancelled))
                 await anyio.sleep(0.1)
+                # Answered, but its thread still runs: the server must not switch releases.
+                assert not WORK.close()
                 # The shielded thread finishes after MCP has answered the cancellation.
                 release.set()
             with anyio.fail_after(5):
@@ -348,3 +352,216 @@ def test_the_compact_form_says_whether_the_work_was_decided():
     rejection = {"status": "rejected", "failure": {"kind": "axioms"}, "diagnostics": []}
     refused = compact(reported(operation(rejection)))
     assert (refused["success"], refused["decided"]) == (False, True)
+
+
+def test_mcp_switches_to_an_installed_release_on_the_same_connection(tmp_path):
+    """`leanwarp update` replaces the package under a running server. The server
+    switches between requests, never during one, and the client sees one session."""
+    import shutil
+    import sys
+    import threading
+
+    import anyio
+    from leanwarp_cloud import __version__
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+
+    from .test_tools import TEST_KEY, TEST_ORIGIN_VARIABLE, local_api, project
+
+    # First on the server's path, so the release found here is the installed one.
+    installed = tmp_path / "installed"
+    installed.mkdir()
+    root = tmp_path / "project"
+    root.mkdir()
+    project(root)
+
+    def install(version: str, *, importable: bool = True) -> None:
+        for previous in installed.iterdir():
+            shutil.rmtree(previous)
+        record = installed / f"leanwarp-{version}.dist-info"
+        record.mkdir()
+        (record / "METADATA").write_text(
+            f"Metadata-Version: 2.1\nName: leanwarp\nVersion: {version}\n"
+        )
+        if not importable:  # as when the upgrade is caught half-way
+            (installed / "leanwarp_cloud").mkdir()
+            (installed / "leanwarp_cloud" / "__init__.py").write_text("raise ImportError\n")
+
+    with local_api() as (service, origin):
+        handle = service.handle
+        polled = threading.Event()
+
+        def answering(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/cancel"):
+                return httpx.Response(200, json={**service.operation, "state": "cancelled"})
+            if "/operations/" in request.url.path:
+                polled.set()
+            return handle(request)
+
+        service.handle = answering  # type: ignore[method-assign]
+        written: list[dict[str, Any]] = []  # every message the server wrote, in order
+        running = f"leanwarp-sdk/{__version__} (mcp)"
+
+        def senders(since: int) -> set[str]:
+            """The SDK releases that made the service requests after `since`."""
+            return {request.headers["User-Agent"] for request in service.requests[since:]}
+
+        async def tool(client: Any, name: str, **arguments: Any) -> dict[str, Any]:
+            result = await client.call_tool(name, arguments)
+            assert not result.isError, result
+            return json.loads(result.content[0].text)
+
+        async def exercise(client: Any) -> None:
+            await client.initialize()
+            await tool(client, "connect")
+            service.pending_polls = 10**6
+            started = await tool(client, "check", file="Main.lean", wait_seconds=0.2)
+            operation_id = started["operation_id"]
+            assert started["success"] is None
+
+            # A release that does not start is not switched to; the results say so.
+            install("9.9.8", importable=False)
+            since = len(service.requests)
+            failed = await tool(client, "status", operation_id=operation_id)
+            assert failed["update_installed"] == {
+                "installed": "9.9.8",
+                "running": __version__,
+                "message": failed["update_installed"]["message"],
+            }
+            assert senders(since) == {running}
+
+            # A working release lands while a call is in flight, and another call
+            # arrives meanwhile: both are answered by the running release.
+            polled.clear()
+            async with anyio.create_task_group() as calls:
+                calls.start_soon(
+                    partial(tool, client, "wait", timeout=3, operation_id=operation_id)
+                )
+                await anyio.to_thread.run_sync(polled.wait, 10)
+                install("9.9.9")
+                await tool(client, "status", operation_id=operation_id)
+            assert senders(since) == {running}
+            assert not any(message.get("method") for message in written)
+
+            # The next call switches first and is answered by the installed release.
+            since, shown = len(service.requests), len(written)
+            waited = await tool(client, "wait", timeout=0.5, operation_id=operation_id)
+            assert waited["operation_id"] == operation_id and "update_installed" not in waited
+            assert senders(since) == {"leanwarp-sdk/9.9.9 (mcp)"}
+            notices = [message.get("method") for message in written[shown:]]
+            assert notices.count("notifications/tools/list_changed") == 1
+            assert "notifications/resources/list_changed" not in notices
+            assert "check" in {listed.name for listed in (await client.list_tools()).tools}
+            # The journal still names the operation, and the project lock is free.
+            cancelled = await tool(client, "cancel")
+            assert cancelled["operation_id"] == operation_id
+            assert senders(since) == {"leanwarp-sdk/9.9.9 (mcp)"}
+
+        async def run() -> None:
+            parameters = StdioServerParameters(
+                command=sys.executable,
+                args=["-m", "leanwarp_cloud.cli", "--project", str(root), "mcp"],
+                env={
+                    TEST_ORIGIN_VARIABLE: origin,
+                    "LEANWARP_API_KEY": TEST_KEY,
+                    "PYTHONPATH": str(installed),
+                },
+            )
+            async with stdio_client(parameters) as (read, write):
+                recorded, relayed = anyio.create_memory_object_stream[Any](0)
+
+                async def record() -> None:
+                    async with recorded:
+                        async for item in read:
+                            if not isinstance(item, Exception):
+                                written.append(item.message.model_dump(exclude_none=True))
+                            await recorded.send(item)
+
+                async with anyio.create_task_group() as tasks:
+                    tasks.start_soon(record)
+                    async with ClientSession(relayed, write) as client:
+                        with anyio.fail_after(60):
+                            await exercise(client)
+                    tasks.cancel_scope.cancel()
+
+        asyncio.run(run())
+        # One initialize answer reached the client: the new release replayed its own.
+        assert sum("serverInfo" in message.get("result", {}) for message in written) == 1
+
+
+def test_a_failed_switch_keeps_serving_on_the_running_release(monkeypatch):
+    import threading
+
+    import anyio
+    from leanwarp_cloud import mcp_stdio, updates
+
+    connection = mcp_stdio._Connection(Any, None)
+    connection.initialize, connection.protocol, connection.initialized = {}, "2025-06-18", True
+
+    async def ready(_installed: str) -> None:
+        return None
+
+    async def unchanged() -> str:
+        return ""
+
+    started = threading.Event()
+    early: list[bool] = []
+
+    def refused(*_arguments: Any) -> None:
+        # No worker thread starts while the process is being replaced.
+        threading.Thread(target=WORK.run, args=(started.set,), daemon=True).start()
+        early.append(started.wait(0.2))
+        raise OSError(2, "No such file or directory")
+
+    monkeypatch.setattr(mcp_stdio, "installed_version", lambda: "9.9.9")
+    monkeypatch.setattr(connection, "_probe", ready)
+    monkeypatch.setattr(connection, "_resources", unchanged)
+    monkeypatch.setattr(mcp_stdio.os, "execve", refused)
+    try:
+        anyio.run(connection._switch, b"{}\n")
+        assert early == [False] and started.wait(5)
+        assert connection.failed is not None and connection.failed[0] == "9.9.9"
+        assert updates.noted({})["update_installed"]["installed"] == "9.9.9"
+    finally:
+        updates.unswitched(None)
+
+
+def test_a_switch_runs_the_launcher_a_link_names(tmp_path, monkeypatch):
+    # `uv tool upgrade` relinks the name on PATH after updating its target.
+    import os
+    import sys
+
+    from leanwarp_cloud import mcp_stdio
+
+    launcher = tmp_path / "launcher"
+    launcher.write_text("")
+    (tmp_path / "leanwarp").symlink_to(launcher)
+    linked = str(tmp_path / "leanwarp")
+    monkeypatch.setattr(sys, "orig_argv", ["python3", "-I", linked, "mcp"])
+    monkeypatch.setattr(sys, "argv", [linked, "mcp"])
+    assert mcp_stdio._command() == [sys.executable, "-I", os.path.realpath(launcher), "mcp"]
+    # A module run keeps its command line.
+    monkeypatch.setattr(sys, "orig_argv", ["python3", "-m", "leanwarp_cloud.cli", "mcp"])
+    monkeypatch.setattr(sys, "argv", [str(tmp_path / "cli.py"), "mcp"])
+    assert mcp_stdio._command() == [sys.executable, "-m", "leanwarp_cloud.cli", "mcp"]
+
+
+@pytest.mark.parametrize("case", ["compatible", "different_protocol", "rejected_initialize"])
+def test_switch_probe_requires_the_existing_session_to_initialize(case):
+    import sys
+
+    import anyio
+    from leanwarp_cloud import __version__, mcp_stdio
+    from mcp import types
+
+    connection = mcp_stdio._Connection(Any, None)
+    connection.command = [sys.executable, "-m", "leanwarp_cloud.cli", "mcp"]
+    connection.initialize = {"capabilities": {}, "clientInfo": {"name": "client", "version": "1"}}
+    connection.protocol = types.LATEST_PROTOCOL_VERSION
+    if case == "different_protocol":
+        # MCP offers a supported version when it cannot accept the requested one.
+        connection.protocol = "2099-01-01"
+    elif case == "rejected_initialize":
+        del connection.initialize["clientInfo"]
+    problem = anyio.run(connection._probe, __version__)
+    assert (problem is None) == (case == "compatible")

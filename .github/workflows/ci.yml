@@ -39,7 +39,12 @@ jobs:
           uv venv --python "$PYTHON_VERSION" .venv
           wheels=(dist/*.whl)
           test "${#wheels[@]}" -eq 1
-          uv pip install --python .venv/bin/python "${wheels[0]}[test]"
+          constraints=()
+          if [[ "$PYTHON_VERSION" == "3.12" ]]; then
+            # Exercise the oldest supported MCP. The other Python jobs resolve the latest.
+            constraints+=(mcp==1.26.0)
+          fi
+          uv pip install --python .venv/bin/python "${wheels[0]}[test]" "${constraints[@]}"
           .venv/bin/python -I -m pytest -q
           .venv/bin/leanwarp --help
           .venv/bin/leanwarp skill > /dev/null

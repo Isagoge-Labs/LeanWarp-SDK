@@ -1126,6 +1126,7 @@ def test_mcp_connect_returns_while_the_build_goes_on_answering(tmp_path, monkeyp
     from leanwarp_cloud import client as client_module
     from leanwarp_cloud import mcp_server
     from leanwarp_cloud.mcp_server import create_server
+    from leanwarp_cloud.mcp_stdio import WORK
 
     from .test_environment_compatibility import api, lake_project
 
@@ -1169,6 +1170,8 @@ def test_mcp_connect_returns_while_the_build_goes_on_answering(tmp_path, monkeyp
             begun = time.monotonic()
             first = await call("connect")
             assert time.monotonic() - begun < 0.85
+            # The job counts as work from the start, before its thread runs.
+            assert not WORK.close()
             monkeypatch.setattr(mcp_server.threading.Thread, "start", start)
             assert first["state"] == "building"
             # The build's read is still answered after the call returned.
@@ -1202,6 +1205,19 @@ def test_mcp_connect_returns_while_the_build_goes_on_answering(tmp_path, monkeyp
             outcomes = sorted([first, second], key=lambda item: "workspace_id" not in item)
             assert outcomes[0]["workspace_id"] == "w"
             assert outcomes[1]["state"] == "reported" and "doctor" in outcomes[1]["message"]
+            # A finished outcome nobody has claimed still holds off a switch.
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(server.call_tool("connect", {}), timeout=0.001)
+            for _ in range(200):
+                if (await call("doctor")).get("connect", {}).get("state") == "finished":
+                    break
+                await asyncio.sleep(0.02)
+            else:
+                pytest.fail("the connect never finished")
+            assert not WORK.close()
+            assert (await call("connect"))["workspace_id"] == "w"
+            assert WORK.close()
+            WORK.reopen()
 
         asyncio.run(exercise())
     assert service.workspace_count == 1

@@ -432,7 +432,7 @@ do next. It may change. Common codes:
 | `preview_changed` | 409 | The deletion would now affect a different number of workspaces; `affected_workspaces` is the current one. |
 | `project_data_erasing` | 409 | Your project data is being erased; nothing new can be added until that completes. |
 | `revision_conflict` | 409 | `expected_revision` is out of date. |
-| `workspace_busy` | 409 | Another operation is running in the workspace. |
+| `workspace_busy` | 409 or 503 | Another operation is running in the workspace (`reason`: `operation_active`, 409). With 503, `Retry-After` and `reason` `worker_starting` or `worker_stopping`, its worker is starting or stopping, as it is for some seconds after a stop: retry then. |
 | `idempotency_conflict` | 409 | The `Idempotency-Key` was used for a different request. |
 | `operation_expired` | 409 | The request already ran and its result is no longer stored. It was not run again. |
 | `operation_active` | 409 | The operation has not finished, so its result cannot be deleted yet. |

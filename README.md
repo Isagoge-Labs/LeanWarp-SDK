@@ -58,7 +58,7 @@ repair or simplification edits complete, with no axiom beyond Lean's own.
 
 ## Install in two steps
 
-New connections require `leanwarp` 0.2.10 or later; `--no-mathlib` and `--library` require 0.2.11.
+New connections require LeanWarp SDK 0.2.13 or later.
 
 **1. Install.** In a terminal, with [uv](https://docs.astral.sh/uv/getting-started/installation/):
 
@@ -96,7 +96,10 @@ It opens the dashboard to create an API key; paste the key at the hidden prompt.
 Never paste it into an agent conversation. Then restart your agent.
 
 When a new release is out, results include `update_available`; run
-`leanwarp update` to upgrade and refresh the installed skills.
+`leanwarp update` to upgrade and refresh the installed skills. If your MCP server runs
+0.2.12 or earlier, restart the client once after updating. From 0.2.13, a server
+launched with the installed `leanwarp` command picks up compatible updates between
+calls. A separate `uvx` installation has its own version.
 
 ## Quick start
 

@@ -12,6 +12,7 @@ import tempfile
 import time
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -32,7 +33,14 @@ from .client import (
 )
 from .compact import summary
 from .edits import EDITING_KINDS, edited_sha256, edited_source
-from .environment import ProjectInputs, observations_match, project_inputs, refuse_core_lake
+from .environment import (
+    ProjectInputs,
+    build_may_read,
+    observations_match,
+    project_inputs,
+    refuse_core_lake,
+    subfolder_problem,
+)
 from .errors import (
     EditError,
     LeanWarpCloudError,
@@ -46,6 +54,7 @@ from .errors import (
 )
 from .outcome import BATCH_COUNTERS, OperationOutcome, judge_batch, reported
 from .project import (
+    MAX_UPLOAD_FILES,
     UploadPlan,
     collect_lean_sources,
     listed_toolchains,
@@ -238,6 +247,10 @@ class ProjectSession:
         pending = state.get("pending")
         if pending is None:
             return None
+        if pending.get("method") != "reconcile_upload":
+            # A lost request may never have reached the server. Only explicit
+            # recovery may resend a write from a legacy subfolder session.
+            _refuse_subfolder(self.root)
         if pending.get("method") in {"submit", "run"} and state.get("workspace_id"):
             # Work never starts on inputs that changed since connecting; `recover`
             # resends it deliberately.
@@ -382,8 +395,9 @@ class ProjectSession:
             raise UsageError("an existing workspace keeps its own worker size")
         if workspace_id is not None and ephemeral:
             raise UsageError("only a workspace this project creates can be ephemeral")
+        # Before anything is sent or replayed.
+        _refuse_subfolder(self.root)
         if not mathlib:
-            # Before anything is sent or replayed.
             refuse_core_lake(self.root)
         with self._locked() as state:
             self._settle(state)
@@ -635,6 +649,8 @@ class ProjectSession:
             "connected": bool(state.get("workspace_id")),
             "recovery_required": state.get("pending") is not None,
         }
+        if problem := subfolder_problem(self.root):
+            return {**report, "compatible": False, "message": problem}
         if state.get("pending") is not None:
             return {
                 **report,
@@ -647,7 +663,12 @@ class ProjectSession:
             return {**report, "compatible": False, "message": str(error)}
         report.update(
             _project_report(
-                self.root, inputs, versions, environment_files=state.get("input_observations", {})
+                self.root,
+                inputs,
+                versions,
+                environment_files=(
+                    state.get("input_observations", {}) if state.get("workspace_id") else None
+                ),
             )
         )
         if not state.get("workspace_id"):
@@ -677,6 +698,7 @@ class ProjectSession:
         }
 
     def sync(self) -> dict[str, Any]:
+        _refuse_subfolder(self.root)
         with self._locked() as state:
             self._settle(state)
             return self._sync(state)
@@ -721,6 +743,7 @@ class ProjectSession:
         retention: Retention | None = None,
     ) -> dict[str, Any]:
         """Sync acknowledged source, then submit without hiding a second paid operation."""
+        _refuse_subfolder(self.root)
         if kind not in OPERATION_KINDS:
             raise UsageError(f"{kind!r} is not a LeanWarp operation")
         if retention is not None and retention not in RETENTIONS:
@@ -1200,6 +1223,7 @@ class ProjectSession:
         If the upload fails after the file is written, running apply again uploads it;
         after a revision conflict, run reconcile and then sync instead.
         """
+        _refuse_subfolder(self.root)
         with self._locked() as state:
             pending = state.get("pending")
             try:
@@ -1295,6 +1319,7 @@ class ProjectSession:
         A workspace another client changed since this project's revision gets no
         token: the deletion would be refused, so the project must reconcile first.
         """
+        _refuse_subfolder(self.root)
         with self._locked() as state:
             self._settle(state)
             workspace = self._workspace(state)
@@ -1472,6 +1497,7 @@ class ProjectSession:
         wait (see `block_seconds`); its files and the rest are then
         ``not_checked``, and ``running`` names it.
         """
+        _refuse_subfolder(self.root)
         files = sorted(self._sources(self._read()))
         if not files:
             raise UsageError("this project has no .lean files to check")
@@ -1607,6 +1633,7 @@ class ProjectSession:
         will upload or delete, and which files only the workspace has, which stay;
         nothing is uploaded here.
         """
+        _refuse_subfolder(self.root)
         with self._locked() as state:
             self._settle(state)
             workspace = self._workspace(state)
@@ -1676,7 +1703,15 @@ def project_upload_plan(root: str | Path) -> UploadPlan:
     """Preview workspace sources from the local journal without signing in."""
     state = _read_journal(Path(root) / ".leanwarp" / "session.json")
     environment_files = state.get("input_observations", {}) if state.get("workspace_id") else ()
-    return plan_upload(root, environment_files=environment_files)
+    plan = plan_upload(root, environment_files=environment_files)
+    problem = subfolder_problem(root)
+    return plan if problem is None else replace(plan, problems=(problem, *plan.problems))
+
+
+def _refuse_subfolder(root: Path) -> None:
+    """Every call that starts or changes a session's work, before it sends anything."""
+    if problem := subfolder_problem(root):
+        raise ProjectError(problem)
 
 
 def check_project(root: str | Path, versions: Mapping[str, Any]) -> dict[str, Any]:
@@ -1685,6 +1720,7 @@ def check_project(root: str | Path, versions: Mapping[str, Any]) -> dict[str, An
     ``versions`` is the public toolchain list, from ``LeanWarpCloud(None).versions()``.
     """
     try:
+        _refuse_subfolder(Path(root))
         inputs = project_inputs(
             root,
             default_toolchain=lambda: newest_toolchain(
@@ -1703,14 +1739,42 @@ def check_project(root: str | Path, versions: Mapping[str, Any]) -> dict[str, An
     }
 
 
+def _build_can_reduce_upload(root: Path, upload: UploadPlan) -> bool:
+    """Could omitting build inputs bring the remaining source under both upload limits?"""
+    count, total = len(upload.sizes), upload.total_bytes
+    for path, size in upload.sizes.items():
+        if build_may_read(root, path):
+            count -= 1
+            total -= size + len(path.encode("utf-8"))
+            if count <= MAX_UPLOAD_FILES and total <= upload.max_total_bytes:
+                return True
+    return False
+
+
 def _project_report(
     root: Path,
     inputs: ProjectInputs,
     versions: Mapping[str, Any],
     *,
-    environment_files: Collection[str] = (),
+    environment_files: Collection[str] | None = None,
 ) -> dict[str, Any]:
-    upload = plan_upload(root, environment_files=environment_files)
+    """Whether the project runs: ``compatible`` is True, False or ``"undecided"``.
+
+    Before a connect (``environment_files`` None) only the hosted build can tell which
+    files a ``lakefile.lean`` reads, and those are never uploaded: a problem that would
+    end there is undecided, not a refusal."""
+    upload = plan_upload(root, environment_files=environment_files or ())
+    decided = (
+        environment_files is not None
+        or inputs.request.get("lakefile", {}).get("name") != "lakefile.lean"
+    )
+    undecided = [
+        problem
+        for problem, path in upload.unless_read
+        if not decided
+        and (_build_can_reduce_upload(root, upload) if path is None else build_may_read(root, path))
+    ]
+    problems = [problem for problem in upload.problems if problem not in undecided]
     toolchain = str(inputs.request["lean_toolchain"])
     supported = toolchain in listed_toolchains(
         versions, require_mathlib=inputs.plain and inputs.request.get("mathlib", True) is not False
@@ -1724,7 +1788,8 @@ def _project_report(
         "upload": {
             "file_count": len(upload.sizes),
             "total_bytes": upload.total_bytes,
-            "problems": list(upload.problems),
+            "problems": problems,
+            **({"undecided": undecided} if undecided else {}),
         },
         "compatible": supported,
     }
@@ -1736,10 +1801,17 @@ def _project_report(
             else f"LeanWarp does not serve {toolchain}; `leanwarp versions` lists the Lean "
             "versions it serves"
         )
-    elif upload.problems:
+    elif problems:
         # The first sync refuses the project for the same reason.
         report["compatible"] = False
-        report["message"] = upload.problems[0]
+        report["message"] = problems[0]
+    elif undecided:
+        report["compatible"] = "undecided"
+        report["message"] = (
+            f"undecided until `leanwarp connect`: {undecided[0]}. Files the lakefile reads come "
+            "from the project's environment and are not uploaded, so connect decides whether "
+            "this applies. If it does, the environment is built and the first upload refused"
+        )
     return report
 
 

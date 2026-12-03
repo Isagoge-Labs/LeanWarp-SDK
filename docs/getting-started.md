@@ -16,7 +16,7 @@ You can check whether a project will run on LeanWarp before you sign up: run
 `leanwarp doctor` in the project's folder. Without a key, it compares your
 project with the environments LeanWarp offers. It uploads nothing.
 
-New connections require LeanWarp SDK 0.2.13 or later. Check your installed version with `leanwarp --version`, and run `leanwarp update` if it is older.
+New connections require LeanWarp SDK 0.2.14 or later. Check your installed version with `leanwarp --version`, and run `leanwarp update` if it is older.
 
 ## 1. Sign in
 
@@ -72,7 +72,10 @@ does not read this choice from your imports: in such a workspace, `import
 Mathlib` fails with Lean's `unknown module prefix 'Mathlib'`. To switch later,
 run `leanwarp stop`, `leanwarp disconnect` and `leanwarp connect` again.
 
-**Using your own Lake project?** Run `leanwarp doctor` in its folder to check
+**Using your own Lake project?** Run LeanWarp from its main folder, where its
+lakefile is, and give file paths from there, such as `sub/A.lean`. If a session is
+open in a folder inside the project, run `leanwarp stop` there, then
+`leanwarp connect` from the main folder. Run `leanwarp doctor` to check
 the toolchain. Where project builds are available, `leanwarp connect` uses
 prepaid credit to build a new environment and reuses a matching ready one for
 free. A workspace spending cap applies to workspace operations; the environment

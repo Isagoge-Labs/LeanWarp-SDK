@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextvars
 import email.utils
 import functools
 import hashlib
@@ -11,8 +12,10 @@ import json
 import logging
 import math
 import random
+import threading
 import time
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from concurrent import futures
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -63,6 +66,10 @@ _CONNECT_DEADLINE: ContextVar[float] = ContextVar("leanwarp_connect_deadline", d
 _RESEND_CHECK: ContextVar[tuple[tuple[LeanWarpCloud, Callable[[], None]], ...]] = ContextVar(
     "leanwarp_resend_check", default=()
 )
+# In an upload, whether one of its requests has failed: nothing more is sent for it.
+_UPLOAD_FAILED: ContextVar[threading.Event | None] = ContextVar(
+    "leanwarp_upload_failed", default=None
+)
 # The most answers one request carries.
 _ANSWER_BATCH = 64
 # How often one connect starts its exchange over because the project's files
@@ -71,6 +78,8 @@ _EXCHANGE_RESTARTS = 3
 # The most blobs one upload names.
 _UPLOAD_BATCH = 4096
 _UPLOAD_RECEIPT_BYTES = 512 * 1024 * 1024
+# The most blobs of one upload in flight at once.
+_UPLOAD_CONCURRENCY = 8
 _MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 # Failures before a connection is made: the request never left the client.
 _NOT_SENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
@@ -457,56 +466,117 @@ class LeanWarpCloud:
         """Send the blobs an environment request names that the account does not hold.
 
         Each blob is named by its SHA-256 first, so nothing already held is resent.
-        ``before`` runs before each request (a connect's deadline check).
+        ``before`` runs before each request (a connect's deadline check), on the
+        threads that send when ``inputs.names`` lets several go at once.
         """
-        # In the inputs' own order: what names other blobs is stored after them.
         self._upload(
             {name: len(data) for name, data in inputs.blobs.items()},
             inputs.blobs.__getitem__,
             before,
+            inputs.names,
         )
 
     def _upload(
-        self, sizes: Mapping[str, int], read: Callable[[str], bytes], before: Callable[[], None]
+        self,
+        sizes: Mapping[str, int],
+        read: Callable[[str], bytes],
+        before: Callable[[], None],
+        names: Mapping[str, Collection[str]] | None,
     ) -> None:
         """Name each blob by digest and size, a batch to a receipt, then send only those
-        the service lacks, each read just before it is sent."""
-        for batch in _upload_batches(sizes):
-            before()
-            receipt = self._request(
-                "POST",
-                "environment-uploads",
-                body={"blobs": batch},
-                idempotency_key=uuid4().hex,
-            )
-            missing = receipt.get("missing")
-            upload = receipt.get("upload_id")
-            if not isinstance(missing, list) or not isinstance(upload, str):
-                raise LeanWarpCloudError(502, "invalid_response", "expected an upload receipt")
-            absent = set(missing)
-            if not absent <= set(batch):
-                raise LeanWarpCloudError(502, "invalid_response", "unexpected upload")
-            for name in (name for name in batch if name in absent):
-                data = read(name)
-                for attempt in itertools.count():
-                    before()
-                    try:
-                        self._request(
-                            "PUT",
-                            f"environment-uploads/{quote(upload, safe='')}/blobs/{name}",
-                            raw=data,
-                            retry=True,
-                        )
+        the service lacks, several at once, each read just before it is sent.
+
+        ``sizes`` lists each blob after every blob it names, as ``names`` tells: one is
+        sent only once those are stored. Without ``names``, blobs are sent in turn."""
+        failed = threading.Event()
+        token = _UPLOAD_FAILED.set(failed)
+        try:
+            for batch in _upload_batches(sizes):
+                before()
+                receipt = self._request(
+                    "POST",
+                    "environment-uploads",
+                    body={"blobs": batch},
+                    idempotency_key=uuid4().hex,
+                )
+                missing = receipt.get("missing")
+                upload = receipt.get("upload_id")
+                if not isinstance(missing, list) or not isinstance(upload, str):
+                    raise LeanWarpCloudError(502, "invalid_response", "expected an upload receipt")
+                absent = set(missing)
+                if not absent <= set(batch):
+                    raise LeanWarpCloudError(502, "invalid_response", "unexpected upload")
+                self._send_blobs(
+                    upload, [name for name in batch if name in absent], read, before, names, failed
+                )
+        finally:
+            _UPLOAD_FAILED.reset(token)
+
+    def _send_blobs(
+        self,
+        upload: str,
+        blobs: Sequence[str],
+        read: Callable[[str], bytes],
+        before: Callable[[], None],
+        names: Mapping[str, Collection[str]] | None,
+        failed: threading.Event,
+    ) -> None:
+        """Send one receipt's blobs; returns or raises only once none is in flight, and
+        raises the first failure."""
+        if names is None:
+            for name in blobs:
+                self._send_blob(upload, name, read(name), before)
+            return
+        errors: list[BaseException] = []
+
+        def send(name: str) -> None:
+            try:
+                self._send_blob(upload, name, read(name), before)
+            except BaseException as error:
+                errors.append(error)
+                failed.set()
+
+        limit = _UPLOAD_CONCURRENCY
+        sending: dict[futures.Future[None], str] = {}
+        with futures.ThreadPoolExecutor(limit, thread_name_prefix="leanwarp-upload") as threads:
+            # A thread starts with no context: each send gets the connect's own.
+            try:
+                for name in blobs:
+                    needs = names.get(name, ())
+                    while len(sending) >= limit or not set(needs).isdisjoint(sending.values()):
+                        done, _ = futures.wait(sending, return_when=futures.FIRST_COMPLETED)
+                        for future in done:
+                            del sending[future]
+                    if failed.is_set():
                         break
-                    except LeanWarpCloudError as error:
-                        # Its stored copy is being removed (it was found lost or
-                        # unrecorded): the address is free again within seconds.
-                        left = _CONNECT_DEADLINE.get() - time.monotonic()
-                        if error.code != "upload_busy" or attempt >= _BUSY_RETRIES or left <= 0:
-                            raise
-                        time.sleep(min(_BUSY_SECONDS, left))
-                # The next blob is read only once this one's bytes are let go.
-                del data
+                    sending[threads.submit(contextvars.copy_context().run, send, name)] = name
+                futures.wait(sending)
+            except BaseException:
+                # Interrupted here too, nothing more is sent.
+                failed.set()
+                raise
+        if errors:
+            raise errors[0]
+
+    def _send_blob(self, upload: str, name: str, data: bytes, before: Callable[[], None]) -> None:
+        for attempt in itertools.count():
+            before()
+            try:
+                self._request(
+                    "PUT",
+                    f"environment-uploads/{quote(upload, safe='')}/blobs/{name}",
+                    raw=data,
+                    retry=True,
+                )
+                return
+            except LeanWarpCloudError as error:
+                # Its stored copy is being removed (it was found lost or
+                # unrecorded): the address is free again within seconds.
+                left = _CONNECT_DEADLINE.get() - time.monotonic()
+                if error.code != "upload_busy" or attempt >= _BUSY_RETRIES or left <= 0:
+                    raise
+                if not _wait(min(_BUSY_SECONDS, left)):
+                    raise
 
     def submit_environment(
         self, inputs: ProjectInputs, *, root: str | Path | None = None
@@ -581,7 +651,9 @@ class LeanWarpCloud:
             # Never a different answer than one a build of this connect accepted.
             exchange.agree(answers)
         if blobs:
-            self.upload_project_inputs(ProjectInputs(request={}, blobs=blobs), before=before)
+            self.upload_project_inputs(
+                ProjectInputs(request={}, blobs=blobs, names={}), before=before
+            )
         reply: dict[str, Any] = dict(environment)
         names = list(answers)
         for start in range(0, len(names), _ANSWER_BATCH):
@@ -645,7 +717,7 @@ class LeanWarpCloud:
             return data
 
         if sizes:
-            self._upload(sizes, read, before)
+            self._upload(sizes, read, before, None)
 
     def _answer_or_reread(
         self, environment: Mapping[str, Any], root: str | Path, exchange: _Exchange
@@ -1692,6 +1764,13 @@ class LeanWarpCloud:
                 if check is not None:
                     check()
             started = time.monotonic()
+            if (failed := _UPLOAD_FAILED.get()) is not None:
+                # One of an upload's requests: none starts after another failed, or
+                # once the deadline has passed, however long this waited to start.
+                if failed.is_set():
+                    raise futures.CancelledError
+                if started >= _CONNECT_DEADLINE.get():
+                    raise ConnectTimeout()
             failure: LeanWarpCloudError | LeanWarpTransportError
             try:
                 timeout = _attempt_timeout(deadline, hold_seconds, default=self._timeout)
@@ -1828,9 +1907,17 @@ def _pause(delay: float, until: float) -> bool:
     """Sleep before a retry, or return False when the retry cannot start in time."""
     if time.monotonic() + delay >= until:
         return False
-    time.sleep(delay)
     # A sleep that ran late starts nothing past the window either.
-    return time.monotonic() < until
+    return _wait(delay) and time.monotonic() < until
+
+
+def _wait(delay: float) -> bool:
+    """Sleep, or stop and return False once the upload this belongs to has failed."""
+    failed = _UPLOAD_FAILED.get()
+    if failed is None:
+        time.sleep(delay)
+        return True
+    return not failed.wait(delay)
 
 
 def _log_attempt(

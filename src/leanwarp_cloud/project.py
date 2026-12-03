@@ -554,6 +554,10 @@ class UploadPlan:
     ignore_files: tuple[str, ...]
     problems: tuple[str, ...]
     max_total_bytes: int
+    # The problems that end if the project's configuration reads the files they are
+    # about (each beside its file, or None for any): the environment then supplies
+    # those, and they are not uploaded.
+    unless_read: tuple[tuple[str, str | None], ...] = ()
 
     def public(self) -> dict[str, Any]:
         return {
@@ -632,8 +636,9 @@ def _scan_upload(
     ignore_files, ignored_by = _ignore_rules(project)
     sources: dict[str, str] = {}
     sizes: dict[str, int] = {}
-    import_problems: list[str] = []
+    import_problems: dict[str, str] = {}
     problems: list[str] = []
+    unless_read: dict[str, str | None] = {}
     total = ignored = 0
     for directory, directories, names, directory_fd in os.fwalk(project, follow_symlinks=False):
         relative_directory = Path(directory).relative_to(project).as_posix()
@@ -667,13 +672,15 @@ def _scan_upload(
                 source, problem = _read_source(relative, name, directory_fd, max_file_bytes)
             if problem is not None:
                 problems.append(problem)
+                unless_read[problem] = relative
                 if collect:
                     break
                 continue
             size = len(source.encode("utf-8"))
             sizes[relative] = size
             total += size + len(relative.encode("utf-8"))
-            import_problems.extend(_ignored_imports(project, relative, source, ignored_by))
+            for problem in _ignored_imports(project, relative, source, ignored_by):
+                import_problems[problem] = relative
             if collect:
                 if len(sizes) > MAX_UPLOAD_FILES or total > max_total_bytes:
                     break
@@ -686,8 +693,10 @@ def _scan_upload(
             f"limit of {MAX_UPLOAD_FILES} files and {_size(max_total_bytes)}. Run `leanwarp "
             "files` to see them, then exclude unrelated ones in .leanwarpignore"
         )
+        unless_read[problems[-1]] = None
     if not (collect and problems):
         problems.extend(import_problems)
+        unless_read.update(import_problems)
     return UploadPlan(
         sizes=sizes,
         total_bytes=total,
@@ -695,6 +704,7 @@ def _scan_upload(
         ignore_files=ignore_files,
         problems=tuple(problems),
         max_total_bytes=max_total_bytes,
+        unless_read=tuple(unless_read.items()),
     ), sources
 
 

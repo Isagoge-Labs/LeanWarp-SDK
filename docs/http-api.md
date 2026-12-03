@@ -210,6 +210,9 @@ finished entries are read once more (up to 5 seconds, after the 4-second
 settlement): recovered entries are published as above and the worker is
 retired (the next operation starts a new one); if that read fails too, the
 operation fails with `operation_timeout`.
+Where it is known, `execution.stopped_by` says what stopped the batch: `caller` (a
+request to cancel it) or `time_limit`. A cancelled batch also keeps the `execution`
+and `timing` recorded before it stopped.
 
 `native_decide` runs in its own fresh Lean process, so a source that uses it
 loads its imports again within its `timeout`. Allow for that when setting one.
@@ -457,7 +460,10 @@ a dependency turns out to be private only while the build fetches it.
 uploaded again (`leanwarp connect --retry` does both). `configuration_not_reproducible`
 means a worker cannot load the project the same way from its configuration and
 the project's files the lakefile read, for example because the lakefile reads
-files outside the project when Lake loads it.
+files outside the project when Lake loads it. When it names `lakefile.toml` and the
+project also has a `lakefile.lean`, the two lakefiles are the cause: Lake uses
+`lakefile.lean`, and LeanWarp cannot load a project with both yet, so remove or rename
+`lakefile.toml` and run `leanwarp connect --retry`.
 
 ## Results and failed operations
 
@@ -531,11 +537,13 @@ including time spent in earlier attempts after recovery. When a worker was start
 `worker_ms` has parts, and may also include other work: `start_wait_ms`
 (waiting for capacity to start one, after the wait in `queued_ms`), `create_ms`
 (creating it) and `ready_ms` (waiting for it to answer). The worker also reports
-its own measures of its start: `isolation_ms` (setting up resource limits and
-metering), `project_ms` (preparing the project) and `engine_start_ms` (starting
-the Lean engine). It times these itself, so they can overlap `create_ms` and
-need not add up to `ready_ms`. Parts of `run_ms` appear when Lean timed them:
-`elaboration_ms` (checks: importing and checking the file), with `imports_ms`
+its own measures of its start: `isolation_ms` (its whole setup before the
+project: unpacking and checking the Lean libraries, resource limits, metering and
+containment), `library_ms` (the part of `isolation_ms` spent unpacking and
+checking the Lean libraries), `project_ms` (preparing the project) and
+`engine_start_ms` (starting the Lean engine). It times these itself, so they can overlap `create_ms` and
+need not add up to `ready_ms`. Parts of `run_ms` appear when they were timed:
+`local_imports_ms` (building the project's own imported files), `elaboration_ms` (checks: importing and checking the file), with `imports_ms`
 (loading the imports, such as Mathlib) inside it for draft and strict checks when measured (zero is a measurement),
 `proof_state_ms` and `tactics_ms` (tactic trials: capturing the proof state,
 then running the tactics). After dispatch recovery, `queued_ms` is absent rather than an estimate

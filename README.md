@@ -58,7 +58,7 @@ repair or simplification edits complete, with no axiom beyond Lean's own.
 
 ## Install in two steps
 
-New connections require LeanWarp SDK 0.2.13 or later.
+New connections require LeanWarp SDK 0.2.14 or later.
 
 **1. Install.** In a terminal, with [uv](https://docs.astral.sh/uv/getting-started/installation/):
 
@@ -165,6 +165,10 @@ against. You don't pick one from a list: your project defines it.
   `leanwarp connect` sends its `lean-toolchain`, lakefile, `lake-manifest.json`
   and any path dependencies, LeanWarp builds the pinned libraries once, and
   every later `connect` with the same inputs reuses them.
+  Run LeanWarp from the project's main folder, where its lakefile is, and give
+  file paths from there, such as `sub/A.lean`. If a session is open in a folder
+  inside the project, run `leanwarp stop` there, then `leanwarp connect` from the
+  main folder.
   Lake never runs on your machine. A path dependency sends its files except
   what its own `.gitignore` and `.leanwarpignore` leave out, build outputs,
   version control and credential files; `leanwarp files --dependencies` lists

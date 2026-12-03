@@ -117,6 +117,8 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
             "LeanWarp checks and verifies Lean proofs on hosted workers. Read "
             "leanwarp://guide first; leanwarp://reference has every detail. "
             "Call doctor, then connect once and reuse the workspace across edits. "
+            "This server must run from a Lake project's main folder; if a session is open "
+            "in a folder inside it, call stop there, then connect from the main folder. "
             "Tools are safe to call in parallel; they take turns on the project. "
             "Operation tools wait up to wait_seconds and return operation_id; success is true "
             "when the check passed, "
@@ -254,7 +256,8 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
     @_safe_tool
     def doctor() -> dict[str, Any]:
         """Show the project's toolchain and environment and whether it runs, and any
-        connect in progress. Does not start compute."""
+        connect in progress. compatible is true, false or "undecided": connect then
+        decides, as message says. Does not start compute."""
         report = session().doctor()
         with connection:
             if jobs:

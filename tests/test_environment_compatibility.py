@@ -628,9 +628,8 @@ def test_connect_uploads_only_missing_inputs_and_waits_for_a_build(tmp_path):
         assert ("../a.json",) in reports and ("../b.json",) in reports
         sent = service.environment_requests[0]
         assert set(service.blobs) == {sent["lakefile"]["sha256"], *project_inputs(project).blobs}
-        # Each listing is stored after the files it names, and the lakefile last.
+        # Each listing is stored after the files it names.
         order = list(service.blobs)
-        assert order[-1] == sent["lakefile"]["sha256"]
         for tree in sent["path_trees"]:
             named = json.loads(service.blobs[tree["sha256"]])["files"]
             assert all(order.index(item["sha256"]) < order.index(tree["sha256"]) for item in named)
@@ -1467,6 +1466,206 @@ def test_environment_files_count_against_no_upload_limit(tmp_path, monkeypatch):
         report = session.doctor()
         assert report["compatible"] is False
         assert report["message"].startswith("Big.lean is larger than")
+
+
+@pytest.mark.parametrize(
+    ("name", "size", "lakefile", "expected"),
+    [
+        # Files the hosted build may turn out to read: one over the limit, one whose
+        # path is no module, and the files together over the total limit.
+        ("Config.lean", 1_160_032, "lakefile.lean", "undecided"),
+        ("my-config.lean", 10, "lakefile.lean", "undecided"),
+        ("Helper.lean", 600 * 1024, "lakefile.lean", "undecided"),
+        # A TOML lakefile reads nothing, and a build cannot be given a file this large.
+        ("Config.lean", 1_160_032, "lakefile.toml", False),
+        ("Config.lean", 8 * 1024 * 1024 + 1, "lakefile.lean", False),
+        # Nor one whose path no build may read.
+        ("Bad\\Name.lean", 10, "lakefile.lean", False),
+        ("Bad\nName.lean", 10, "lakefile.lean", False),
+    ],
+)
+def test_doctor_leaves_a_file_only_the_build_can_classify_undecided(
+    tmp_path, monkeypatch, capsys, name, size, lakefile, expected
+):
+    from leanwarp_cloud import cli
+    from leanwarp_cloud.session import check_project
+
+    project = lake_project(tmp_path)
+    if not (project / lakefile).exists():
+        for other in ("lakefile.lean", "lakefile.toml"):
+            (project / other).unlink(missing_ok=True)
+        (project / lakefile).write_text(
+            'name = "p"\n' if lakefile.endswith("toml") else "import Lake\npackage p\n"
+        )
+    (project / "Main.lean").write_text("-- " + "x" * 550 * 1024 + "\n")
+    (project / name).write_text("x" * size)
+    with environment_api([name]) as (_, cloud):
+        session = ProjectSession(cloud, project)
+        reports = [session.doctor(), check_project(project, cloud.versions())]
+        for report in reports:
+            assert report["compatible"] == expected
+            assert "Main.lean" not in str(report["upload"]["problems"])
+            if expected is False:
+                assert report["message"] == report["upload"]["problems"][0]
+                assert "undecided" not in report["upload"]
+                continue
+            assert report["upload"]["problems"] == []
+            (problem,) = report["upload"]["undecided"]
+            assert problem in report["message"] and "connect decides" in report["message"]
+        monkeypatch.setattr(cli, "load_client", lambda **_: cloud)
+        monkeypatch.setattr(cli, "signed_in", lambda: True)
+        code = cli.main(["--project", str(project), "doctor"])
+        assert (code, json.loads(capsys.readouterr().out)["compatible"]) == (
+            1 if expected is False else 0,
+            expected,
+        )
+    if expected is False:
+        return
+    with environment_api([name]) as (_, cloud):
+        session = ProjectSession(cloud, project)
+        session.connect()
+        # Connected, what the build read is known: that file is no upload, any other is.
+        assert session.doctor()["compatible"] is True
+        (project / "Big.lean").write_text("-- " + "x" * 1024 * 1024 + "\n")
+        assert session.doctor()["compatible"] is False
+
+
+@pytest.mark.parametrize("issue", ["ignored import", "total bytes", "file count"])
+def test_doctor_refuses_problems_a_build_cannot_remove(tmp_path, issue):
+    from leanwarp_cloud.session import check_project
+
+    project = lake_project(tmp_path)
+    (project / "lakefile.toml").unlink()
+    (project / "lakefile.lean").write_text("import Lake\npackage p\n")
+    manifest = project / "lake-manifest.json"
+    manifest.write_text(manifest.read_text().replace("vendor/nested", "Dep"))
+    dep = project / "Dep"
+    (project / "vendor" / "nested").rename(dep)
+    # These files remain workspace sources, but cannot be read as build inputs.
+    (dep / ".gitignore").write_text("*.lean\n")
+    if issue == "ignored import":
+        (dep / "Nested.lean").write_text("import Hidden\n")
+        (project / "Hidden.lean").write_text("def hidden := 1\n")
+        (project / ".leanwarpignore").write_text("Hidden.lean\n")
+    elif issue == "total bytes":
+        for name in ("One", "Two"):
+            (dep / f"{name}.lean").write_text("x" * (600 * 1024))
+    else:
+        for index in range(256):
+            (dep / f"M{index}.lean").write_text("-- source\n")
+    with environment_api([]) as (_, cloud):
+        report = check_project(project, cloud.versions())
+    assert report["compatible"] is False
+    assert ("imports Hidden" if issue == "ignored import" else "exceed the upload limit") in report[
+        "message"
+    ]
+
+
+@pytest.mark.parametrize("delivered", [False, True])
+def test_a_session_runs_from_a_lake_projects_main_folder(tmp_path, monkeypatch, capsys, delivered):
+    """From a folder inside it, names are not Lake's: `import B` was the folder's own B,
+    so a proof Lake refuses could pass. It is refused before anything is sent."""
+    from leanwarp_cloud import cli
+    from leanwarp_cloud import session as session_module
+    from leanwarp_cloud.mcp_server import create_server
+    from mcp.server.fastmcp.exceptions import ToolError
+
+    project = lake_project(tmp_path)
+    sub = project / "sub"
+    sub.mkdir()
+    (project / "B.lean").write_text("def p : Nat := 1\n")
+    (sub / "B.lean").write_text("def p : Nat := 2\n")
+    (sub / "A.lean").write_text("import B\ntheorem t : p = 2 := by rfl\n")
+    with api() as (service, cloud):
+        # A connection an earlier SDK made there, with a request it never settled.
+        session = ProjectSession(cloud, sub)
+        with monkeypatch.context() as earlier:
+            earlier.setattr(session_module, "subfolder_problem", lambda root: None, raising=False)
+            session.connect()
+            session.sync()
+            if delivered:
+                service.lose = "/operations"
+            else:
+
+                def offline(*args, **kwargs):
+                    raise LeanWarpTransportError("offline before delivery")
+
+                earlier.setattr(cloud, "submit", offline)
+            with pytest.raises(LeanWarpTransportError):
+                session.submit("check", {"file": "A.lean"})
+        before = session.path.read_bytes()
+        assert json.loads(before)["pending"]["method"] == "submit"
+        service.requests.clear()
+        for refused in (
+            session.connect,
+            lambda: session.connect(workspace_id="another"),
+            session.sync,
+            session.apply,
+            session.reconcile,
+            session.check_all,
+            session.wait,
+            session.cancel,
+            session.disconnect,
+            lambda: session.submit("check", {"file": "A.lean"}),
+            lambda: session.submit_and_wait("check", {"file": "A.lean"}, wait_seconds=0),
+        ):
+            with pytest.raises(ProjectError) as problem:
+                refused()
+            for told in (f"run LeanWarp from {project}", "sub/Main.lean", "leanwarp stop"):
+                assert told in str(problem.value)
+        # Not even the unsettled request was sent again.
+        assert service.requests == [] and session.path.read_bytes() == before
+
+        server = create_server(cloud, str(sub))
+        for tool, arguments in (("connect", {}), ("check", {"file": "A.lean"}), ("apply", {})):
+            with pytest.raises(ToolError, match="run LeanWarp from"):
+                asyncio.run(server.call_tool(tool, arguments))
+        assert service.requests == [] and session.path.read_bytes() == before
+
+        # What only reports says so too, signed in or not.
+        monkeypatch.setattr(cli, "load_client", lambda **_: nullcontext(cloud))
+        monkeypatch.setattr(cli, "LeanWarpCloud", lambda *_, **__: nullcontext(cloud))
+        for signed_in in (True, False):
+            monkeypatch.setattr(cli, "signed_in", lambda known=signed_in: known)
+            assert cli.main(["--project", str(sub), "doctor"]) == 1
+            report = json.loads(capsys.readouterr().out)
+            assert report["compatible"] is False
+            assert f"run LeanWarp from {project}" in report["message"]
+        assert cli.main(["--project", str(sub), "files"]) == 1
+        assert f"run LeanWarp from {project}" in json.loads(capsys.readouterr().out)["problems"][0]
+
+        # The old connection is still readable, recoverable and stoppable.
+        assert session.recover()["state"] == "completed"
+        assert session.status()["operation"]["state"] == "completed"
+        assert session.wait()["state"] == "completed"
+        # Even with no pending request, no prune preview or old confirmation may
+        # compare workspace paths with the legacy subfolder's paths.
+        recovered = session.path.read_bytes()
+        service.requests.clear()
+        for token in (None, "previous-token"):
+            with pytest.raises(ProjectError, match="run LeanWarp from"):
+                session.prune(confirm=token)
+        assert service.requests == [] and session.path.read_bytes() == recovered
+        stopped = {"workspace_id": "w", "state": "stopped", "generation": 1}
+        monkeypatch.setattr(cloud, "stop", lambda *_, **__: stopped)
+        monkeypatch.setattr(cloud, "workspace", lambda _: stopped)
+        assert session.stop() == stopped
+        assert session.disconnect() == {"status": "disconnected", "workspace_id": "w"}
+
+        # The main folder is accepted however it is named, and so is a folder with a
+        # lakefile of its own, or one outside any Lake project.
+        (tmp_path / "link").symlink_to(project)
+        monkeypatch.chdir(sub)
+        named = [project, f"{project}/", "..", "../", "../sub/..", tmp_path / "link"]
+        (sub / "own").mkdir()
+        (sub / "own" / "lakefile.toml").write_text('name = "own"\n')
+        (tmp_path / "plain").mkdir()
+        for accepted in (*named, sub / "own", tmp_path / "plain"):
+            assert session_module.subfolder_problem(accepted) is None, accepted
+        # A link to the folder inside is that folder.
+        (tmp_path / "inside").symlink_to(sub)
+        for refused in (".", "./", tmp_path / "inside", f"{project}/sub/"):
+            assert session_module.subfolder_problem(refused), refused
 
 
 def test_environment_directory_listing_keeps_existing_source_bytes_mutable(tmp_path):

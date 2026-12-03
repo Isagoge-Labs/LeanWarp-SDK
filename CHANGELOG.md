@@ -2,6 +2,38 @@
 
 Update an installed SDK with `leanwarp update`.
 
+## 0.2.14
+
+- `leanwarp connect` sends several of the files the environment is built from at
+  once. No upload request starts after the connect deadline, and once one upload
+  fails no new one starts.
+- `leanwarp doctor` reports `compatible: "undecided"` and exits 0 when only
+  `connect` can tell whether a project runs: a `lakefile.lean` may read a file
+  that could not be uploaded, and files it reads are not uploaded. A definite no
+  is still `false`, with exit 1.
+- Inside a Lake project, LeanWarp runs only from the project's main folder, where
+  its lakefile is. From a folder inside it, an import could find a different file
+  than a local build does, so a proof that fails locally could pass; the lakefile's
+  Lean options were also left out. Now `connect`, `sync`, `apply`, `reconcile`
+  and new checks are refused there before anything is sent. Pruning is also
+  refused, since the file list would use the wrong paths. Commands such as
+  `wait` no longer resend a pending write from a subfolder. Explicit `recover`
+  can still send that saved request using its original paths. Give file paths from
+  the project root, such as `sub/A.lean`, even with `srcDir = "sub"`.
+  A folder with its own lakefile is a
+  project of its own. If you have a session open in a folder inside a project, run
+  `leanwarp stop` there, then `leanwarp connect` from the main folder.
+- A build that fails because a project has both `lakefile.lean` and
+  `lakefile.toml` says what to do: remove or rename `lakefile.toml`.
+- A cancelled batch keeps the `execution` and `timing` recorded before it stopped,
+  and `execution.stopped_by` says what stopped it, when known: `caller` or
+  `time_limit`.
+- Two new parts of `timing` appear when a worker reports them:
+  `local_imports_ms` (building the project's own imported files) and `library_ms`
+  (unpacking and checking the Lean libraries when a worker starts).
+- LeanWarp requires 0.2.14: older SDKs are refused new work with
+  `sdk_upgrade_required` (they can still read results, cancel, stop and delete).
+
 ## 0.2.13
 
 - `leanwarp mcp` switches to a release installed while it runs, such as by

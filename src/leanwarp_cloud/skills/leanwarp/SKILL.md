@@ -24,7 +24,7 @@ as workspace sources; the environment supplies Lean and every dependency.
 
 ## Set up
 
-New connections require LeanWarp SDK 0.2.13 or later. Check `leanwarp --version` before connecting, and run `leanwarp update` if it is older.
+New connections require LeanWarp SDK 0.2.14 or later. Check `leanwarp --version` before connecting, and run `leanwarp update` if it is older.
 
 Skip any step that is already done.
 
@@ -51,7 +51,9 @@ Skip any step that is already done.
    picks up the new key without a restart. In automation the key comes from
    `LEANWARP_API_KEY` instead.
 
-3. Connect the Lean project, from its folder:
+3. Connect the Lean project, from its main folder (where a Lake project's lakefile
+   is), and give file paths from there, such as `sub/A.lean`. If a session is open
+   in a folder inside the project, run `leanwarp stop` there first:
 
    ```sh
    leanwarp doctor
@@ -59,7 +61,8 @@ Skip any step that is already done.
    ```
 
    `doctor` shows the project's toolchain and whether LeanWarp supports it,
-   without starting compute. `connect` builds the project's own environment from
+   without starting compute; `compatible: "undecided"` means `connect` decides.
+   `connect` builds the project's own environment from
    its `lean-toolchain`, lakefile, `lake-manifest.json` and path dependencies,
    once, and waits until it is ready; LeanWarp never runs Lake on this machine.
    The MCP `connect` tool returns `state: building` while it builds: call it

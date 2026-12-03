@@ -2,7 +2,10 @@
 
 ## Commands
 
-Run commands from the Lean project, or pass `leanwarp --project DIR`. Every
+Run commands from the Lean project's main folder (where a Lake project's lakefile
+is), or pass `leanwarp --project DIR`, and give file paths from there, such as
+`sub/A.lean`. If a session is open in a folder inside a Lake project, run
+`leanwarp stop` there, then `leanwarp connect` from the main folder. Every
 command prints one JSON object. `leanwarp COMMAND --help` lists its options.
 
 A **workspace** holds the project's uploaded files and results on LeanWarp. A
@@ -15,7 +18,7 @@ A **workspace** holds the project's uploaded files and results on LeanWarp. A
 | `setup [--agent NAME] [--no-mcp]` | Install the skill and MCP server for the agents installed here: Claude Code, Codex, Cursor and `~/.agents`. No key needed. |
 | `setup --remove [--agent NAME]` | Remove what `setup` recorded installing in `~/.config/leanwarp/setup.json`, and only what is still as it wrote it: a changed file or entry stays and is reported `modified`. Without a record, nothing is removed. |
 | `update` | Upgrade `leanwarp` to the latest release and refresh the skills `setup` installed. An MCP server running the installed command from 0.2.13 picks up compatible updates between calls. |
-| `doctor` | Show the project's toolchain, its environment and whether it runs, and summarise the upload. Starts no worker. Before you sign in, it checks the toolchain against the supported ones. |
+| `doctor` | Show the project's toolchain, its environment and whether it runs, and summarise the upload. Starts no worker. Before you sign in, it checks the toolchain against the supported ones. `compatible` is `true`, `false` or `"undecided"`. Undecided means only connecting can tell: the project has a `lakefile.lean` and a Lean file that cannot be uploaded (listed in `upload.undecided`, such as one over the size limit), which does not matter if the lakefile reads that file. |
 | `files [--dependencies]` | List the workspace Lean files that would upload, their sizes and any problems. `--dependencies` adds the path-dependency files `connect` sends, with their sizes. No key needed. |
 | `connect [--timeout SECONDS] [--retry] [--max-spend USD] [--ephemeral] [--no-mathlib] [--library PACKAGE/TARGET]` | Build the project's environment once, wait until it is ready, and create the project's workspace. `--retry` builds again after a failure you fixed. The default wait is four hours. If it expires, run the same `connect` again to rejoin the build. `--max-spend` caps workspace use; a new environment build uses account credit separately. `--ephemeral` makes it this run's alone, for `stop --delete` to delete. `--no-mathlib` runs plain Lean files on core Lean alone. `--library` also builds that library of a dependency, such as `mathlib/Archive`; repeat it for more. |
 | `connect --workspace ID` | Connect the project to an existing workspace instead, such as one from another machine. Reports what the next sync uploads or deletes, and the files only the workspace has (`remote_only`), which stay. For a core Lean workspace, add `--no-mathlib` (MCP: `mathlib: false` beside `workspace_id`). |
@@ -208,6 +211,7 @@ provides, such as Mathlib, but not the project's own modules. Such a proof is
 refused without running: `rejected`, with `failure.kind` `policy` and
 `error.code` `unsupported_import`. Use
 `check-files` for proofs that need the project's modules.
+Proofs with the same imports share a Lean worker and run faster.
 
 Without a target, a proof's `ok` means it compiles, its declarations pass Lean's
 kernel and it uses no extra axiom: not that it proves what you meant
@@ -270,7 +274,9 @@ builds and loads; a workspace file at one of those paths is refused with
 is still sent, add it to `.leanwarpignore`. A lakefile that reads files outside the project when
 Lake loads it is refused before the environment is ready, with
 `configuration_not_reproducible` naming the file; keep what it reads inside the
-project.
+project. If it names `lakefile.toml` and the project also has a `lakefile.lean`,
+remove or rename `lakefile.toml` and run `connect --retry`: Lake uses
+`lakefile.lean`, and LeanWarp cannot load a project with both yet.
 
 | The project has | LeanWarp uses |
 | --- | --- |
@@ -335,7 +341,8 @@ verification) has one `status`:
 
 Other exit codes:
 
-- `1` from `doctor` when no environment matches, and from `files` when a file
+- `1` from `doctor` when `compatible` is `false` (`0` when it is `true` or
+  `"undecided"`), and from `files` when a file
   cannot upload.
 - `4` when there was no verdict (`decided` is false): retry the work.
 - `2` when a command could not run. Its JSON then has `error` (a stable code),
@@ -424,7 +431,8 @@ omitted or unavailable goals.
 ### How it ran
 
 Completed operations also carry `execution`, which says what LeanWarp reused,
-and `timing`, which says where the time went. Only the facts that apply appear.
+and `timing`, which says where the time went. A cancelled batch carries what was
+recorded before it stopped. Only the facts that apply appear.
 
 | `execution` field | Values |
 | --- | --- |
@@ -432,11 +440,12 @@ and `timing`, which says where the time went. Only the facts that apply appear.
 | `imports` | `reused`: the file's imports were already loaded. `extended`: loaded imports were extended. `loaded`: imported now. |
 | `document` | Draft checks only. `incremental`: Lean reused its earlier work on the file. `full`: Lean processed (elaborated) the file from the start. |
 | `restarted` | Present only when the operation was interrupted and started again. `count`: how many times. `reason`, for the last one: `release` when a LeanWarp update moved it, `worker_lost` when its worker or server stopped responding. |
+| `stopped_by` | A batch stopped early. `caller`: a request to cancel it. `time_limit`: it reached its time limit. Left out when not known. |
 | `trials` | Distinct tactic trials, counted by how they ran. Repeated inputs in the same request count once. `proof_state`: from Lean's captured proof state. `document_state`: replayed from the captured document. `source_recheck`: the file was rechecked with the tactic in place. `cached`: an identical earlier trial. |
 
 `timing` has `queued_ms`, `worker_ms` (getting a ready worker, including any
-start), `upload_ms` and `run_ms`. Parts of `run_ms` appear when Lean timed them:
-`elaboration_ms` (checks, including `imports_ms` when import loading was timed), and `proof_state_ms` and `tactics_ms` (tactic trials). `queued_ms` is
+start), `upload_ms` and `run_ms`. Parts of `run_ms` appear when they were timed:
+`local_imports_ms` (building the project's own imported files), `elaboration_ms` (checks, including `imports_ms` when import loading was timed), and `proof_state_ms` and `tactics_ms` (tactic trials). `queued_ms` is
 left out when the operation was recovered after a failed attempt. Trials also report
 their own `execution` and `elapsed_ms`.
 

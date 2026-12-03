@@ -93,6 +93,10 @@ Add this server to your MCP client, with the absolute path of your project:
 }
 ```
 
+For a Lake project, use its main folder, where its lakefile is. If a session is
+open in a folder inside the project, run `leanwarp stop` there, then
+`leanwarp connect` from the main folder.
+
 If the client can't find `leanwarp`, use its absolute path. To run the server
 without installing the command, let
 [uv](https://docs.astral.sh/uv/getting-started/installation/) fetch it from PyPI:

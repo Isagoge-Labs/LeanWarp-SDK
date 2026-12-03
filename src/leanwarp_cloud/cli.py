@@ -154,7 +154,7 @@ def parser() -> argparse.ArgumentParser:
         "--project",
         default=".",
         metavar="DIR",
-        help="the Lean project directory (default: the current directory)",
+        help="the Lean project's main folder (default: the current directory)",
     )
     commands = root.add_subparsers(dest="command", required=True, metavar="COMMAND")
 
@@ -663,10 +663,15 @@ def _exit_code(operation: dict[str, Any]) -> int:
     return OperationOutcome(operation).judgement.exit_code
 
 
+def _doctor_code(report: dict[str, Any]) -> int:
+    """1 only for a definite no: "undecided" is settled by connecting, so it passes."""
+    return 1 if report["compatible"] is False else 0
+
+
 def _doctor(cloud: LeanWarpCloud, root: str) -> int:
     report = ProjectSession(cloud, root).doctor()
     _emit(report)
-    return 0 if report["compatible"] else 1
+    return _doctor_code(report)
 
 
 def _check_before_sign_in(root: str) -> int:
@@ -682,7 +687,7 @@ def _check_before_sign_in(root: str) -> int:
             "creates an API key), then `leanwarp connect`",
         }
     )
-    return 0 if report["compatible"] else 1
+    return _doctor_code(report)
 
 
 def _codes(source: str) -> list[dict[str, Any]]:

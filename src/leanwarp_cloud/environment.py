@@ -19,7 +19,7 @@ import re
 import stat
 import subprocess
 import time
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -46,6 +46,9 @@ class ProjectInputs:
     request: dict[str, Any]
     # The blobs the request names, in the order they must be uploaded.
     blobs: dict[str, bytes]
+    # What each blob that names other blobs names: it is sent once all of those are
+    # stored. Without it, every blob is sent once all before it are stored.
+    names: Mapping[str, Collection[str]] | None = None
 
     @property
     def digest(self) -> str:
@@ -83,6 +86,22 @@ def lake_root(start: str | Path) -> Path | None:
         if any((directory / name).is_file() for name in LAKEFILES):
             return directory
     return None
+
+
+def subfolder_problem(root: str | Path) -> str | None:
+    """Why a session cannot run in this directory: it is inside a Lake project but is
+    not its main folder. Its sources' names would not be the ones Lake gives them, so an
+    import could find another file than a local build does."""
+    here = Path(root).resolve(strict=True)
+    project = lake_root(here)
+    if project is None or project == here:
+        return None
+    return (
+        f"{here} is inside the Lake project {project}; run LeanWarp from {project} (or pass "
+        f"--project {project}) and give file paths from there, such as "
+        f"{here.relative_to(project).as_posix()}/Main.lean. If a session is already open in "
+        f"{here}, run `leanwarp stop` there first, then `leanwarp connect` from {project}"
+    )
 
 
 def refuse_core_lake(root: str | Path) -> None:
@@ -229,16 +248,16 @@ def project_inputs(
     contents[_sha256(lakefile)] = lakefile
     return ProjectInputs(
         request=request,
-        blobs=_upload_order(contents, listings, [tree["sha256"] for tree in trees]),
+        blobs=_upload_order(contents, listings),
+        names=listings,
     )
 
 
-def _upload_order(
-    contents: dict[str, bytes], listings: dict[str, list[str]], roots: list[str]
-) -> dict[str, bytes]:
+def _upload_order(contents: dict[str, bytes], listings: dict[str, list[str]]) -> dict[str, bytes]:
     """Every blob after each digest it names, so an interrupted upload never leaves a
     stored listing whose files are missing. A digest can be a file of one tree and
-    the listing of another; it then waits for its own files too."""
+    the listing of another; it then waits for its own files too. Plain files come
+    first, as they wait for nothing and can be sent together."""
     ordered: dict[str, bytes] = {}
 
     def place(digest: str) -> None:
@@ -248,7 +267,7 @@ def _upload_order(
             place(named)
         ordered[digest] = contents[digest]
 
-    for digest in [*roots, *contents]:
+    for digest in [*(digest for digest in contents if digest not in listings), *listings]:
         place(digest)
     return ordered
 
@@ -892,6 +911,19 @@ def project_answers(
                 if commit is not None:
                     committed[path] = commit
     return answers, blobs
+
+
+def build_may_read(root: str | Path, path: str) -> bool:
+    """Whether a hosted build that reads this path, named from the Lake project's
+    directory, could be answered."""
+    # What the service asks for is bounded too.
+    if len(path) > 512 or re.search(r"[\x00-\x1f\x7f]", path):
+        return False
+    try:
+        project_answers(root, [path])
+    except (OSError, ProjectError):
+        return False
+    return True
 
 
 def _readable_parts(project: Path, readable: tuple[str, ...], path: str) -> list[str]:

@@ -19,12 +19,12 @@ import re
 import stat
 import subprocess
 import time
-import tomllib
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
+from . import _toml
 from .errors import ProjectError
 from .project import (
     _IGNORE_FILE_BYTES,
@@ -320,8 +320,8 @@ def project_inputs(
 
 def _same_toml(one: bytes, other: bytes) -> bool:
     try:
-        return _typed(tomllib.loads(one.decode())) == _typed(tomllib.loads(other.decode()))
-    except (UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return _typed(_toml.loads(one.decode())) == _typed(_toml.loads(other.decode()))
+    except (UnicodeDecodeError, _toml.TOMLDecodeError):
         return False
 
 
@@ -549,10 +549,10 @@ def _declared_libraries(directory: Path, config: object) -> tuple[set[str], set[
             continue
         if name.endswith(".toml"):
             try:
-                libraries = tomllib.loads(text).get("lean_lib", [])
+                libraries = _toml.loads(text).get("lean_lib", [])
                 declared = {str(library["name"]) for library in libraries}
                 return declared, declared
-            except (tomllib.TOMLDecodeError, KeyError, TypeError, AttributeError):
+            except (_toml.TOMLDecodeError, KeyError, TypeError, AttributeError):
                 return None
         # Lean's syntax is open-ended: only names it never mentions are surely none.
         found = {

@@ -15,6 +15,10 @@ an item only if the path still resolves to that target and what is there is
 exactly what the record says setup wrote; anything else stays and is reported.
 So an intent that was never carried out is harmless, and an interrupted setup or
 removal converges when run again.
+
+The record also holds the release that last refreshed every skill file in it.
+`connect` refreshes them when that is not the release running, so an upgrade by
+any means brings them up to date (`refresh_skills`).
 """
 
 from __future__ import annotations
@@ -38,10 +42,11 @@ from pathlib import Path
 from typing import Any, Literal
 
 from . import _toml
+from ._version import __version__
 from .errors import SessionError
 
-AgentName = Literal["claude-code", "codex", "cursor", "agents"]
-AGENTS: tuple[AgentName, ...] = ("claude-code", "codex", "cursor", "agents")
+AgentName = Literal["claude-code", "codex", "cursor", "antigravity", "agents"]
+AGENTS: tuple[AgentName, ...] = ("claude-code", "codex", "cursor", "antigravity", "agents")
 _SKILL_FILES = ("SKILL.md", "references/usage.md")
 _CODEX_ARGS = ["mcp"]
 _CURSOR_ARGS = ["--project", "${workspaceFolder}", "mcp"]
@@ -63,18 +68,22 @@ def _run(command: Sequence[str], cwd: Path | None = None) -> subprocess.Complete
 class _Agent:
     name: AgentName
     home: Path
-    # Where its skills live, if it reads skills.
-    skills: Path | None
+
+    @property
+    def skills(self) -> Path:
+        return self.home / "skills"
 
 
 def _agents(home: Path, environ: Mapping[str, str]) -> dict[AgentName, _Agent]:
     claude = Path(environ.get("CLAUDE_CONFIG_DIR") or home / ".claude")
     codex = Path(environ.get("CODEX_HOME") or home / ".codex")
     return {
-        "claude-code": _Agent("claude-code", claude, claude / "skills"),
-        "codex": _Agent("codex", codex, codex / "skills"),
-        "cursor": _Agent("cursor", home / ".cursor", None),
-        "agents": _Agent("agents", home / ".agents", home / ".agents" / "skills"),
+        "claude-code": _Agent("claude-code", claude),
+        "codex": _Agent("codex", codex),
+        "cursor": _Agent("cursor", home / ".cursor"),
+        # Antigravity's personal folder; `~/.gemini` alone is also Gemini CLI's.
+        "antigravity": _Agent("antigravity", home / ".gemini" / "config"),
+        "agents": _Agent("agents", home / ".agents"),
     }
 
 
@@ -132,8 +141,11 @@ def _write(path: Path, text: str, *, mode: int, through_link: bool = True) -> No
 class _Ledger:
     """The record of what setup did, by path; each intent is saved before it is acted on."""
 
-    def __init__(self, path: Path, items: dict[str, dict[str, Any]]) -> None:
-        self.path, self.items = path, items
+    def __init__(
+        self, path: Path, items: dict[str, dict[str, Any]], version: str | None = None
+    ) -> None:
+        # `version`: the release that last refreshed every skill file recorded.
+        self.path, self.items, self.version = path, items, version
 
     def intend(self, agent: AgentName, kind: str, path: Path, **written: Any) -> None:
         target = path.resolve()
@@ -156,9 +168,16 @@ class _Ledger:
 
     def save(self) -> None:
         if self.items:
-            _write(self.path, json.dumps({"items": self.items}, indent=2) + "\n", mode=0o600)
+            document = {"items": self.items, "version": self.version}
+            _write(self.path, json.dumps(document, indent=2) + "\n", mode=0o600)
         else:
             self.path.unlink(missing_ok=True)
+
+    def stamp(self) -> None:
+        """Record that every skill file recorded was just refreshed by this release."""
+        if self.items and self.version != __version__:
+            self.version = __version__
+            self.save()
 
 
 def _record_path(home: Path, environ: Mapping[str, str]) -> Path:
@@ -166,27 +185,31 @@ def _record_path(home: Path, environ: Mapping[str, str]) -> Path:
 
 
 @contextmanager
-def _ledger(path: Path) -> Iterator[_Ledger]:
-    """The record, read and written under an exclusive lock on its directory."""
+def _ledger(path: Path, *, wait: bool = True) -> Iterator[_Ledger]:
+    """The record, read and written under an exclusive lock on its directory.
+
+    Without ``wait``, a lock another process holds raises BlockingIOError.
+    """
     # Durably, before any change is recorded, so the record outlives what it records.
     for directory in _missing(path.parent):
         _create_directory(directory, 0o700)
     descriptor = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        fcntl.flock(descriptor, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
         try:
             raw = path.read_text(encoding="utf-8")
         except FileNotFoundError:
             raw = '{"items": {}}'
         try:
-            items = json.loads(raw)["items"]
+            document = json.loads(raw)
+            items = document["items"]
             if not isinstance(items, dict):
                 raise TypeError("items")
         except (ValueError, KeyError, TypeError) as error:
             raise SessionError(
                 f"{path} is damaged; keep it, since it records what setup installed"
             ) from error
-        yield _Ledger(path, items)
+        yield _Ledger(path, items, document.get("version"))
     finally:
         os.close(descriptor)
 
@@ -216,36 +239,95 @@ def _install_skill(
         text = files("leanwarp_cloud").joinpath(f"skills/leanwarp/{name}").read_text("utf-8")
         digest = _sha256(text.encode("utf-8"))
         if path.is_symlink() or path.exists():
-            state = _existing_state(path, ledger.items.get(str(path)), digest)
-            if state == "current_not_setups":
+            item = ledger.items.get(str(path))
+            if item and item["kind"] == "file" and item.get("created"):
+                state = _update_skill(item, ledger, text, digest)
+            elif path.is_symlink():
+                state = "symlink"
+            elif not path.is_file():
+                state = "not_a_file"
+            elif _sha256(path.read_bytes()) == digest:
                 ledger.intend(agent, "file", path, sha256=digest, created=False)
-            if state != "setups_unchanged":
-                if state not in {"current", "current_not_setups"}:
-                    left.append({"path": str(path), "state": state})
-                continue
+                state = "current"
+            else:
+                state = "user_file"
+            if state != "current":
+                left.append({"path": str(path), "state": state})
+            continue
+        ledger.version = None
         ledger.intend(agent, "file", path, sha256=digest, created=True)
-        # Setup's own file, or nothing, was here a moment ago: replace the entry itself.
         _write(path, text, mode=0o644, through_link=False)
     return str(target), left
 
 
-def _existing_state(path: Path, owned: Mapping[str, Any] | None, digest: str) -> str:
-    """What is at a skill path before setup writes: whether setup may replace it."""
-    if path.is_symlink():
-        return "symlink"
-    if not path.is_file():
-        return "not_a_file"
-    current = _sha256(path.read_bytes())
-    if (
-        owned is None
-        or owned["kind"] != "file"
-        or owned.get("created") is not True
-        or owned["target"] != str(path.resolve())
-    ):
-        return "current_not_setups" if current == digest else "user_file"
-    if current == digest:
+def refresh_skills(home: Path | None = None, environ: Mapping[str, str] | None = None) -> None:
+    """At connect: if setup's record was not brought up to this release, refresh each
+    skill file it records as `setup --refresh` would: only one setup wrote and that
+    is still exactly as written; the user's own or changed files stay.
+
+    Reads only the record when it names this release. Silent, and never fails its
+    caller: any error, or a setup another process is running, leaves the skills.
+    """
+    try:
+        home = home or Path.home()
+        record = _record_path(home, os.environ if environ is None else environ)
+        try:
+            if json.loads(record.read_bytes()).get("version") == __version__:
+                return
+        except FileNotFoundError:
+            return
+        with _ledger(record, wait=False) as ledger:
+            # Again under the lock: a setup may have removed or refreshed it meanwhile.
+            if not ledger.items or ledger.version == __version__:
+                return
+            covered = [_refresh_file(item, ledger) for item in list(ledger.items.values())]
+            if all(covered):
+                ledger.stamp()
+    except Exception:  # a refresh must never stop a connect
+        return
+
+
+def _refresh_file(item: dict[str, Any], ledger: _Ledger) -> bool:
+    """Replace one recorded skill file with this release's text, if it is setup's and
+    unchanged. False if no file is there, or its path leads elsewhere from here, as a
+    relative one recorded from another folder can: then the record is not stamped, and
+    a later connect looks again.
+    """
+    path = Path(item["path"]).as_posix()
+    name = next((name for name in _SKILL_FILES if path.endswith(f"/leanwarp/{name}")), None)
+    if item["kind"] != "file" or name is None:
+        return True
+    if not Path(path).is_file() or str(Path(path).resolve()) != item["target"]:
+        return False
+    if not item.get("created"):
+        return True
+    text = files("leanwarp_cloud").joinpath(f"skills/leanwarp/{name}").read_text("utf-8")
+    state = _update_skill(item, ledger, text, _sha256(text.encode("utf-8")))
+    return state in {"current", "modified"}
+
+
+def _update_skill(item: dict[str, Any], ledger: _Ledger, text: str, digest: str) -> str:
+    def update(pinned: _Pinned) -> str:
+        data = pinned.read()
+        if data is None:
+            return "absent"
+        current = _sha256(data)
+        if current not in (item["sha256"], item.get("previous_sha256")):
+            return "modified"
+        if current != digest:
+            # Either side of the atomic replacement may survive an interruption.
+            # Keep both identities until the new contents are durable.
+            item.update(previous_sha256=current, sha256=digest)
+            ledger.version = None
+            ledger.save()
+            pinned.replace(text)
+        if "previous_sha256" in item:
+            item["sha256"] = digest
+            del item["previous_sha256"]
+            ledger.save()
         return "current"
-    return "setups_unchanged" if current == owned["sha256"] else "modified"
+
+    return _at_recorded_target(item, update)
 
 
 def _command() -> str:
@@ -345,7 +427,7 @@ def _codex_mcp(home: Path, ledger: _Ledger) -> str:
     return "configured"
 
 
-def _cursor_document(config: Path) -> dict[str, Any] | None:
+def _json_document_at(config: Path) -> dict[str, Any] | None:
     try:
         document = json.loads(config.read_text(encoding="utf-8")) if config.exists() else {}
     except ValueError:
@@ -353,19 +435,19 @@ def _cursor_document(config: Path) -> dict[str, Any] | None:
     return document if isinstance(document, dict) else None
 
 
-def _cursor_mcp(home: Path, ledger: _Ledger) -> str:
-    config = home / "mcp.json"
+def _json_mcp(agent: AgentName, config: Path, args: list[str], ledger: _Ledger) -> str:
+    """Add the server to an `mcpServers` JSON config, as Cursor and Antigravity read it."""
     created = not config.exists()
-    document = _cursor_document(config)
+    document = _json_document_at(config)
     if document is None or not isinstance(document.get("mcpServers", {}), dict):
         return "unreadable_config"
     servers_created = "mcpServers" not in document
     servers = document.setdefault("mcpServers", {})
     if "leanwarp" in servers:
         return "already_configured"
-    entry = {"command": _command(), "args": _CURSOR_ARGS}
+    entry = {"command": _command(), "args": args}
     ledger.intend(
-        "cursor", "cursor", config, entry=entry, created=created, servers_created=servers_created
+        agent, agent, config, entry=entry, created=created, servers_created=servers_created
     )
     servers["leanwarp"] = entry
     _write(config, json.dumps(document, indent=2) + "\n", mode=0o600)
@@ -442,12 +524,11 @@ class _Pinned:
 
 
 def _undo(item: Mapping[str, Any], home: Path, run: Run) -> str:
-    """Undo one recorded change if it is still exactly as recorded; say what happened.
+    return _at_recorded_target(item, lambda pinned: _UNDO[item["kind"]](item, pinned, home, run))
 
-    The path must still resolve to the recorded target, and the directory then
-    opened must be the very one recorded (device and inode); every step after
-    that goes through that open directory. A platform that cannot do so refuses.
-    """
+
+def _at_recorded_target(item: Mapping[str, Any], action: Callable[[_Pinned], str]) -> str:
+    """Act only through the same open parent directory that setup recorded."""
     if not all(operation in os.supports_dir_fd for operation in _PINNED_OPERATIONS):
         return "unsupported"
     path, target = Path(item["path"]), Path(item["target"])
@@ -460,7 +541,7 @@ def _undo(item: Mapping[str, Any], home: Path, run: Run) -> str:
             opened = os.fstat(directory)
             if [opened.st_dev, opened.st_ino] != item["parent"]:
                 return "moved"
-            return _UNDO[item["kind"]](item, _Pinned(directory, target.name), home, run)
+            return action(_Pinned(directory, target.name))
         finally:
             os.close(directory)
     except _NotAFile:
@@ -488,7 +569,7 @@ def _undo_file(item: Mapping[str, Any], pinned: _Pinned, *_: Any) -> str:
     data = pinned.read()
     if data is None:
         return "absent"
-    if _sha256(data) != item["sha256"]:
+    if _sha256(data) not in (item["sha256"], item.get("previous_sha256")):
         return "modified"
     pinned.unlink()
     return "removed"
@@ -542,7 +623,7 @@ def _json_document(pinned: _Pinned) -> dict[str, Any] | None:
     return document
 
 
-def _undo_cursor(item: Mapping[str, Any], pinned: _Pinned, *_: Any) -> str:
+def _undo_json(item: Mapping[str, Any], pinned: _Pinned, *_: Any) -> str:
     try:
         document = _json_document(pinned)
     except ValueError:
@@ -589,7 +670,8 @@ _UNDO: dict[str, Callable[..., str]] = {
     "directory": _undo_directory,
     "file": _undo_file,
     "codex": _undo_codex,
-    "cursor": _undo_cursor,
+    "cursor": _undo_json,
+    "antigravity": _undo_json,
     "claude": _undo_claude,
 }
 
@@ -638,24 +720,26 @@ def _install(
     environ: Mapping[str, str],
     run: Run,
 ) -> dict[str, Any] | None:
-    installed = agent.skills is not None and (agent.skills / "leanwarp").is_dir()
+    installed = (agent.skills / "leanwarp").is_dir()
     if refresh and not installed:
         return None
     if not refresh and agent.name not in named and not agent.home.is_dir():
         return {"agent": agent.name, "status": "not_found"}
     result: dict[str, Any] = {"agent": agent.name, "status": "ok"}
-    if agent.skills is not None:
-        result["skill"], left = _install_skill(agent.name, agent.skills, ledger)
-        if left:
-            result["skill_files_left"] = left
+    result["skill"], left = _install_skill(agent.name, agent.skills, ledger)
+    if left:
+        result["skill_files_left"] = left
     if mcp and not refresh and agent.name != "agents":
         _make_directories(agent.home, agent.name, ledger)
         if agent.name == "claude-code":
             result["mcp"] = _claude_mcp(home, environ, run, ledger)
         elif agent.name == "codex":
             result["mcp"] = _codex_mcp(agent.home, ledger)
+        elif agent.name == "cursor":
+            result["mcp"] = _json_mcp("cursor", agent.home / "mcp.json", _CURSOR_ARGS, ledger)
         else:
-            result["mcp"] = _cursor_mcp(agent.home, ledger)
+            config = agent.home / "mcp_config.json"
+            result["mcp"] = _json_mcp("antigravity", config, _CODEX_ARGS, ledger)
     return result
 
 
@@ -678,8 +762,7 @@ def _remove(
     results = []
     for agent in selected:
         result: dict[str, Any] = {"agent": agent.name}
-        if agent.skills is not None:
-            result["skill"] = _summary(outcomes[agent.name]["skill"], "not_installed")
+        result["skill"] = _summary(outcomes[agent.name]["skill"], "not_installed")
         if agent.name != "agents":
             result["mcp"] = _summary(outcomes[agent.name]["mcp"], "not_recorded")
         removed = "removed" in {result.get("skill"), result.get("mcp")}

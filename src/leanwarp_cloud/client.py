@@ -11,14 +11,17 @@ import itertools
 import json
 import logging
 import math
+import os
 import random
+import re
+import stat
 import threading
 import time
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from concurrent import futures
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from types import MappingProxyType
@@ -30,7 +33,7 @@ import httpx
 
 from ._version import __version__
 from .amounts import validate_spending_cap
-from .endpoints import api_origin, public_origin
+from .endpoints import LOOPBACK_HOSTS, api_origin, public_origin
 from .environment import (
     Commit,
     ProjectInputs,
@@ -39,6 +42,7 @@ from .environment import (
     changed_answers,
     committed_bytes,
     head_of,
+    lake_root,
     project_answers,
     project_inputs,
 )
@@ -50,8 +54,17 @@ from .errors import (
     OperationTimeout,
     ProjectError,
     UsageError,
+    reworded,
 )
-from .project import listed_toolchains, newest_toolchain
+from .project import LAKEFILES, listed_toolchains, newest_toolchain
+from .sources import (
+    BASE_NAME,
+    DEFAULT_BASE,
+    inside_project,
+    new_base_choices,
+    project_base,
+    too_large,
+)
 from .transport import DeadlineTransport
 from .updates import record as record_releases
 
@@ -63,8 +76,15 @@ _LOG = logging.getLogger("leanwarp")
 # The deadline of the connect this thread or task is running, if any: no resend or
 # backoff of any request it makes starts after it.
 _CONNECT_DEADLINE: ContextVar[float] = ContextVar("leanwarp_connect_deadline", default=math.inf)
+# Whether a request may still start past that deadline: only until a connect's first
+# submission has been made, so that an environment already ready is returned at once.
+_BEFORE_FIRST: ContextVar[bool] = ContextVar("leanwarp_before_first", default=False)
 _RESEND_CHECK: ContextVar[tuple[tuple[LeanWarpCloud, Callable[[], None]], ...]] = ContextVar(
     "leanwarp_resend_check", default=()
+)
+# Checks run before every attempt of every request, each by the client installing it.
+_ATTEMPT_CHECKS: ContextVar[tuple[tuple[LeanWarpCloud, Callable[[], None]], ...]] = ContextVar(
+    "leanwarp_attempt_checks", default=()
 )
 # In an upload, whether one of its requests has failed: nothing more is sent for it.
 _UPLOAD_FAILED: ContextVar[threading.Event | None] = ContextVar(
@@ -75,6 +95,9 @@ _ANSWER_BATCH = 64
 # How often one connect starts its exchange over because the project's files
 # changed under it, before it reports the project as unreadable.
 _EXCHANGE_RESTARTS = 3
+# A build that stays in one phase is reported again this often, so a waiting caller
+# sees it is still going.
+_PROGRESS_REPEAT_SECONDS = 300.0
 # The most blobs one upload names.
 _UPLOAD_BATCH = 4096
 _UPLOAD_RECEIPT_BYTES = 512 * 1024 * 1024
@@ -86,13 +109,16 @@ _NOT_SENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
 #: Which SDK surface sends requests; the service reads it from the User-Agent.
 Interface = Literal["python", "cli", "mcp"]
 _INTERFACES = frozenset(get_args(Interface))
+#: Which base a connect may use: only the one there is, the one there is or else a first
+#: one built from the files as they are, or always a new one.
+BaseAction = Literal["reuse", "first", "new"]
 #: The longest the API holds a read of an operation that has not finished.
 MAX_SERVER_WAIT_SECONDS = 20.0
 #: The most operations one history page holds.
 MAX_OPERATION_PAGE = 25
 #: The most operations one ``wait_operations`` names.
 MAX_WAITED_OPERATIONS = 100
-#: Every operation the service runs; mirrors the service's runtime contract.
+#: Every operation kind the service accepts.
 OperationKind = Literal[
     "check",
     "inspect",
@@ -199,6 +225,115 @@ def _changed(paths: list[str]) -> ProjectError:
     )
 
 
+@dataclass(frozen=True)
+class Pin:
+    """A project folder a command began with, as that folder itself (its device and
+    inode), never whatever takes its path later; with ``lake``, a Lake project whose
+    lakefile is still the one Lake selected then, of the same kind; with ``outside``,
+    plain files no Lake project encloses still; with ``path``, one the path the caller
+    named still leads to, through any link on the way."""
+
+    root: Path
+    identity: tuple[int, int]
+    lake: bool = True
+    lakefile: tuple[str, int] | None = None
+    path: Path | None = None
+    outside: bool = False
+
+    @classmethod
+    def of(cls, folder: str | Path, *, lake: bool = True) -> Pin:
+        """The folder now at ``folder``'s resolved path."""
+        return cls.at(Path(folder).resolve(strict=True), lake=lake)
+
+    @classmethod
+    def at(cls, root: Path, *, lake: bool = True) -> Pin:
+        """The folder now at the resolved path ``root``, which must not be a link."""
+        identity = _folder(root)
+        if lake:
+            return cls(root, identity, lake, _lakefile(root))
+        return cls(root, identity, lake, outside=_enclosing(root) is None)
+
+    @classmethod
+    def now(cls, root: Path) -> Pin:
+        """The folder now at the resolved path ``root``, with the lakefile Lake selects
+        there, if it has one."""
+        return cls.at(root, lake=_lakefile(root) is not None)
+
+    def via(self, path: str | Path) -> Pin:
+        """This folder, as long as ``path`` also leads to it."""
+        return replace(self, path=Path(path).absolute())
+
+    def check(self) -> None:
+        """Refuse once another folder, or a link, is at its path, or Lake would select
+        another lakefile there, or none, or one that became a link, or plain files
+        became a Lake project, or the caller's path leads elsewhere."""
+        if _folder(self.root) != self.identity or (
+            self.lake and (self.lakefile is None or _lakefile(self.root) != self.lakefile)
+        ):
+            raise ProjectError(_MOVED)
+        if self.outside and _enclosing(self.root) is not None:
+            raise ProjectError(_MOVED)
+        if self.path is not None:
+            _reached(self, self.path)
+
+
+def _source_changes(
+    files: Mapping[str, str], delete_paths: Sequence[str], restore_paths: Sequence[str]
+) -> dict[str, Any]:
+    """A workspace's source changes as a request carries them: upserts, deletions and,
+    when there are any, restores, in that order."""
+    changes: dict[str, Any] = {"files": dict(files), "delete_paths": list(delete_paths)}
+    if restore_paths:
+        changes["restore_paths"] = list(restore_paths)
+    return changes
+
+
+def _reached(pin: Pin, root: str | Path) -> None:
+    """Refuse unless ``root`` still leads to the folder ``pin`` holds: to its Lake
+    project, or for plain files to that very folder, through any link on the way."""
+    try:
+        here = lake_root(root) if pin.lake else Path(root).resolve(strict=True)
+    except (OSError, RuntimeError):  # RuntimeError: a link loop, before Python 3.13
+        raise ProjectError(_MOVED) from None
+    if here != pin.root:
+        raise ProjectError(_MOVED)
+
+
+def _enclosing(root: Path) -> Path | None:
+    """The Lake project that encloses ``root``, if any."""
+    try:
+        return lake_root(root)
+    except (OSError, RuntimeError):
+        raise ProjectError(_MOVED) from None
+
+
+def _lakefile(root: Path) -> tuple[str, int] | None:
+    """The lakefile Lake selects in ``root``, as Lake does (the first that is a file,
+    through any link; a link that leads nowhere is none), and the kind of the entry
+    itself (file, link...); None if there is none. An edit keeps both: the connect
+    reads the lakefile as it is at each submission."""
+    for name in LAKEFILES:
+        try:
+            if not (root / name).is_file():
+                continue
+            found = os.stat(root / name, follow_symlinks=False)
+        except OSError:
+            raise ProjectError(_MOVED) from None
+        return (name, stat.S_IFMT(found.st_mode))
+    return None
+
+
+def _folder(root: Path) -> tuple[int, int]:
+    """The device and inode of the folder at ``root`` itself, never through a link."""
+    try:
+        found = os.stat(root, follow_symlinks=False)
+    except OSError:
+        raise ProjectError(_MOVED) from None
+    if not stat.S_ISDIR(found.st_mode):
+        raise ProjectError(_MOVED)
+    return (found.st_dev, found.st_ino)
+
+
 @dataclass
 class _Exchange:
     """One connect's deadline and the restarts it has made because the project's
@@ -206,9 +341,11 @@ class _Exchange:
 
     deadline: float = math.inf
     restarts: int = 0
-    # Told each change in a waited-on build: its phase, or the reads it asks for.
+    # Told each change in a waited-on build (its phase, or the reads it asks for), and
+    # again every _PROGRESS_REPEAT_SECONDS it lasts.
     progress: Callable[[Mapping[str, Any]], None] | None = None
     _seen: tuple[object, ...] | None = field(default=None, init=False)
+    _reported_at: float = field(default=-math.inf, init=False)
     # The connect's first request is made whatever its deadline: an environment
     # already ready is returned at once.
     exempt: bool = True
@@ -222,6 +359,14 @@ class _Exchange:
     # Once a stored copy was lost: an answer a build already got from a commit is
     # given again with its bytes, as that commit holds them.
     restore: bool = False
+    # The folder the connect began with, a Lake project or plain files: every answer
+    # is read from it, and no request is sent once another is at its path.
+    pin: Pin | None = None
+
+    @property
+    def project(self) -> Path | None:
+        """The Lake project the connect reads, or None for plain files."""
+        return self.pin.root if self.pin is not None and self.pin.lake else None
 
     def give(self, answers: Mapping[str, Any], committed: Mapping[str, Commit]) -> None:
         """Record answers sent to a build; one that differs from an earlier answer to
@@ -251,14 +396,25 @@ class _Exchange:
     ) -> tuple[dict[str, Any], dict[str, bytes]]:
         """This connect's answers to ``paths``: a committed one a build already got,
         while its commit holds; any other read from the project now."""
+        if self.pin is not None:
+            self.pin.check()
         held = self.held(paths)
-        answers, blobs = project_answers(
-            root,
-            sorted(set(paths) - set(held)),
-            committed=committed,
-            stamps=self.stamps,
-            deadline=self.deadline,
-        )
+        try:
+            answers, blobs = project_answers(
+                root,
+                sorted(set(paths) - set(held)),
+                committed=committed,
+                stamps=self.stamps,
+                deadline=self.deadline,
+                project=self.project,
+            )
+        except Exception:
+            # A read that failed as the folder moved reports the move.
+            self.in_project()
+            raise
+        if self.pin is not None:
+            # Read from that folder still, never one a link on the way led to since.
+            self.pin.check()
         committed.update({path: self.given[path][1] for path in held})  # type: ignore[misc]
         return {**answers, **held}, blobs
 
@@ -285,21 +441,32 @@ class _Exchange:
                     commits[path] = self.committed[path]
                 if path in self.stamps:
                     stamps[path] = self.stamps[path]
-        changed = changed_answers(root, answers, commits, stamps, deadline=self.deadline)
+        # Read from the folder the connect holds to, never one put in its place.
+        self.in_project()
+        try:
+            changed = changed_answers(
+                root, answers, commits, stamps, deadline=self.deadline, project=self.project
+            )
+        except Exception:
+            self.in_project()
+            raise
+        self.in_project()
         if changed:
             raise _changed(changed)
 
     def report(self, environment: Mapping[str, Any]) -> None:
-        """Tell the observer of a change, once: a read-only copy it cannot alter the
-        exchange through, and whatever it raises, the connect goes on. It runs on the
-        caller's own thread, so a slow one spends the caller's own deadline."""
+        """Tell the observer of a change, once, and of a build still unchanged, every
+        few minutes: a read-only copy it cannot alter the exchange through, and
+        whatever it raises, the connect goes on. It runs on the caller's own thread, so
+        a slow one spends the caller's own deadline."""
         if self.progress is None:
             return
         requests = tuple(str(path) for path in environment.get("input_requests") or ())
         seen = (environment.get("environment_id"), environment.get("phase"), requests)
-        if seen == self._seen:
+        now = time.monotonic()
+        if seen == self._seen and now - self._reported_at < _PROGRESS_REPEAT_SECONDS:
             return
-        self._seen = seen
+        self._seen, self._reported_at = seen, now
         try:
             self.progress(_frozen({**environment, "input_requests": requests}))
         except Exception:
@@ -308,6 +475,7 @@ class _Exchange:
     def spend(self) -> None:
         if self.exempt:
             self.exempt = False
+            self.in_project()
         else:
             self.check()
 
@@ -315,8 +483,15 @@ class _Exchange:
         return max(0.0, self.deadline - time.monotonic())
 
     def check(self) -> None:
+        """Before each request or upload read of the connect: its project still the one
+        it began with, and, however long that took, within its deadline."""
+        self.in_project()
         if time.monotonic() >= self.deadline:
             raise ConnectTimeout()
+
+    def in_project(self) -> None:
+        if self.pin is not None:
+            self.pin.check()
 
     def restart(self) -> None:
         self.restarts += 1
@@ -351,7 +526,7 @@ class LeanWarpCloud:
         if base_url is None:
             base_url = public_origin() if api_key is None else api_origin(api_key)
         parsed = urlparse(base_url)
-        local = parsed.hostname in {"localhost", "127.0.0.1", "::1"}
+        local = parsed.hostname in LOOPBACK_HOSTS
         if parsed.scheme != "https" and not (parsed.scheme == "http" and local):
             raise UsageError("base_url must use HTTPS (HTTP is supported only on localhost)")
         if (
@@ -420,6 +595,16 @@ class LeanWarpCloud:
         finally:
             _RESEND_CHECK.reset(token)
 
+    @contextmanager
+    def attempts_checked(self, check: Callable[[], None]) -> Iterator[None]:
+        """Run ``check`` before every attempt of every request this block sends, reads
+        included, on this thread or task and the upload threads it starts."""
+        token = _ATTEMPT_CHECKS.set((*_ATTEMPT_CHECKS.get(), (self, check)))
+        try:
+            yield
+        finally:
+            _ATTEMPT_CHECKS.reset(token)
+
     def close(self) -> None:
         self._client.close()
 
@@ -469,12 +654,16 @@ class LeanWarpCloud:
         ``before`` runs before each request (a connect's deadline check), on the
         threads that send when ``inputs.names`` lets several go at once.
         """
-        self._upload(
-            {name: len(data) for name, data in inputs.blobs.items()},
-            inputs.blobs.__getitem__,
-            before,
-            inputs.names,
-        )
+        names = inputs.names
+        base = inputs.base
+
+        def read(name: str) -> bytes:
+            # The project's own files, read again as they are sent; never all at once.
+            return inputs.blobs[name] if base is None or name in inputs.blobs else base.read(name)
+
+        if base is not None:
+            names = {**(names or {}), **base.names()}
+        self._upload(_blob_sizes(inputs), read, before, names)
 
     def _upload(
         self,
@@ -523,15 +712,26 @@ class LeanWarpCloud:
     ) -> None:
         """Send one receipt's blobs; returns or raises only once none is in flight, and
         raises the first failure."""
+
+        def load(name: str) -> bytes:
+            # Read only from the folder the connect holds to; a read that fails as it
+            # moves reports the move.
+            before()
+            try:
+                return read(name)
+            except Exception:
+                before()
+                raise
+
         if names is None:
             for name in blobs:
-                self._send_blob(upload, name, read(name), before)
+                self._send_blob(upload, name, load(name), before)
             return
         errors: list[BaseException] = []
 
         def send(name: str) -> None:
             try:
-                self._send_blob(upload, name, read(name), before)
+                self._send_blob(upload, name, load(name), before)
             except BaseException as error:
                 errors.append(error)
                 failed.set()
@@ -596,11 +796,39 @@ class LeanWarpCloud:
         uploaded = False
         while True:
             # Every request after the connect's first counts against its deadline.
+            first = exchange.exempt
             exchange.spend()
             try:
-                environment = self._request("POST", "environments", body=body, retry=True)
+                try:
+                    # A lost acknowledgement may hide a successful selection. Repeating
+                    # it could overwrite another checkout's later choice.
+                    environment = self._request(
+                        "POST", "environments", body=body, retry=body.get("base_action") != "new"
+                    )
+                finally:
+                    if first:
+                        _BEFORE_FIRST.set(False)
                 return environment, dict(body.get("inputs", {}))
             except LeanWarpCloudError as error:
+                if (
+                    error.code == "base.changed"
+                    and "changed" in error.details
+                    and "base" in body
+                    and "confirm_environment_id" not in body
+                ):
+                    # The project and base this connect named: another folder's, perhaps.
+                    # A confirmation is compared with its own environment instead.
+                    message = base_changed(
+                        error.details["changed"],
+                        project=body["project"]["name"],
+                        base=body["base"],
+                    )
+                    raise reworded(error, message) from None
+                if error.code == "upload_required" and not set(
+                    error.details.get("blobs", ())
+                ).issubset(_blob_sizes(inputs)):
+                    # A stored copy this project cannot send: its base's file list.
+                    raise _BaseLost(_BASE_LOST) from None
                 if error.code == "upload_required" and not uploaded:
                     self.upload_project_inputs(inputs, before=exchange.check)
                     uploaded = True
@@ -711,7 +939,7 @@ class LeanWarpCloud:
 
         def read(digest: str) -> bytes:
             path, commit = commits[digest]
-            data = committed_bytes(root, path, commit, exchange.deadline)
+            data = committed_bytes(root, path, commit, exchange.deadline, exchange.project)
             if data is None or hashlib.sha256(data).hexdigest() != digest:
                 raise _changed([path])
             return data
@@ -744,6 +972,10 @@ class LeanWarpCloud:
     def environment(self, environment_id: str) -> dict[str, Any]:
         return self._request("GET", f"environments/{quote(environment_id, safe='')}")
 
+    def environment_base(self, environment_id: str) -> dict[str, Any]:
+        """The file list of the project's base an environment was built from."""
+        return self._request("GET", f"environments/{quote(environment_id, safe='')}/base")
+
     def environments(self) -> dict[str, Any]:
         return self._request("GET", "environments")
 
@@ -774,6 +1006,11 @@ class LeanWarpCloud:
         retry: bool = False,
         mathlib: bool = True,
         libraries: Sequence[str] = (),
+        base: str = DEFAULT_BASE,
+        base_action: BaseAction = "first",
+        lake: str | Path | Pin | Literal[False] | None = None,
+        attached: Mapping[str, Any] | None = None,
+        lakefile_like: bytes | None = None,
     ) -> dict[str, Any]:
         """The ready environment for the project at ``root``, waiting while it builds.
 
@@ -781,51 +1018,151 @@ class LeanWarpCloud:
         fetches pinned Git dependencies and builds it once. Each dependency's default
         libraries are built, and each of ``libraries`` (`package/Target`, such as
         `mathlib/Archive`) beside them. Plain files use Mathlib by default or core Lean with
-        ``mathlib=False``. Raises ``EnvironmentBuildError`` with the
+        ``mathlib=False``. A Lake project's own files are built with it, as its base
+        named ``base``, when ``base_action`` allows it. Raises ``EnvironmentBuildError`` with the
         logical file or package if it fails; with ``retry``, a failed or cancelled
-        build is retried once first.
+        build is retried once first. Every read must find the Lake project whose
+        lakefile is in the directory ``lake`` names, or the folder a ``Pin`` holds (by
+        default, the one found from ``root`` now), or plain files when it is false or a
+        ``Pin`` without ``lake`` (which holds their folder): a checkout that changes
+        meanwhile is refused before anything more is sent.
+
+        ``attached`` is a ready environment a workspace already uses, as read: only it
+        is accepted, if the project's configuration is the one it was built with, over
+        its own base whatever the project's files are now. Nothing is built, and no
+        base name moves, so ``base_action`` must be ``reuse``.
         """
-        default = functools.cache(functools.partial(self._default_toolchain, mathlib=mathlib))
+        if BASE_NAME.fullmatch(base) is None:
+            raise UsageError("a base name is 1 to 64 letters, digits, dots, hyphens or underscores")
+        if base_action not in get_args(BaseAction):
+            raise UsageError("base_action must be reuse, first or new")
+        # Anchored once: a working directory changed meanwhile leads nowhere new.
+        root = Path(root).absolute()
+        # The folder this connect holds to: a Lake project, or plain files in ``root``.
+        if isinstance(lake, Pin):
+            pin = lake
+        elif lake is None and (found := lake_root(root)) is not None:
+            # Pinned as found, never resolved again.
+            pin = Pin.at(found)
+        elif lake:
+            pin = Pin.of(lake)
+        else:
+            pin = Pin.of(root, lake=False)
+        if pin.path is None:
+            pin = pin.via(root)
+        if retry and base_action == "reuse" and pin.lake:
+            raise UsageError("this connect builds nothing, so there is no build to retry")
+        if attached is not None and base_action != "reuse":
+            raise UsageError("a workspace's own environment is only reused, never built")
+        own = (base, base_action)
+
+        @functools.cache
+        def default() -> str | None:
+            # Asked only of the folder this connect holds to.
+            pin.check()
+            return self._default_toolchain(mathlib=mathlib)
+
         read = functools.partial(
-            project_inputs, libraries=libraries, mathlib=mathlib, default_toolchain=default
+            project_inputs,
+            libraries=libraries,
+            mathlib=mathlib,
+            default_toolchain=default,
+            lakefile_like=lakefile_like,
         )
+        read = functools.partial(_as_asked, read, pin)
         # One deadline, one restart budget and one record of what each build read
         # for the whole exchange: submission, waiting, replay, a retry and the final
         # check alike, every resend included.
-        exchange = _Exchange(deadline=time.monotonic() + timeout, progress=progress)
+        exchange = _Exchange(
+            deadline=time.monotonic() + timeout,
+            progress=progress,
+            pin=pin,
+        )
         bound = _CONNECT_DEADLINE.set(min(exchange.deadline, _CONNECT_DEADLINE.get()))
+        before_first = _BEFORE_FIRST.set(exchange.exempt)
         try:
-            try:
-                return self._connect(root, exchange, poll_seconds, read)
-            except EnvironmentBuildError as error:
-                failed = error.environment
-                if (
-                    not retry
-                    or failed.get("phase") == "retiring"
-                    or failed.get("state") not in ("failed", "cancelled")
-                ):
-                    raise
-                # Nothing is asked once the connect's deadline has passed.
-                exchange.check()
-                if (failed.get("error") or {}).get("code") == "stored_file_missing":
-                    # An answer reused from this connect's record is sent with its
-                    # bytes from now on, read from its commit: they may be what was
-                    # lost, whichever build of this connect asks next.
-                    exchange.restore = True
-                    # A stored copy of an input was lost: every input is offered
-                    # again, and the service asks for those it no longer holds.
-                    current = read(root)
-                    if current.digest != failed.get("inputs_sha256"):
-                        # The project changed since: its own environment, not a retry.
-                        return self._connect(root, exchange, poll_seconds, read)
-                    self.upload_project_inputs(current, before=exchange.check)
-                    if read(root).digest != current.digest:
-                        return self._connect(root, exchange, poll_seconds, read)
+            # Every attempt of the connect's requests, an upload's included, checks its
+            # project as well.
+            with self.attempts_checked(exchange.in_project):
+                try:
+                    return self._connect(root, exchange, poll_seconds, read, own, attached=attached)
+                except EnvironmentBuildError as error:
+                    failed = error.environment
+                    # A build another client retried while this one waited out the
+                    # failed build's cleanup: judged as this connect's own retry is.
+                    retried = None
+                    if retry and failed.get("phase") == "retiring":
+                        failed = self._cleaned_up(failed, exchange, poll_seconds)
+                        if failed.get("state") not in ("failed", "cancelled"):
+                            retried = failed
+                    if not retry or (
+                        retried is None and failed.get("state") not in ("failed", "cancelled")
+                    ):
+                        raise
+                    # Nothing is asked once the connect's deadline has passed.
                     exchange.check()
-                self.retry_environment(str(failed["environment_id"]), str(failed["attempt_id"]))
-                return self._connect(root, exchange, poll_seconds, read)
+                    # A project whose configuration changed since is connected as it is: its
+                    # own environment, not a retry of the old one as well. So is one whose
+                    # files changed, for a new base, or for a repair, which must offer the
+                    # files the failed build lists. Judged again just before the retry.
+                    repairing = (failed.get("error") or {}).get("code") == "stored_file_missing"
+                    files = base_action == "new" or repairing
+                    current = _over(read(root), own, exchange.pin, attached)
+                    if _changed_since(failed, current, files=files):
+                        return self._connect(
+                            root, exchange, poll_seconds, read, own, attached=attached
+                        )
+                    if repairing:
+                        # An answer reused from this connect's record is sent with its
+                        # bytes from now on, read from its commit: they may be what was
+                        # lost, whichever build of this connect asks next.
+                        exchange.restore = True
+                        # A stored copy of an input was lost: every input is offered
+                        # again, and the service asks for those it no longer holds.
+                        self.upload_project_inputs(current, before=exchange.check)
+                        current = _over(read(root), own, exchange.pin, attached)
+                        if _changed_since(failed, current, files=files):
+                            return self._connect(
+                                root, exchange, poll_seconds, read, own, attached=attached
+                            )
+                    if base_action == "reuse" and not current.plain:
+                        # A connect that builds nothing retries no build, whatever its
+                        # project became since it was judged.
+                        raise
+                    # However long judging it took, nothing starts past the deadline.
+                    exchange.check()
+                    resumed = retried or self.retry_environment(
+                        str(failed["environment_id"]), str(failed["attempt_id"])
+                    )
+                    # The retried build is of the files just judged: an edit since is the
+                    # workspace's first change, never another build.
+                    return self._connect(
+                        root,
+                        exchange,
+                        poll_seconds,
+                        read,
+                        own,
+                        current,
+                        resumed if base_action == "new" else None,
+                        attached=attached,
+                    )
         finally:
+            _BEFORE_FIRST.reset(before_first)
             _CONNECT_DEADLINE.reset(bound)
+
+    def _cleaned_up(
+        self, failed: dict[str, Any], exchange: _Exchange, poll_seconds: float
+    ) -> dict[str, Any]:
+        """``failed`` once its build's cleanup has finished, as a retry needs."""
+        environment = failed
+        while environment.get("phase") == "retiring":
+            exchange.report(environment)
+            # Never asleep past the deadline, and no read once it has passed.
+            time.sleep(min(poll_seconds, exchange.remaining()))
+            exchange.check()
+            environment = self.environment(str(environment["environment_id"]))
+        # What was submitted stays: a retry is of those inputs only.
+        return {**failed, **environment}
 
     def _connect(
         self,
@@ -833,17 +1170,67 @@ class LeanWarpCloud:
         exchange: _Exchange,
         poll_seconds: float,
         read: Callable[..., ProjectInputs],
+        own: tuple[str, BaseAction],
+        pinned: ProjectInputs | None = None,
+        resumed: dict[str, Any] | None = None,
+        *,
+        attached: Mapping[str, Any] | None,
     ) -> dict[str, Any]:
         while True:
-            inputs = read(root)
-            environment, answered = self._submit(inputs, root, exchange)
+            # The project's own files are one snapshot, whatever is edited while a base
+            # is built from them: an edit since is the workspace's first change. So are
+            # ``pinned``, the inputs a retried build was judged by, while the project's
+            # configuration is still theirs.
+            read_now = read(root)
+            if pinned is not None and read_now.digest == pinned.digest:
+                inputs = pinned
+            else:
+                resumed = None
+                inputs = _over(read_now, own, exchange.pin, attached)
+            if resumed is None:
+                try:
+                    try:
+                        environment, answered = self._submit(inputs, root, exchange)
+                    except _BaseLost:
+                        if attached is None or inputs.base is not None:
+                            raise
+                        # Only a checkout of the base's own files can send its lost
+                        # file list again: then the same confirmation, sent with it.
+                        inputs = _over(read_now, own, exchange.pin, attached, restore=True)
+                        environment, answered = self._submit(inputs, root, exchange)
+                except LeanWarpCloudError as error:
+                    # A confirmation is answered only by that environment: otherwise
+                    # it is not found, and nothing is built.
+                    if attached is not None and error.code == "base.changed":
+                        changed = _shown(error.details.get("changed", ()))
+                        raise reworded(error, f"{_NOT_ATTACHED}. It differs in {changed}") from None
+                    if attached is None or (error.status, error.code) != (404, "not_found"):
+                        raise
+                    raise ProjectError(_NOT_ATTACHED) from None
+                if attached is not None and (
+                    environment.get("environment_id") != attached["environment_id"]
+                ):
+                    # Never waited on: whatever it is, it is not the workspace's.
+                    raise ProjectError(_NOT_ATTACHED)
+            else:
+                # The retry already started this build. Selecting it again can undo
+                # a later checkout's selection.
+                environment, answered = resumed, {}
             environment, answered = self._attach(
-                environment, answered, inputs, root, exchange, poll_seconds
+                environment,
+                answered,
+                inputs,
+                root,
+                exchange,
+                poll_seconds,
+                confirm_ready=resumed is not None,
             )
             # Attached only if the project still is what was keyed and answered: a
             # file answered from its commit holds while that commit does; any other
             # answered file must still be as it was read.
             if read(root).digest != inputs.digest:
+                # Another configuration: its own files, read afresh.
+                pinned = None
                 exchange.restart()
                 continue
             exchange.changed(root, answered)
@@ -868,7 +1255,14 @@ class LeanWarpCloud:
             return {
                 **environment,
                 "inputs_sha256": inputs.digest,
-                "input_observations": answer_fingerprints(root, observations, commits),
+                # A Lake project, as the inputs connected were read: it has a base.
+                "lake": not inputs.plain,
+                "inputs": {} if inputs.plain else inputs.parts,
+                # The path trees the environment was built with, whose files are its.
+                "path_trees": [tree["dir"] for tree in inputs.request.get("path_trees", ())],
+                "input_observations": answer_fingerprints(
+                    root, observations, commits, exchange.project
+                ),
             }
 
     def _attach(
@@ -879,13 +1273,14 @@ class LeanWarpCloud:
         root: str | Path,
         exchange: _Exchange,
         poll_seconds: float,
+        *,
+        confirm_ready: bool = False,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         """Wait for the build, answering its reads, then replay until attached."""
         while True:
-            built = False
             while environment.get("state") == "building":
                 # Whoever answers its reads, a build this waits on may be shared.
-                built = True
+                confirm_ready = True
                 exchange.report(environment)
                 exchange.check()
                 if environment.get("input_requests"):
@@ -899,14 +1294,45 @@ class LeanWarpCloud:
             if environment.get("state") != "ready":
                 # With what was submitted: a retry is of these inputs only.
                 raise EnvironmentBuildError({**environment, "inputs_sha256": inputs.digest})
-            if not built:
+            if not confirm_ready:
                 return environment, answered
             # What this connect told the build must still hold, before a replay could
             # start another build from changed files.
             exchange.changed(root, {})
             # A build shared with other waiters may have read other copies of those
             # files: attach only to a set whose reads this project's files agree with.
+            if inputs.request.get("base_action") == "new":
+                # Another checkout may have selected a different base while we waited.
+                # Verify this build's recorded reads without selecting it a second time.
+                expected = environment["environment_id"]
+                confirm = replace(
+                    inputs,
+                    request={
+                        **inputs.request,
+                        "base_action": "reuse",
+                        "confirm_environment_id": expected,
+                    },
+                )
+                try:
+                    checked, answers = self._submit(confirm, root, exchange)
+                except LeanWarpCloudError as error:
+                    if error.code != "base.changed":
+                        raise
+                    # A build another checkout shared, which read those files otherwise.
+                    changed = _shown(error.details.get("changed", ()))
+                    message = (
+                        f"the new base was built, but its build read {changed} other than "
+                        "this folder has them, so no workspace was created. Make them agree "
+                        "and connect again"
+                    )
+                    raise reworded(error, message) from None
+                if checked.get("environment_id") != expected or checked.get("state") != "ready":
+                    raise LeanWarpCloudError(
+                        502, "invalid_response", "expected the confirmed build"
+                    )
+                return checked, answers
             environment, answered = self._submit(inputs, root, exchange)
+            confirm_ready = False
 
     def toolchain_environment(self, lean_toolchain: str | None = None) -> dict[str, Any]:
         """The ready environment plain Lean files run in: the toolchain's ready-built
@@ -936,17 +1362,29 @@ class LeanWarpCloud:
         max_spend_microusd: int | None = None,
         idempotency_key: str | None = None,
         libraries: Sequence[str] = (),
+        base: str = DEFAULT_BASE,
+        base_action: BaseAction = "first",
     ) -> dict[str, Any]:
-        """Create a workspace in the project's own environment, waiting for it."""
+        """Create a workspace in the project's own environment, waiting for it: never
+        once another folder, or another lakefile, is at the project's path."""
         validate_spending_cap(max_spend_microusd)
-        environment = self.connect_environment(root, libraries=libraries)
-        return self.create_workspace(
-            str(environment["environment_id"]),
-            resource_profile=resource_profile,
-            max_resource_profile=max_resource_profile,
-            max_spend_microusd=max_spend_microusd,
-            idempotency_key=idempotency_key,
+        root = Path(root).absolute()
+        project = lake_root(root)
+        pin = (Pin.of(root, lake=False) if project is None else Pin.at(project)).via(root)
+        environment = self.connect_environment(
+            root, libraries=libraries, base=base, base_action=base_action, lake=pin
         )
+
+        # Every attempt, the first included, checks the folder and where the
+        # caller's path leads.
+        with self.attempts_checked(pin.check):
+            return self.create_workspace(
+                str(environment["environment_id"]),
+                resource_profile=resource_profile,
+                max_resource_profile=max_resource_profile,
+                max_spend_microusd=max_spend_microusd,
+                idempotency_key=idempotency_key,
+            )
 
     def create_workspace(
         self,
@@ -1017,17 +1455,21 @@ class LeanWarpCloud:
         *,
         expected_revision: int,
         files: Mapping[str, str],
-        delete_paths: tuple[str, ...] = (),
+        delete_paths: Sequence[str] = (),
+        restore_paths: Sequence[str] = (),
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
+        """Change a workspace's files. Over a base, ``delete_paths`` are base files the
+        project no longer has, and ``restore_paths`` go back to the base: they are no
+        change any more. No path is in two of them."""
+        body = {
+            "expected_revision": expected_revision,
+            **_source_changes(files, delete_paths, restore_paths),
+        }
         return self._request(
             "PUT",
             f"workspaces/{_segment(workspace_id)}/files",
-            body={
-                "expected_revision": expected_revision,
-                "files": dict(files),
-                "delete_paths": list(delete_paths),
-            },
+            body=body,
             idempotency_key=idempotency_key or uuid4().hex,
         )
 
@@ -1072,7 +1514,8 @@ class LeanWarpCloud:
         expected_revision: int,
         payload: Mapping[str, Any],
         files: Mapping[str, str] | None = None,
-        delete_paths: tuple[str, ...] | list[str] = (),
+        delete_paths: Sequence[str] = (),
+        restore_paths: Sequence[str] = (),
         resource_profile: str | None = None,
         timeout_seconds: int | None = None,
         retention: Retention | None = None,
@@ -1092,8 +1535,7 @@ class LeanWarpCloud:
             "kind": kind,
             "expected_revision": expected_revision,
             "payload": dict(payload),
-            "files": dict(files or {}),
-            "delete_paths": list(delete_paths),
+            **_source_changes(files or {}, delete_paths, restore_paths),
         }
         if resource_profile is not None:
             body["resource_profile"] = resource_profile
@@ -1289,7 +1731,8 @@ class LeanWarpCloud:
         project, ``ProjectSession.apply``; it binds to the exact source it read.
 
         Without tactics, LeanWarp ranks its own portfolio for the hole. Without
-        timeout_ms, each tactic gets LeanWarp's learned budget.
+        timeout_ms, each tactic gets LeanWarp's learned budget; exact?, apply? and
+        rw? get up to 30 seconds.
         """
         payload: dict[str, Any] = {"file": file, "line": line, "column": column}
         if tactics is not None:
@@ -1339,8 +1782,7 @@ class LeanWarpCloud:
         range) and ``before`` and ``after`` states naming entries of the page's
         ``states``. Pass ``next_cursor`` as ``cursor`` for the next page; it is
         None after the last. ``max_bytes`` bounds the page (4096 to 524288, 262144
-        by default). ``status`` ``unsupported``: the environment's build cannot
-        list tactic states yet.
+        by default).
         """
         payload: dict[str, Any] = {"file": file, "cursor": cursor}
         if max_bytes is not None:
@@ -1381,7 +1823,19 @@ class LeanWarpCloud:
         strict_final_check: bool = False,
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
-        """Lift each `sorry` into a named obligation; the file is not changed."""
+        """Lift each `sorry` into a named obligation; the file is not changed.
+
+        ``operation_timed_out`` says the operation's time ran out, perhaps only in the
+        last check. Targets not tried are ``skipped``; a target that time stopped says
+        what ran out in ``timed_out``: ``file`` or ``operation``. ``status`` is
+        ``extracted`` only if ``final_check`` and, if requested, ``strict_final_check``
+        each ended ``ok``, ``error`` or ``rejected``; if one did not and at least one
+        target was extracted, it is ``partial``.
+        ``targets_omitted`` counts skipped entries left out of a result too large to
+        return; ``skipped`` still counts all. ``timed_out`` on the result itself is
+        ``file``: one check of the whole file took too long, so no targets were found.
+        That, or ``operation_timed_out`` with no targets, is no answer: not decided.
+        """
         payload: dict[str, Any] = {
             "file": file,
             "max_extractions": max_extractions,
@@ -1407,7 +1861,17 @@ class LeanWarpCloud:
         name_prefix: str | None = None,
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
-        """Lift each named `have` into its own lemma; the file is not changed."""
+        """Lift each named `have` into its own lemma; the file is not changed.
+
+        ``operation_timed_out`` says the operation's time ran out; with reason
+        ``recheck_incomplete``, in LeanWarp's audit. Targets not tried are ``skipped``;
+        a target that time stopped says what ran out in ``timed_out``: ``file`` or
+        ``operation``.
+        ``targets_omitted`` counts skipped entries left out of a result too large to
+        return; ``skipped`` still counts all. ``timed_out`` on the result itself is
+        ``file``: one check of the whole file took too long, so no targets were found.
+        That, or ``operation_timed_out`` with no targets, is no answer: not decided.
+        """
         payload: dict[str, Any] = {"file": file, "max_extractions": max_extractions}
         if name_prefix is not None:
             payload["name_prefix"] = name_prefix
@@ -1433,7 +1897,13 @@ class LeanWarpCloud:
     ) -> dict[str, Any]:
         """Replace theorem proofs with shorter ones that still check; the file is not changed.
 
-        Without timeout_ms, each attempt gets its tactic's own budget.
+        ``timeout_ms`` bounds each attempt's time on the theorem it changes; without
+        it, each gets its tactic's own budget. ``operation_timed_out`` says the operation's
+        time ran out; with reason ``recheck_incomplete``, in LeanWarp's audit.
+        ``targets_omitted`` counts skipped entries left out of a result too large to
+        return; ``skipped`` still counts all. ``timed_out`` on the result itself is
+        ``file``: one check of the whole file took too long, so no targets were found.
+        That, or ``operation_timed_out`` with no targets, is no answer: not decided.
         """
         payload: dict[str, Any] = {
             "file": file,
@@ -1465,7 +1935,12 @@ class LeanWarpCloud:
     ) -> dict[str, Any]:
         """Try to repair `sorry` holes within the limits. Leaves the local file unchanged.
 
-        Without timeout_ms, each attempt gets its tactic's own budget.
+        ``timeout_ms`` bounds each attempt's time on the theorem it changes; without
+        it, each gets its tactic's own budget. ``operation_timed_out`` says the operation's
+        time ran out; with reason ``recheck_incomplete``, in LeanWarp's audit.
+        ``targets_omitted`` counts skipped entries left out of a result too large to
+        return; ``skipped`` still counts all. ``failed`` with ``operation_timed_out``
+        and no targets is no answer: not decided.
         """
         payload: dict[str, Any] = {"file": file, "max_repairs": max_repairs}
         if timeout_ms is not None:
@@ -1754,6 +2229,9 @@ class LeanWarpCloud:
         # those that never connected.
         sent = False
         for attempt in itertools.count():
+            for owner, each in _ATTEMPT_CHECKS.get():
+                if owner is self:
+                    each()
             if attempt and method != "GET":
                 # The innermost check this client installed, whatever other clients
                 # installed since.
@@ -1771,6 +2249,10 @@ class LeanWarpCloud:
                     raise futures.CancelledError
                 if started >= _CONNECT_DEADLINE.get():
                     raise ConnectTimeout()
+            if started >= _CONNECT_DEADLINE.get() and (attempt or not _BEFORE_FIRST.get()):
+                # However long its checks took, nothing starts past a connect's
+                # deadline: no resend, and no request after its first submission.
+                raise ConnectTimeout()
             failure: LeanWarpCloudError | LeanWarpTransportError
             try:
                 timeout = _attempt_timeout(deadline, hold_seconds, default=self._timeout)
@@ -1934,6 +2416,198 @@ def _log_attempt(
     )
 
 
+_BASE_LOST = (
+    "LeanWarp no longer holds this base's file list, and the project's files are no "
+    "longer the base's. Connect from a checkout of the commit the base was built from, "
+    f"or build a base from the files as they are: {new_base_choices()}"
+)
+
+
+class _BaseLost(ProjectError):
+    """The service lost a base's file list, and these inputs cannot send it."""
+
+
+def _blob_sizes(inputs: ProjectInputs) -> dict[str, int]:
+    """Every blob a connect with these inputs can send, by digest: its size."""
+    sizes = {name: len(data) for name, data in inputs.blobs.items()}
+    return sizes if inputs.base is None else {**inputs.base.sizes(), **sizes}
+
+
+def _is_sha256(value: object) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+
+def _changed_since(failed: Mapping[str, Any], inputs: ProjectInputs, *, files: bool) -> bool:
+    """Whether a failed build's inputs, and with ``files`` its base's files, are no
+    longer the project's (``inputs``, over its own files)."""
+    if inputs.digest != failed.get("inputs_sha256"):
+        return True
+    built = (failed.get("base") or {}).get("sha256")
+    return files and built is not None and built != inputs.request["project"]["sha256"]
+
+
+_MOVED = (
+    "the project's lakefile or folder appeared, moved or went away meanwhile; "
+    "run the command again once the checkout is settled"
+)
+
+
+def _as_asked(
+    read: Callable[[str | Path], ProjectInputs], pin: Pin | None, root: str | Path
+) -> ProjectInputs:
+    """The inputs at ``root``, of the project the connect was asked for: the Lake project
+    ``pin`` holds, read from that folder, or plain files (in the folder ``pin`` holds,
+    if it holds no Lake project)."""
+    if pin is not None:
+        pin.check()
+    try:
+        inputs = read(root)
+    except Exception:
+        # A read that failed as the folder or its link moved reports the move.
+        if pin is not None:
+            pin.check()
+        raise
+    if inputs.root != (pin.root if pin is not None and pin.lake else None):
+        raise ProjectError(_MOVED)
+    if pin is not None:
+        pin.check()
+    return inputs
+
+
+_NOT_ATTACHED = (
+    "this project's configuration is not the one its workspace's environment was built "
+    "with; run `leanwarp connect` without a workspace to create one"
+)
+
+
+def _over(
+    inputs: ProjectInputs,
+    own: tuple[str, BaseAction],
+    pin: Pin | None,
+    attached: Mapping[str, Any] | None = None,
+    *,
+    restore: bool = False,
+) -> ProjectInputs:
+    """A Lake project's inputs with its own files, from the project they were read
+    from, for the base it connects to: over an ``attached`` environment, its own base,
+    and to ``restore`` that base's file list, those files if they are still its own."""
+    name, action = own
+    if attached is not None and inputs.plain:
+        # A plain checkout cannot be the Lake project the environment was built for.
+        raise ProjectError(_NOT_ATTACHED)
+    if inputs.plain:
+        if action == "new" or name != DEFAULT_BASE:
+            # The project was a Lake project when this connect was asked for.
+            raise ProjectError("only a Lake project has a base; this project has no lakefile now")
+        return inputs
+    if inputs.root is None:
+        raise ProjectError("these inputs name no Lake project to read files from")
+    if attached is not None and not restore:
+        # The base it was built with: the project's files differ from it only as its
+        # workspace's changes do, and none is read or sent for a build.
+        project = {"name": inputs.project_name, "sha256": attached["base"]["sha256"]}
+        return replace(
+            inputs,
+            request={
+                **inputs.request,
+                "project": project,
+                "base": name,
+                "base_action": action,
+                "confirm_environment_id": attached["environment_id"],
+            },
+        )
+    # The project's own files are those outside the path trees these inputs send.
+    trees = inside_project(tree["dir"] for tree in inputs.request.get("path_trees", ()))
+    try:
+        base = project_base(inputs.root, inputs.project_name, trees)
+    except Exception:
+        # A scan that failed as the folder moved reports the move.
+        if pin is not None:
+            pin.check()
+        raise
+    if pin is not None:
+        # Read from the folder the connect began with, not one put in its place since.
+        pin.check()
+    over = inputs.over(base, name=name, action=action)
+    if attached is None:
+        return over
+    if base.listing.sha256 != attached["base"]["sha256"]:
+        raise ProjectError(_BASE_LOST)
+    confirm = {"confirm_environment_id": attached["environment_id"]}
+    return replace(over, request={**over.request, **confirm})
+
+
+# What the service calls a refusal about a base or a workspace's changes to it.
+_BASE_CODES = {
+    "base_missing": "base.missing",
+    "base_changed": "base.changed",
+    "base_too_large": "base.too_large",
+    "changes_too_large": "changes.too_large",
+}
+
+
+def _base_refusal(code: str, error: Mapping[str, Any]) -> tuple[str, dict[str, Any]] | None:
+    """A base refusal's message, with what to do about it, and what it names."""
+    if code == "base.missing":
+        return (
+            "the base this connect names does not exist, and a connect with --no-build or "
+            "--ephemeral only uses an existing one. A base build is charged from prepaid "
+            "credit, separately from --max-spend, which caps workspace use, so it is your "
+            "choice. `leanwarp connect` naming the same base, without --no-build or "
+            "--ephemeral and with your --max-spend, builds it and leaves a lasting "
+            "workspace; an --ephemeral connect builds only a separate base, with "
+            "`--ephemeral --base NAME` and your --max-spend",
+            {},
+        )
+    changed, measure = error.get("changed"), error.get("measure")
+    limit, value = error.get("limit"), error.get("value")
+    if code == "base.changed" and isinstance(changed, list) and changed:
+        names = [str(name) for name in changed]
+        return base_changed(names), {"changed": names}
+    if isinstance(measure, str) and type(limit) is int and type(value) is int:
+        details = {"measure": measure, "limit": limit, "value": value}
+        return too_large(code, measure, value, limit), details
+    return None
+
+
+def base_changed(
+    names: Sequence[str],
+    *,
+    project: str | None = None,
+    base: str | None = None,
+    connected: bool = False,
+) -> str:
+    """What differs from the base, and how to make another. A connect names the
+    ``project`` and ``base`` it asked for; a connected project's own base changed."""
+    shown = _shown(names)
+    if connected:
+        return (
+            f"changed since the project's base was built: {shown}. Nothing was built or sent. "
+            "A new base is charged from prepaid credit, separately from --max-spend, which "
+            "caps workspace use, so build one only by choice: `leanwarp stop`, "
+            "`leanwarp disconnect`, then `leanwarp connect --new-base` with the same "
+            "--base NAME and --max-spend. Repeat every original --library flag. End an "
+            "--ephemeral workspace with `leanwarp stop --delete` instead"
+        )
+    # Bases are this account's, by project name: another folder's may hold the name.
+    which = (
+        f"base `{base}` of project `{project}`"
+        if project is not None and base is not None
+        else "the project's base"
+    )
+    return (
+        f"{which} differs from this folder in {shown}. It was built from another folder "
+        "with this project's name, or from this project before its files or libraries "
+        "changed. "
+        f"Nothing was built or sent. {new_base_choices(base)}"
+    )
+
+
+def _shown(names: Sequence[str]) -> str:
+    """Up to ten names, and how many more there are."""
+    return ", ".join(names[:10]) + (f" and {len(names) - 10} more" if len(names) > 10 else "")
+
+
 def _refusal(response: httpx.Response, idempotency_key: str | None) -> LeanWarpCloudError:
     try:
         error = response.json().get("error", {})
@@ -1949,10 +2623,20 @@ def _refusal(response: httpx.Response, idempotency_key: str | None) -> LeanWarpC
         if isinstance(error.get(name), str) and len(error[name]) <= 512
     ]
     paths = error.get("paths")
+    code = str(error.get("code", "request_failed"))
+    details: dict[str, Any] = {}
+    if code in _BASE_CODES:
+        code = _BASE_CODES[code]
+        message, details = _base_refusal(code, error) or (message, {})
+    blobs = error.get("blobs")
+    if code == "upload_required" and isinstance(blobs, list) and all(map(_is_sha256, blobs)):
+        # The stored copies the service asks for by name.
+        details = {"blobs": list(blobs[:64])}
     return LeanWarpCloudError(
         response.status_code,
-        str(error.get("code", "request_failed")),
+        code,
         message + (f" ({', '.join(where)})" if where else ""),
+        details=details,
         retry_after=_retry_after(response.headers.get("Retry-After", "")),
         idempotency_key=idempotency_key,
         paths=(

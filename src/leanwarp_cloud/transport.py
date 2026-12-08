@@ -14,6 +14,7 @@ from urllib.request import getproxies
 import httpcore
 import httpx
 
+from .endpoints import LOOPBACK_HOSTS
 from .errors import ConfigurationError
 
 _deadline: ContextVar[float | None] = ContextVar("leanwarp_deadline", default=None)
@@ -127,7 +128,10 @@ class _ResponseStream(httpx.SyncByteStream):
 
 
 def _environment_proxy(url: httpx.URL) -> str | None:
-    """Match HTTPX's environment proxy forms for this fixed API origin."""
+    """Match HTTPX's environment proxy forms for this fixed API origin. A service on
+    this machine is reached directly: no proxy can reach it, nor gets its key."""
+    if url.host in LOOPBACK_HOSTS:
+        return None
     proxies = getproxies()
     for entry in proxies.get("no", "").split(","):
         entry = entry.strip()

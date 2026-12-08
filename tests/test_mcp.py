@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,13 @@ def served(tmp_path: Path):
         interface="mcp",
     ) as cloud:
         yield service, create_server(cloud, str(tmp_path))
+
+
+def test_the_server_logs_warnings_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    levels: list[str] = []
+    monkeypatch.setattr(logging, "basicConfig", lambda **options: levels.append(options["level"]))
+    create_server(LeanWarpCloud("secret", base_url="https://api.example"), str(tmp_path))
+    assert levels == ["WARNING"]
 
 
 def call(server: Any, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -221,6 +229,7 @@ def test_status_never_embeds_a_result(served):
         "kind",
         "state",
         "revision",
+        "base_sha256",
         "error_code",
         "error_message",
     }
@@ -313,6 +322,15 @@ def test_a_shortened_trial_list_keeps_the_tactic_that_closed_the_goal():
     shown = compact(operation({"results": trials}, "try_tactics"))
     assert shown["result"]["results"][0]["tactic"] == "omega"
 
+    # A rewrite's attempts: more time may help the ones that ran out of it.
+    attempts = [{"tactic": f"t{n}", "status": "error", "timeout_ms": 500} for n in range(15)]
+    attempts.append(
+        {"tactic": "grind", "status": "timeout", "timeout_ms": 500, "timed_out": "declaration"}
+    )
+    result = {"status": "failed", "targets": [{"status": "failed", "attempts": attempts}]}
+    (target,) = compact(operation(result, "repair_proofs"))["result"]["targets"]
+    assert target["attempts"][0] == attempts[-1]
+
 
 def test_short_results_are_unchanged_but_for_the_envelope():
     result = {"status": "ok", "diagnostics": [], "cached": True}
@@ -352,11 +370,15 @@ def test_the_compact_form_says_whether_the_work_was_decided():
     rejection = {"status": "rejected", "failure": {"kind": "axioms"}, "diagnostics": []}
     refused = compact(reported(operation(rejection)))
     assert (refused["success"], refused["decided"]) == (False, True)
+    # A failed operation says whether submitting it again may pass.
+    failed = {**operation({}), "state": "failed", "result": None, "retryable": True}
+    assert compact(reported(failed))["retryable"] is True
 
 
 def test_mcp_switches_to_an_installed_release_on_the_same_connection(tmp_path):
     """`leanwarp update` replaces the package under a running server. The server
     switches between requests, never during one, and the client sees one session."""
+    import os
     import shutil
     import sys
     import threading
@@ -374,6 +396,28 @@ def test_mcp_switches_to_an_installed_release_on_the_same_connection(tmp_path):
     root = tmp_path / "project"
     root.mkdir()
     project(root)
+    # The server process records each request it no longer counts as outstanding.
+    cleared = tmp_path / "cleared"
+    cleared.touch()
+    (tmp_path / "hook").mkdir()
+    (tmp_path / "hook" / "sitecustomize.py").write_text(
+        f"""
+from leanwarp_cloud import mcp_stdio
+
+class Pending(set):
+    def discard(self, request):
+        super().discard(request)
+        with open({str(cleared)!r}, "a") as record:
+            record.write(f"{{request}}\\n")
+
+class Connection(mcp_stdio._Connection):
+    def __init__(self, *arguments):
+        super().__init__(*arguments)
+        self.pending = Pending(self.pending)
+
+mcp_stdio._Connection = Connection
+"""
+    )
 
     def install(version: str, *, importable: bool = True) -> None:
         for previous in installed.iterdir():
@@ -411,6 +455,12 @@ def test_mcp_switches_to_an_installed_release_on_the_same_connection(tmp_path):
             assert not result.isError, result
             return json.loads(result.content[0].text)
 
+        async def settled() -> None:
+            """Every answer so far is also cleared, so the next request can switch."""
+            answered = {str(message["id"]) for message in written if "result" in message}
+            while not answered <= set(cleared.read_text().split()):  # noqa: ASYNC110 (another process)
+                await anyio.sleep(0.01)
+
         async def exercise(client: Any) -> None:
             await client.initialize()
             await tool(client, "connect")
@@ -422,6 +472,7 @@ def test_mcp_switches_to_an_installed_release_on_the_same_connection(tmp_path):
             # A release that does not start is not switched to; the results say so.
             install("9.9.8", importable=False)
             since = len(service.requests)
+            await settled()
             failed = await tool(client, "status", operation_id=operation_id)
             assert failed["update_installed"] == {
                 "installed": "9.9.8",
@@ -445,6 +496,7 @@ def test_mcp_switches_to_an_installed_release_on_the_same_connection(tmp_path):
 
             # The next call switches first and is answered by the installed release.
             since, shown = len(service.requests), len(written)
+            await settled()
             waited = await tool(client, "wait", timeout=0.5, operation_id=operation_id)
             assert waited["operation_id"] == operation_id and "update_installed" not in waited
             assert senders(since) == {"leanwarp-sdk/9.9.9 (mcp)"}
@@ -464,7 +516,8 @@ def test_mcp_switches_to_an_installed_release_on_the_same_connection(tmp_path):
                 env={
                     TEST_ORIGIN_VARIABLE: origin,
                     "LEANWARP_API_KEY": TEST_KEY,
-                    "PYTHONPATH": str(installed),
+                    "PYTHONPATH": os.pathsep.join([str(installed), str(tmp_path / "hook")]),
+                    "XDG_CONFIG_HOME": str(tmp_path / "config"),
                 },
             )
             async with stdio_client(parameters) as (read, write):

@@ -113,6 +113,8 @@ def test_cli_installed_project_workflow_and_skill(tmp_path):
             **os.environ,
             TEST_ORIGIN_VARIABLE: origin,
             "LEANWARP_API_KEY": TEST_KEY,
+            # So connect finds no record of this machine's own skills.
+            "XDG_CONFIG_HOME": str(tmp_path / "config"),
         }
 
         def command(*args, expected=0):
@@ -135,7 +137,8 @@ def test_cli_installed_project_workflow_and_skill(tmp_path):
         assert diagnosis["worker"] == {"usage_based": False}
         assert "resources" not in diagnosis and "default_resource_profile" not in diagnosis
         assert diagnosis["base_url"] == origin
-        source_bytes = len((tmp_path / "Main.lean").read_bytes()) + len("Main.lean")
+        # As a workspace stores it.
+        source_bytes = len(json.dumps({"Main.lean": (tmp_path / "Main.lean").read_text()}))
         assert diagnosis["upload"] == {
             "file_count": 1,
             "total_bytes": source_bytes,
@@ -196,7 +199,11 @@ def test_mcp_stdio_uses_same_project_session_without_key_arguments(tmp_path):
             parameters = StdioServerParameters(
                 command=sys.executable,
                 args=["-m", "leanwarp_cloud.cli", "--project", str(tmp_path), "mcp"],
-                env={TEST_ORIGIN_VARIABLE: origin, "LEANWARP_API_KEY": TEST_KEY},
+                env={
+                    TEST_ORIGIN_VARIABLE: origin,
+                    "LEANWARP_API_KEY": TEST_KEY,
+                    "XDG_CONFIG_HOME": str(tmp_path / "config"),
+                },
             )
             async with (
                 stdio_client(parameters) as (read, write),
@@ -555,7 +562,7 @@ def test_doctor_checks_a_project_against_the_public_catalog_before_sign_in(
     assert not (tmp_path / ".leanwarp").exists()
     # A source the first sync would refuse makes the project not ready.
     oversized = tmp_path / "Big.lean"
-    oversized.write_text("-- " + "x" * 1024 * 1024 + "\n")
+    oversized.write_bytes(b"x" * (8 * 1024 * 1024 + 1))
     assert cli.main(["--project", str(tmp_path), "doctor"]) == 1
     report = json.loads(capsys.readouterr().out)
     assert report["compatible"] is False
@@ -933,6 +940,7 @@ def _verification(kind: str, result: dict[str, Any], state: str = "completed") -
 
 
 V2 = {"policy": "fixed_target_kernel_check_v2", "candidate_declaration": "t"}
+V3 = {**V2, "policy": "fixed_target_kernel_check_v3"}
 
 
 @pytest.mark.parametrize(
@@ -950,9 +958,11 @@ V2 = {"policy": "fixed_target_kernel_check_v2", "candidate_declaration": "t"}
         ("check", {"status": "infrastructure_failure"}, False, False),
         ("check", {"status": "not_checked"}, False, False),
         ("verify_target", {"status": "ok", "receipt": V2}, True, True),
+        ("verify_target", {"status": "ok", "receipt": V3}, True, True),
         # An ok without the checker's receipt is no evidence either way: not a
         # wrong proof, and not an acceptance.
         ("verify_target", {"status": "ok", "receipt": {"policy": "v1"}}, False, False),
+        ("verify_target", {"status": "ok", "receipt": {**V3, "policy": []}}, False, False),
         ("verify_target", {"status": "ok"}, False, False),
         ("verify_target", {"status": "ok", "receipt": {"policy": V2["policy"]}}, False, False),
         # Missing, unknown or malformed results decide nothing.
@@ -995,6 +1005,17 @@ def test_outcome_tells_a_wrong_proof_from_no_verdict(
         ("completed", {"status": "rejected", "failure": {"kind": "axioms"}, "diagnostics": []}, 1),
         ("completed", {"status": "timeout"}, 4),
         ("completed", {"status": "infrastructure_failure"}, 4),
+        # Lean stopped reading the source early: still no verdict on the proof,
+        # though the source, not a retry, has to change.
+        (
+            "completed",
+            {
+                "status": "infrastructure_failure",
+                "failure": {"kind": "incomplete_reading", "retryable": False, "message": "m"},
+                "diagnostics": [],
+            },
+            4,
+        ),
         ("completed", {"status": "not_checked"}, 4),
         ("completed", {}, 4),
         ("completed", {"status": "something_new"}, 4),
@@ -1018,6 +1039,8 @@ def test_the_cli_documents_each_exit_code() -> None:
 
     for line in ("0  success", "1  the check or proof did not pass", "4  no verdict"):
         assert line in _EPILOG
+    # A retry cannot help a source Lean stopped reading early.
+    assert "incomplete_reading: remove the #exit" in " ".join(_EPILOG.split())
 
 
 def test_a_verify_batch_target_reaches_the_service(tmp_path, monkeypatch, capsys):
@@ -1120,6 +1143,71 @@ def test_a_result_without_its_kinds_fields_is_undecided(kind: str, result: dict[
 
     judgement = judge_result(kind, result)
     assert (judgement.success, judgement.decided, judgement.exit_code) == (False, False, 4)
+
+
+# The rewrites that check the whole file before their targets: `timed_out: "file"`.
+_FILE_CHECKED = ("sorry2lemma", "have2lemma", "simplify_proofs")
+_REWRITES = (*_FILE_CHECKED, "repair_proofs")
+
+
+_NO_ANSWER = (False, False, 4)
+
+
+@pytest.mark.parametrize(
+    ("kind", "result", "expected"),
+    [
+        # Out of time before any target: no answer.
+        *(
+            (kind, {"status": "failed", "targets": [], "timed_out": "file"}, _NO_ANSWER)
+            for kind in _FILE_CHECKED
+        ),
+        *(
+            (kind, {"status": "failed", "targets": [], "operation_timed_out": True}, _NO_ANSWER)
+            for kind in _REWRITES
+        ),
+        *(
+            (kind, result, expected)
+            for kind in _REWRITES
+            for result, expected in (
+                # Targets reached before the time ran out: the rewrite answered.
+                (
+                    {
+                        "status": "failed",
+                        "targets": [{"status": "failed"}],
+                        "operation_timed_out": True,
+                    },
+                    (False, True, 1),
+                ),
+                # Targets left out of a large result were still reached.
+                (
+                    {
+                        "status": "failed",
+                        "targets": [],
+                        "targets_omitted": 2,
+                        "operation_timed_out": True,
+                    },
+                    (False, True, 1),
+                ),
+                # A failure with time left is the rewrite's answer.
+                (
+                    {"status": "failed", "targets": [], "operation_timed_out": False},
+                    (False, True, 1),
+                ),
+                (
+                    {"status": "no_targets", "targets": [], "operation_timed_out": False},
+                    (True, True, 0),
+                ),
+            )
+        ),
+    ],
+)
+def test_a_rewrite_is_no_answer_only_when_its_time_ran_out_before_any_target(
+    kind: str, result: dict[str, Any], expected: tuple[bool, bool, int]
+) -> None:
+    from leanwarp_cloud.outcome import judge_result
+
+    judgement = judge_result(kind, {**result, "source_changed": False})
+    assert (judgement.success, judgement.decided, judgement.exit_code) == expected
 
 
 def test_mcp_connect_returns_while_the_build_goes_on_answering(tmp_path, monkeypatch):

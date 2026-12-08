@@ -12,11 +12,16 @@ from unittest.mock import patch
 import httpx
 import pytest
 from leanwarp_cloud import (
+    ConnectTimeout,
     LeanWarpCloud,
     LeanWarpCloudError,
     LeanWarpTransportError,
     OperationTimeout,
+    ProjectError,
+    UsageError,
 )
+from leanwarp_cloud import client as client_module
+from leanwarp_cloud.errors import EnvironmentBuildError
 
 
 def test_workspace_default_belongs_to_service_and_explicit_profiles_are_preserved() -> None:
@@ -283,7 +288,7 @@ def test_project_workspace_is_created_in_the_projects_own_environment(
 
     monkeypatch.setattr(client_module, "_BUSY_SECONDS", 0.0)
     example = Path(__file__).parents[1] / "examples/lean-4.35"
-    for name in ("lean-toolchain", "lakefile.toml", "lake-manifest.json"):
+    for name in ("lean-toolchain", "lakefile.toml", "lake-manifest.json", "LeanWarpExample.lean"):
         (tmp_path / name).write_bytes((example / name).read_bytes())
     requests: list[tuple[str, str, object]] = []
 
@@ -320,20 +325,33 @@ def test_project_workspace_is_created_in_the_projects_own_environment(
     assert [(method, route) for method, route, _ in requests] == [
         ("POST", "environments"),
         ("POST", "environment-uploads"),
-        ("PUT", "environment-uploads"),
-        ("PUT", "environment-uploads"),
+        *[("PUT", "environment-uploads")] * 4,
         ("POST", "environments"),
         ("POST", "workspaces"),
     ]
-    assert requests[2][2] == requests[3][2] == lakefile
-    submitted = requests[4][2]
+    source = (example / "LeanWarpExample.lean").read_bytes()
+    listing = {
+        "schema": 1,
+        "files": {"LeanWarpExample.lean": [hashlib.sha256(source).hexdigest(), len(source)]},
+    }
+    document = json.dumps(listing, sort_keys=True, separators=(",", ":")).encode()
+    # The project's own files, then their list; one was sent again once it was free.
+    sent = [body for method, _, body in requests if method == "PUT"]
+    assert len(sent) == 4 and set(sent) == {lakefile, source, document}
+    assert sent.index(source) < sent.index(document)
+    submitted = requests[6][2]
     assert isinstance(submitted, dict)
     assert submitted["manifest"] == (example / "lake-manifest.json").read_text()
     assert submitted["lakefile"] == {
         "name": "lakefile.toml",
         "sha256": hashlib.sha256(lakefile).hexdigest(),
     }
-    assert requests[5][2] == {"environment_id": "e", "max_spend_microusd": 2_000_001}
+    assert submitted["project"] == {
+        "name": json.loads(submitted["manifest"])["name"],
+        "sha256": hashlib.sha256(document).hexdigest(),
+    }
+    assert (submitted["base"], submitted["base_action"]) == ("default", "first")
+    assert requests[7][2] == {"environment_id": "e", "max_spend_microusd": 2_000_001}
 
 
 def test_execution_deadline_is_forwarded_and_retried_independently_of_polling() -> None:
@@ -789,7 +807,7 @@ def test_transient_persistence_retries_remain_bounded_and_safe(status, method, a
 
 def test_a_retry_after_a_lost_stored_input_offers_every_input_again(tmp_path: Path) -> None:
     example = Path(__file__).parents[1] / "examples/lean-4.35"
-    for name in ("lean-toolchain", "lakefile.toml", "lake-manifest.json"):
+    for name in ("lean-toolchain", "lakefile.toml", "lake-manifest.json", "LeanWarpExample.lean"):
         (tmp_path / name).write_bytes((example / name).read_bytes())
     requests: list[tuple[str, str]] = []
     failed = {"environment_id": "e", "attempt_id": "a1", "state": "failed",
@@ -848,6 +866,106 @@ def test_a_retry_after_a_lost_stored_input_offers_every_input_again(tmp_path: Pa
         assert api.connect_environment(tmp_path, retry=True, timeout=30)["environment_id"] == "e2"
     assert len(set(submitted)) == 2
     assert not any(route.endswith("/retry") for _, route in requests)
+
+
+def test_an_interrupted_build_is_retryable_and_retried_once_its_cleanup_ends(
+    tmp_path: Path,
+) -> None:
+    example = Path(__file__).parents[1] / "examples/lean-4.35"
+    for name in ("lean-toolchain", "lakefile.toml", "lake-manifest.json", "LeanWarpExample.lean"):
+        (tmp_path / name).write_bytes((example / name).read_bytes())
+    requests: list[str] = []
+    error = {"code": "build_interrupted", "action": "retry", "message": "Retry it."}
+    failed = {"environment_id": "e", "attempt_id": "a1", "state": "failed", "phase": "retiring",
+              "error": error}  # fmt: skip
+    reads = iter([failed, {**failed, "phase": None}])
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        path = request.url.path.removeprefix("/v1/leanwarp/")
+        requests.append(path)
+        if path == "environments":
+            retried = "environments/e/retry" in requests
+            return httpx.Response(
+                200, json={**failed, "state": "ready", "error": None} if retried else failed
+            )
+        if path == "environments/e":
+            return httpx.Response(200, json=next(reads))
+        if path == "environments/e/retry":
+            # Refused while its cleanup runs, as the service does.
+            assert requests.count("environments/e") == 2
+            return httpx.Response(202, json={**failed, "attempt_id": "a2", "state": "building"})
+        return httpx.Response(404)
+
+    with LeanWarpCloud(
+        "secret", base_url="https://cloud.example", transport=httpx.MockTransport(handle)
+    ) as api:
+        with pytest.raises(EnvironmentBuildError, match="waits for it") as raised:
+            api.connect_environment(tmp_path, timeout=30, poll_seconds=0)
+        assert raised.value.retryable and raised.value.code == "build_interrupted"
+        ready = api.connect_environment(tmp_path, retry=True, timeout=30, poll_seconds=0)
+    assert ready["state"] == "ready"
+
+
+def test_a_build_retried_elsewhere_during_cleanup_is_joined_not_selected_again(
+    tmp_path: Path,
+) -> None:
+    example = Path(__file__).parents[1] / "examples/lean-4.35"
+    for name in ("lean-toolchain", "lakefile.toml", "lake-manifest.json", "LeanWarpExample.lean"):
+        (tmp_path / name).write_bytes((example / name).read_bytes())
+    requests: list[str] = []
+    selections: list[str] = []
+    error = {"code": "build_interrupted", "action": "retry", "message": "Retry it."}
+    failed = {"environment_id": "e", "attempt_id": "a1", "state": "failed", "phase": "retiring",
+              "error": error}  # fmt: skip
+    # Another client retried it while its cleanup ran.
+    reads = iter([failed, {**failed, "attempt_id": "a2", "state": "building", "phase": None}])
+    ready = {**failed, "attempt_id": "a2", "state": "ready", "phase": None, "error": None}
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        path = request.url.path.removeprefix("/v1/leanwarp/")
+        requests.append(path)
+        if path == "environments":
+            selections.append(json.loads(request.content)["base_action"])
+            return httpx.Response(200, json=ready if len(selections) > 1 else failed)
+        if path == "environments/e":
+            return httpx.Response(200, json=next(reads, ready))
+        return httpx.Response(404)
+
+    with LeanWarpCloud(
+        "secret", base_url="https://cloud.example", transport=httpx.MockTransport(handle)
+    ) as api:
+        connected = api.connect_environment(
+            tmp_path, retry=True, base_action="new", timeout=30, poll_seconds=0
+        )
+    assert connected["state"] == "ready"
+    # Neither retried nor selected again, which could undo a later checkout's
+    # selection: only confirmed once ready.
+    assert selections == ["new", "reuse"]
+    assert "environments/e/retry" not in requests
+
+
+def test_a_lost_listing_the_project_cannot_send_says_how_to_recover(tmp_path: Path) -> None:
+    example = Path(__file__).parents[1] / "examples/lean-4.35"
+    for name in ("lean-toolchain", "lakefile.toml", "lake-manifest.json", "LeanWarpExample.lean"):
+        (tmp_path / name).write_bytes((example / name).read_bytes())
+    routes: list[str] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        path = request.url.path.removeprefix("/v1/leanwarp/")
+        routes.append(path)
+        # The base's listing was lost, and this checkout's files are not the base's.
+        error = {"code": "upload_required", "message": "upload", "blobs": ["0" * 64]}
+        return httpx.Response(409, json={"error": error})
+
+    with (
+        LeanWarpCloud(
+            "secret", base_url="https://cloud.example", transport=httpx.MockTransport(handle)
+        ) as api,
+        pytest.raises(ProjectError, match="no longer holds this base's file list"),
+    ):
+        api.connect_environment(tmp_path, base_action="reuse", timeout=30, poll_seconds=0)
+    # Nothing it cannot send is offered.
+    assert routes == ["environments"]
 
 
 class SlowUploads:
@@ -1119,3 +1237,287 @@ def test_after_a_lost_input_a_reused_committed_answer_carries_its_commits_bytes(
         assert sent[-1] == answers
         digests = sorted(item["sha256"] for item in answers.values())
         assert (uploads, sorted(puts)) == (([digests], digests) if restore else ([], []))
+
+
+def test_a_connect_check_ends_within_its_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    monotonic, late = time.monotonic, [0.0]
+    monkeypatch.setattr(client_module.time, "monotonic", lambda: monotonic() + late[0])
+
+    class Slow:
+        def check(self) -> None:
+            # The folder check takes the rest of the connect's time.
+            late[0] = 3600.0
+
+    exchange = client_module._Exchange(deadline=monotonic() + 30, pin=Slow())  # type: ignore[arg-type]
+    # Nothing, an upload's read included, starts after it.
+    with pytest.raises(ConnectTimeout):
+        exchange.check()
+
+
+def test_no_resend_starts_past_the_connects_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    example = Path(__file__).parents[1] / "examples/lean-4.35"
+    for name in ("lean-toolchain", "lakefile.toml", "lake-manifest.json", "LeanWarpExample.lean"):
+        (tmp_path / name).write_bytes((example / name).read_bytes())
+    posts: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/environments"):
+            posts.append(request)
+            return httpx.Response(
+                503,
+                json={"error": {"code": "capacity_unavailable", "message": "busy"}},
+                headers={"Retry-After": "0"},
+            )
+        return httpx.Response(404)
+
+    monotonic, late = time.monotonic, [0.0]
+    monkeypatch.setattr(client_module.time, "monotonic", lambda: monotonic() + late[0])
+
+    def checking() -> None:
+        # The resend's own checks take the rest of the connect's time.
+        if posts:
+            late[0] = 3600.0
+
+    with (
+        LeanWarpCloud(
+            "secret",
+            base_url="https://cloud.example",
+            retries=2,
+            transport=httpx.MockTransport(handle),
+        ) as api,
+        api.attempts_checked(checking),
+        pytest.raises(ConnectTimeout),
+    ):
+        api.connect_environment(tmp_path, base_action="reuse", timeout=30, poll_seconds=0)
+    assert len(posts) == 1
+
+
+@pytest.mark.parametrize("late_in", ["judging", "checking"])
+def test_a_retry_is_never_asked_for_past_the_connects_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, late_in: str
+) -> None:
+    example = Path(__file__).parents[1] / "examples/lean-4.35"
+    for name in ("lean-toolchain", "lakefile.toml", "lake-manifest.json", "LeanWarpExample.lean"):
+        (tmp_path / name).write_bytes((example / name).read_bytes())
+    routes: list[str] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        path = request.url.path.removeprefix("/v1/leanwarp/")
+        routes.append(path)
+        if path == "environment-uploads":
+            blobs = json.loads(request.content)["blobs"]
+            return httpx.Response(201, json={"upload_id": "u", "expires_at": "x",
+                                             "missing": sorted(blobs)})  # fmt: skip
+        if path.startswith("environment-uploads/"):
+            return httpx.Response(204)
+        if path == "environments":
+            body = json.loads(request.content)
+            base = {"name": body["base"], "sha256": body["project"]["sha256"]}
+            failed = {"state": "failed", "error": {"code": "build_failed"}}
+            return httpx.Response(
+                200, json={"environment_id": "e", "attempt_id": "a", "base": base, **failed}
+            )
+        return httpx.Response(404)
+
+    # Judging the failed build again takes the rest of the connect's time.
+    over, monotonic, late = client_module._over, time.monotonic, [0.0]
+
+    def judging(*args: Any, **kwargs: Any) -> Any:
+        result = over(*args, **kwargs)
+        if "environments" in routes and late_in == "judging":
+            late[0] = 3600.0
+        return result
+
+    monkeypatch.setattr(client_module, "_over", judging)
+    monkeypatch.setattr(client_module.time, "monotonic", lambda: monotonic() + late[0])
+    with (
+        LeanWarpCloud(
+            "secret", base_url="https://cloud.example", transport=httpx.MockTransport(handle)
+        ) as api,
+        pytest.raises(ConnectTimeout),
+    ):
+        if late_in == "checking":
+            # Or the retry's own checks do, once the connect judged it in time.
+            retry = api.retry_environment
+
+            def retrying(*args: Any, **kwargs: Any) -> Any:
+                late[0] = 3600.0
+                return retry(*args, **kwargs)
+
+            monkeypatch.setattr(api, "retry_environment", retrying)
+        api.connect_environment(tmp_path, retry=True, base_action="new", timeout=30, poll_seconds=0)
+    assert not any(route.endswith("/retry") for route in routes)
+
+
+def test_a_new_base_whose_shared_build_read_other_files_says_it_was_built(
+    tmp_path: Path,
+) -> None:
+    example = Path(__file__).parents[1] / "examples/lean-4.35"
+    for name in ("lean-toolchain", "lakefile.toml", "lake-manifest.json", "LeanWarpExample.lean"):
+        (tmp_path / name).write_bytes((example / name).read_bytes())
+    confirmations = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        path = request.url.path.removeprefix("/v1/leanwarp/")
+        if path == "environment-uploads":
+            blobs = json.loads(request.content)["blobs"]
+            return httpx.Response(201, json={"upload_id": "u", "expires_at": "x",
+                                             "missing": sorted(blobs)})  # fmt: skip
+        if path.startswith("environment-uploads/"):
+            return httpx.Response(204)
+        if path == "environments/e/retry":
+            return httpx.Response(
+                202, json={"state": "building", "environment_id": "e", "attempt_id": "b"}
+            )
+        if path == "environments/e":
+            return httpx.Response(200, json={"state": "ready", "environment_id": "e"})
+        body = json.loads(request.content)
+        if (confirm := body.get("confirm_environment_id")) is not None:
+            # The ready build, shared with another checkout, read another copy of a file.
+            confirmations.append(confirm)
+            error = {"code": "base_changed", "changed": ["data/input.json"]}
+            return httpx.Response(409, json={"error": error})
+        base = {"name": body["base"], "sha256": body["project"]["sha256"]}
+        failed = {"state": "failed", "error": {"code": "build_failed"}}
+        return httpx.Response(
+            200, json={"environment_id": "e", "attempt_id": "a", "base": base, **failed}
+        )
+
+    with (
+        LeanWarpCloud(
+            "secret", base_url="https://cloud.example", transport=httpx.MockTransport(handle)
+        ) as api,
+        pytest.raises(LeanWarpCloudError, match=r"^the new base was built.*no workspace") as error,
+    ):
+        api.connect_environment(tmp_path, retry=True, base_action="new", timeout=30, poll_seconds=0)
+    assert confirmations == ["e"] and error.value.code == "base.changed"
+    assert "--new-base" not in str(error.value)
+
+
+@pytest.mark.parametrize(
+    ("edited", "repaired", "action", "retried", "during"),
+    [
+        (None, False, "new", True, "LeanWarpExample.lean"),
+        # A configuration edited while the retry is asked for is connected as it is.
+        (None, False, "new", True, "lakefile.toml"),
+        ("LeanWarpExample.lean", False, "new", False, None),
+        ("lakefile.toml", False, "new", False, None),
+        # Edited just after the lost file was offered again.
+        (None, True, "new", False, None),
+        # A first base's failed build is retried of its own files, unless one is lost:
+        # the edited file is not the one it lists.
+        ("LeanWarpExample.lean", False, "first", True, None),
+        ("LeanWarpExample.lean", True, "first", False, None),
+    ],
+)
+def test_a_new_base_edited_while_failing_is_built_as_it_is_not_retried(
+    tmp_path: Path,
+    edited: str | None,
+    repaired: bool,
+    action: str,
+    retried: bool,
+    during: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    example = Path(__file__).parents[1] / "examples/lean-4.35"
+    for name in ("lean-toolchain", "lakefile.toml", "lake-manifest.json", "LeanWarpExample.lean"):
+        (tmp_path / name).write_bytes((example / name).read_bytes())
+    routes: list[str] = []
+    submitted: list[str] = []
+    lakefiles: list[str] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        path = request.url.path.removeprefix("/v1/leanwarp/")
+        routes.append(path)
+        if path == "environment-uploads":
+            blobs = json.loads(request.content)["blobs"]
+            return httpx.Response(201, json={"upload_id": "u", "expires_at": "x",
+                                             "missing": sorted(blobs)})  # fmt: skip
+        if path.startswith("environment-uploads/"):
+            return httpx.Response(204)
+        if path == "environments/e/retry":
+            # An edit while the retry is asked for is no other build.
+            if during is not None:
+                source = tmp_path / during
+                source.write_text(source.read_text() + "\n\n")
+            return httpx.Response(
+                202, json={"state": "building", "environment_id": "e", "attempt_id": "b"}
+            )
+        if path == "environments/e":
+            return httpx.Response(200, json={"state": "ready", "environment_id": "e"})
+        if path == "environments":
+            body = json.loads(request.content)
+            submitted.append(body["project"]["sha256"])
+            lakefiles.append(body["lakefile"]["sha256"])
+            base = {"name": body["base"], "sha256": body["project"]["sha256"]}
+            if len(submitted) == 1:
+                # The build fails, and the project may be edited meanwhile.
+                if edited is not None:
+                    source = tmp_path / edited
+                    source.write_text(source.read_text() + "\n")
+                code = "stored_file_missing" if repaired else "build_failed"
+                failed = {"state": "failed", "error": {"code": code}}
+                return httpx.Response(
+                    200, json={"environment_id": "e", "attempt_id": "a", "base": base, **failed}
+                )
+            confirming = retried and action == "new" and during != "lakefile.toml"
+            assert body.get("confirm_environment_id") == ("e" if confirming else None)
+            assert body["base_action"] == ("reuse" if confirming else action)
+            ready = {"state": "ready", "error": None}
+            return httpx.Response(
+                200,
+                json={
+                    "environment_id": body.get("confirm_environment_id", "e2"),
+                    "attempt_id": "b",
+                    "base": base,
+                    **ready,
+                },
+            )
+        return httpx.Response(404)
+
+    with LeanWarpCloud(
+        "secret", base_url="https://cloud.example", transport=httpx.MockTransport(handle)
+    ) as api:
+        # A connect that may build nothing has no build to retry.
+        with pytest.raises(UsageError, match="no build to retry"):
+            api.connect_environment(tmp_path, retry=True, base_action="reuse")
+        assert routes == []
+        # Nor one whose lakefile appears only once that is judged: it is refused
+        # before anything is sent.
+        with monkeypatch.context() as patch:
+            patch.setattr(client_module, "lake_root", lambda _: None)
+            if edited is None:
+                with pytest.raises(ProjectError, match="appeared, moved or went away"):
+                    api.connect_environment(
+                        tmp_path, retry=True, base_action="reuse", timeout=30, poll_seconds=0
+                    )
+                assert routes == []
+        upload, uploads = api.upload_project_inputs, []
+
+        def repairing(*args: Any, **kwargs: Any) -> Any:
+            # A lost stored file is offered again, and a source is edited just after.
+            result = upload(*args, **kwargs)
+            uploads.append(len(submitted))
+            if uploads.count(1) == 1 and uploads[-1] == 1:
+                source = tmp_path / "LeanWarpExample.lean"
+                source.write_text(source.read_text() + "\n")
+            return result
+
+        if repaired and edited is None:
+            api.upload_project_inputs = repairing  # type: ignore[method-assign]
+        ready = api.connect_environment(
+            tmp_path, retry=True, base_action=action, timeout=30, poll_seconds=0
+        )
+    confirmed = retried and action == "new" and during != "lakefile.toml"
+    assert ready["environment_id"] == ("e" if confirmed else "e2") and len(submitted) == 2
+    # Unchanged, the failed build is retried, and connected to as its files were.
+    # Edited, its files or its configuration, the project is connected as it is: the
+    # old build is not retried as well.
+    assert any(route.endswith("/retry") for route in routes) is retried
+    # Each submission names the configuration as it then is.
+    assert lakefiles[-1] == hashlib.sha256((tmp_path / "lakefile.toml").read_bytes()).hexdigest()
+    assert (submitted[0] == submitted[1]) is (
+        (retried and edited is None) or edited == "lakefile.toml"
+    )

@@ -7,12 +7,13 @@ import contextlib
 import getpass
 import json
 import sys
-from collections.abc import Mapping
+import time
+from collections.abc import Callable, Mapping
 from importlib.resources import files
 from pathlib import Path
 from typing import Any, NoReturn, get_args
 
-from . import __version__
+from . import __version__, agents
 from .agents import AGENTS, setup
 from .amounts import usd_spending_cap
 from .client import (
@@ -73,6 +74,7 @@ a typical session:
   leanwarp doctor            show which environment this project runs on
   leanwarp files             list the Lean files that would upload
   leanwarp connect           connect the project (a new environment build uses credit)
+  leanwarp connect --new-base  build a new base from the project's files as they are
   leanwarp check Main.lean   compile a file and report Lean errors
   leanwarp verify Main.lean --declaration NAME --target 'STATEMENT'
   leanwarp stop              stop the worker when you are done
@@ -84,7 +86,12 @@ results:
   and null while the work is still running. "decided" is false when there was no
   verdict: the check timed out (timeout), LeanWarp could not complete it
   (infrastructure_failure), it was not checked (not_checked), or the operation
-  failed. Retry those; do not change the proof. A trial or listing that ran is
+  failed. Retry those when "retryable" is true; do not change the proof. A
+  timeout that is not retryable used the file's whole time (60 seconds of Lean's
+  work): check it with `leanwarp check-files FILE --file-timeout SECONDS`, and if
+  it times out again, the proof most likely never ends. The failure kind
+  incomplete_reading is an exception too: Lean stopped reading at an #exit or an
+  import after the header, so remove it. A trial or listing that ran is
   not a proof: run a strict check before calling a file done.
 
 exit codes:
@@ -94,7 +101,9 @@ exit codes:
   2  the command could not run (see "message")
   3  wait expired: rerun connect to start or rejoin a build; for an operation run
      `leanwarp wait`, never submit it again
-  4  no verdict: the work timed out or could not be completed; retry it
+  4  no verdict: the work timed out or could not be completed; retry it when
+     "retryable" is true (failure kind incomplete_reading: remove the #exit or
+     the import after the header, then check again)
 
 in CI:
   leanwarp connect --ephemeral     a workspace for this job alone
@@ -104,15 +113,28 @@ in CI:
 AI agents: run `leanwarp skill` for the full workflow."""
 
 
-def _build_progress(environment: Mapping[str, Any]) -> None:
-    """One line on stderr per change in the build connect waits on; stdout keeps
-    the one JSON result."""
-    phase = environment.get("phase") or "queued"
-    asked = len(environment.get("input_requests") or ())
-    reads = f"; reading {asked} file(s) outside the project from this machine" if asked else ""
-    # A note for the person watching: a terminal that cannot take it changes nothing.
-    with contextlib.suppress(OSError, ValueError):
-        sys.stderr.write(f"leanwarp: building this project's environment ({phase}){reads}\n")
+def _build_progress() -> Callable[[Mapping[str, Any]], None]:
+    """One line on stderr per change in the build connect waits on, and every few
+    minutes while it lasts, with the time waited; stdout keeps the one JSON result."""
+    began = time.monotonic()
+
+    def report(environment: Mapping[str, Any]) -> None:
+        phase = environment.get("phase") or "queued"
+        # The paths the configuration reads, in the project or outside it.
+        asked = len(environment.get("input_requests") or ())
+        reads = (
+            f"; sending {asked} path(s) its configuration reads from this machine" if asked else ""
+        )
+        waited = int(time.monotonic() - began) // 60
+        # A note for whoever watches: a stream that cannot take it changes nothing.
+        with contextlib.suppress(OSError, ValueError):
+            sys.stderr.write(
+                f"leanwarp: building this project's environment ({phase}, {waited} min "
+                f"waited){reads}\n"
+            )
+            sys.stderr.flush()
+
+    return report
 
 
 _BLOCK_HELP = (
@@ -179,7 +201,8 @@ def parser() -> argparse.ArgumentParser:
     files_command = commands.add_parser(
         "files",
         help=(
-            "list the Lean files that would upload, with sizes and problems; .gitignore and "
+            "list the Lean files that would upload (once connected, those that differ from the "
+            "project's base), with sizes and problems; .gitignore and "
             ".leanwarpignore exclude files (no key needed)"
         ),
     )
@@ -190,7 +213,7 @@ def parser() -> argparse.ArgumentParser:
     )
 
     connect = commands.add_parser(
-        "connect", help="connect this project; building a new environment uses credit"
+        "connect", help="connect this project; a first or new base's build uses credit"
     )
     connect.add_argument(
         "--retry",
@@ -213,6 +236,24 @@ def parser() -> argparse.ArgumentParser:
         "--ephemeral",
         action="store_true",
         help="a new workspace for this run alone, deleted by `leanwarp stop --delete` (for CI)",
+    )
+    connect.add_argument(
+        "--base",
+        metavar="NAME",
+        help="use the project's base of this name, built from the files as they are if there "
+        "is none, instead of its default one (such as for a pull request's code)",
+    )
+    connect.add_argument(
+        "--new-base",
+        action="store_true",
+        help="build a new base from the project's files as they are",
+    )
+    connect.add_argument(
+        "--no-build",
+        dest="build",
+        action="store_false",
+        help="build nothing: use the base there is, or fail (--ephemeral implies it, unless "
+        "--base names a separate base)",
     )
     connect.add_argument(
         "--no-mathlib",
@@ -240,7 +281,7 @@ def parser() -> argparse.ArgumentParser:
     check.add_argument(
         "--all",
         action="store_true",
-        help="check every file that uploads, as one result; waits until it is done",
+        help="check every Lean file of the project, as one result; waits until it is done",
     )
     check.add_argument(
         "--draft",
@@ -248,6 +289,26 @@ def parser() -> argparse.ArgumentParser:
         help=(
             "a faster check while you edit: Lean reuses its work on the unchanged part of "
             "the file, and `sorry` is only a warning"
+        ),
+    )
+    check.add_argument(
+        "--file-timeout",
+        type=int,
+        metavar="SECONDS",
+        help=(
+            "with --all: seconds of Lean's own work per file, not LeanWarp's re-check, "
+            "1 to 300 (default 60)"
+        ),
+    )
+    check.add_argument(
+        "--no-cache",
+        action="store_true",
+        help=(
+            "with --all: check every file again, rather than reuse a strict pass whose "
+            "file and imports are unchanged; its own passes are still recorded for the "
+            "next run. The reuse is a local speed-up only, from a "
+            "record anyone who can write this folder can change: gate CI on the project "
+            "with this flag, and certify a proof of a fixed statement with `verify`"
         ),
     )
 
@@ -261,7 +322,7 @@ def parser() -> argparse.ArgumentParser:
 
     tactics = commands.add_parser(
         "try-tactics",
-        help="try tactics at a position without editing the file",
+        help="try tactics at a sorry or ?_ without editing the file",
         description="Try tactics from one captured goal. The default limit uses the sum of the "
         "tactic budgets plus overhead. A shorter explicit limit scales budgets down.",
     )
@@ -297,7 +358,10 @@ def parser() -> argparse.ArgumentParser:
         "--context-file",
         type=Path,
         metavar="PATH",
-        help="Lean imports and definitions the statement needs, e.g. `import Mathlib`",
+        help=(
+            "Lean imports and definitions the statement needs, e.g. `import Mathlib`; "
+            "none for a statement in core Lean"
+        ),
     )
     verify.add_argument(
         "--fresh", action="store_true", help="verify on a separate worker that stops afterwards"
@@ -320,7 +384,8 @@ def parser() -> argparse.ArgumentParser:
         "--tactic-timeout",
         type=int,
         metavar="MS",
-        help="milliseconds per tactic; LeanWarp's learned budgets by default",
+        help="milliseconds per tactic; by default LeanWarp's learned budgets, and up to "
+        "30 seconds for exact?, apply? and rw?",
     )
 
     holes = commands.add_parser(
@@ -427,7 +492,7 @@ def parser() -> argparse.ArgumentParser:
         "--file-timeout",
         type=int,
         metavar="SECONDS",
-        help="Lean time per file, 1 to 300 (default 60)",
+        help="seconds of Lean's own work per file, not LeanWarp's re-check, 1 to 300 (default 60)",
     )
 
     proofs = commands.add_parser(
@@ -448,7 +513,7 @@ def parser() -> argparse.ArgumentParser:
         "--proof-timeout",
         type=int,
         metavar="SECONDS",
-        help="Lean time per proof, 1 to 300 (default 60)",
+        help="seconds of Lean's own work per proof, not LeanWarp's re-check, 1 to 300 (default 60)",
     )
 
     commands.add_parser(
@@ -532,8 +597,8 @@ def parser() -> argparse.ArgumentParser:
     commands.add_parser("recover", help="resend a request whose response was lost")
     commands.add_parser(
         "reconcile",
-        help="after another client changed the workspace, adopt its revision as the "
-        "base; the next sync then uploads this project's files over it",
+        help="after another client changed the workspace, adopt its revision; the "
+        "next sync then uploads this project's files over it",
     )
     commands.add_parser(
         "disconnect",
@@ -603,7 +668,7 @@ def parser() -> argparse.ArgumentParser:
     install = commands.add_parser(
         "setup",
         help="install the LeanWarp skill and MCP server for the agents installed here: "
-        "Claude Code, Codex, Cursor and ~/.agents (no key needed)",
+        "Claude Code, Codex, Cursor, Antigravity and ~/.agents (no key needed)",
     )
     install.add_argument(
         "--agent",
@@ -664,7 +729,6 @@ def _exit_code(operation: dict[str, Any]) -> int:
 
 
 def _doctor_code(report: dict[str, Any]) -> int:
-    """1 only for a definite no: "undecided" is settled by connecting, so it passes."""
     return 1 if report["compatible"] is False else 0
 
 
@@ -758,6 +822,8 @@ def _request(args: argparse.Namespace) -> tuple[str, dict[str, Any]]:
     elif kind == "proof_states":
         payload["cursor"] = args.cursor
         if args.max_bytes is not None:
+            if not 4096 <= args.max_bytes <= 524288:
+                raise UsageError("--max-bytes must be from 4096 to 524288")
             payload["max_bytes"] = args.max_bytes
     elif kind == "extract_decls":
         pass
@@ -837,10 +903,16 @@ def main(argv: list[str] | None = None) -> int:
         root.error("check --all always waits until it is done; drop --wait")
     if args.command == "check" and args.all and args.retention is not None:
         root.error("--retention applies to one file's check; drop it with --all")
+    if args.command == "check" and not args.all and args.file_timeout is not None:
+        root.error("check --file-timeout applies with --all; use check-files for some files")
+    if args.command == "check" and not args.all and args.no_cache:
+        root.error("check --no-cache applies with --all; one file's check never reuses a result")
     if args.command == "wait" and args.execution_timeout is not None and not args.block:
         root.error("--execution-timeout on wait needs --block")
     if args.command == "setup" and args.remove and (args.refresh or args.no_mcp):
         root.error("setup --remove takes only --agent")
+    if args.command == "connect":
+        agents.refresh_skills()
     try:
         if args.command == "skill":
             document = "references/usage.md" if args.reference else "SKILL.md"
@@ -930,8 +1002,11 @@ def main(argv: list[str] | None = None) -> int:
                         retry=args.retry,
                         mathlib=args.mathlib,
                         libraries=args.libraries,
-                        # A build can take a while: say where it is, on a terminal only.
-                        progress=_build_progress if sys.stderr.isatty() else None,
+                        base=args.base,
+                        new_base=args.new_base,
+                        build=args.build,
+                        # A build can take hours: say where it is, to an agent's shell too.
+                        progress=_build_progress(),
                     )
                 )
                 return 0
@@ -965,7 +1040,10 @@ def main(argv: list[str] | None = None) -> int:
                 return 2 if args.delete and not stopped["deleted"] else 0
             if args.command == "check" and args.all:
                 report = project.check_all(
-                    strict=not args.draft, timeout_seconds=args.execution_timeout
+                    strict=not args.draft,
+                    timeout_seconds=args.execution_timeout,
+                    file_timeout=args.file_timeout,
+                    cache=not args.no_cache,
                 )
                 _emit(report)
                 return Judgement(success=report["success"], decided=report["decided"]).exit_code
@@ -1012,6 +1090,7 @@ def main(argv: list[str] | None = None) -> int:
             str(error),
             http_status=error.status,
             retryable=error.retryable,
+            **error.details,
             **({"retry_after": error.retry_after} if error.retry_after is not None else {}),
         )
     except LeanWarpTransportError as error:

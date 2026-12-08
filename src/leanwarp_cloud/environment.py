@@ -19,13 +19,25 @@ import re
 import stat
 import subprocess
 import time
+import tomllib
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from .errors import ProjectError
-from .project import _IGNORE_FILE_BYTES, IGNORE_FILES, LAKEFILES, _has_lean_files, _ignore_matcher
+from .project import (
+    _IGNORE_FILE_BYTES,
+    IGNORE_FILES,
+    LAKEFILES,
+    ProjectLeanOptions,
+    _has_lean_files,
+    _ignore_matcher,
+    lakefile_lean_options,
+)
+
+if TYPE_CHECKING:
+    from .sources import ProjectBase
 
 TREE_SCHEMA = "leanwarp.tree.v1"
 # One blob is one request body; the service refuses larger ones.
@@ -35,6 +47,8 @@ MAX_TREE_BYTES = 512 * 1024 * 1024
 MAX_METADATA_BYTES = 1024 * 1024
 # Where Lake keeps git dependencies: the layout LeanWarp builds in.
 PACKAGES_DIRECTORY = ".lake/packages"
+# What an environment request says of the project's own files.
+_BASE_FIELDS = frozenset({"project", "base", "base_action", "confirm_environment_id"})
 # A path dependency's build outputs and version control are never its sources.
 _SKIPPED = frozenset({".lake", ".git"})
 
@@ -49,11 +63,59 @@ class ProjectInputs:
     # What each blob that names other blobs names: it is sent once all of those are
     # stored. Without it, every blob is sent once all before it are stored.
     names: Mapping[str, Collection[str]] | None = None
+    # The Lake project's own files, when a build may read them (see ``over``).
+    base: ProjectBase | None = None
+    # The Lake project's directory, as these inputs were read from it.
+    root: Path | None = None
 
     @property
     def digest(self) -> str:
-        """What a connection journals: any change to the inputs changes it."""
-        return _sha256(_canonical(self.request))
+        """What a connection journals: any change to the inputs changes it, and no
+        edit to the project's own files does."""
+        return _sha256(_canonical({k: v for k, v in self.request.items() if k not in _BASE_FIELDS}))
+
+    @property
+    def lean_options(self) -> ProjectLeanOptions:
+        """The Lean options of the lakefile these inputs hold, as they were read."""
+        lakefile = self.request.get("lakefile")
+        if lakefile is None:
+            return ProjectLeanOptions({}, ())
+        return lakefile_lean_options(lakefile["name"], self.blobs.get(lakefile["sha256"]))
+
+    @property
+    def parts(self) -> dict[str, str]:
+        """Each input's digest, by the name a person knows it by."""
+        request = self.request
+        named = {
+            "lean-toolchain": request["lean_toolchain"],
+            "lake-manifest.json": request.get("manifest"),
+            ".lake/package-overrides.json": request.get("package_overrides"),
+            "the libraries built": request.get("libraries"),
+            **{tree["dir"]: tree["sha256"] for tree in request.get("path_trees", ())},
+        }
+        if "lakefile" in request:
+            named[request["lakefile"]["name"]] = request["lakefile"]["sha256"]
+        return {
+            name: _sha256(_canonical(value)) for name, value in named.items() if value is not None
+        }
+
+    @property
+    def project_name(self) -> str:
+        """A Lake project's name, as its manifest gives it: what its bases belong to."""
+        name = json.loads(self.request["manifest"]).get("name")
+        if not isinstance(name, str) or not name:
+            raise ProjectError("lake-manifest.json has no name; run `lake update`")
+        return name
+
+    def over(self, base: ProjectBase, *, name: str, action: str) -> ProjectInputs:
+        """These inputs with the project's own files, for the base ``name``: ``reuse``
+        it, build it ``first`` if there is none, or make a ``new`` one."""
+        project = {"name": base.name, "sha256": base.listing.sha256}
+        return replace(
+            self,
+            request={**self.request, "project": project, "base": name, "base_action": action},
+            base=base,
+        )
 
     @property
     def plain(self) -> bool:
@@ -127,12 +189,16 @@ def project_inputs(
     allow_empty: bool = False,
     mathlib: bool = True,
     libraries: Iterable[str] = (),
+    lakefile_like: bytes | None = None,
 ) -> ProjectInputs:
     """Read a project's inputs. A directory of plain Lean files outside any Lake
     project sends only its toolchain: its own `lean-toolchain`, or else the one
     ``default_toolchain`` gives, asked only then. ``libraries`` names dependencies'
     libraries, each `package/Target`, to build beside their default ones. Plain
-    files use Mathlib by default, or core Lean when ``mathlib`` is false."""
+    files use Mathlib by default, or core Lean when ``mathlib`` is false. A
+    `lakefile.toml` that holds the same TOML as ``lakefile_like``, its comments and
+    layout aside, is sent as ``lakefile_like``: the same configuration, so the same
+    base."""
     selected = sorted(set(libraries))
     for library in selected:
         package, _, target = library.partition("/")
@@ -157,7 +223,7 @@ def project_inputs(
         toolchain = _optional(directory / "lean-toolchain")
         chosen: str | None = None
         if toolchain is not None:
-            chosen = toolchain.decode("utf-8").strip()
+            chosen = _utf8(toolchain, "lean-toolchain").strip()
         elif default_toolchain is not None:
             chosen = default_toolchain()
         if not chosen:
@@ -179,14 +245,10 @@ def project_inputs(
         start = _identity(os.fstat(anchor))
         toolchain = _read_at(anchor, ("lean-toolchain",), read)
         manifest = _read_at(anchor, ("lake-manifest.json",), read)
-        lakefile_name, lakefile = next(
-            (
-                (name, data)
-                for name in LAKEFILES
-                if (data := _read_at(anchor, (name,), read)) is not None
-            ),
-            (None, None),
-        )
+        # The lakefile Lake selects, as Lake does (a link that leads nowhere is none),
+        # then read without following a link.
+        lakefile_name = next((name for name in LAKEFILES if _selects(anchor, name)), None)
+        lakefile = None if lakefile_name is None else _read_at(anchor, (lakefile_name,), read)
         overrides = _read_at(anchor, (".lake", "package-overrides.json"), read)
         # Each filesystem git checkout must be at its locked commit: Lake checked it
         # out; the SDK reads its HEAD and never runs git.
@@ -203,16 +265,18 @@ def project_inputs(
         )
     if lakefile_name is None or lakefile is None:
         raise ProjectError(f"{project} changed while it was read; try again")
+    if lakefile_name == "lakefile.toml" and lakefile_like is not None:
+        lakefile = lakefile_like if _same_toml(lakefile, lakefile_like) else lakefile
     _refuse_lakefile_secret(lakefile_name, lakefile)
     contents: dict[str, bytes] = {}
     listings: dict[str, list[str]] = {}
     request: dict[str, Any] = {
-        "lean_toolchain": toolchain.decode("utf-8").strip(),
+        "lean_toolchain": _utf8(toolchain, "lean-toolchain").strip(),
         "lakefile": {"name": lakefile_name, "sha256": _sha256(lakefile)},
-        "manifest": manifest.decode("utf-8"),
+        "manifest": _utf8(manifest, "lake-manifest.json"),
     }
     if overrides is not None:
-        request["package_overrides"] = overrides.decode("utf-8")
+        request["package_overrides"] = _utf8(overrides, ".lake/package-overrides.json")
     if selected:
         request["libraries"] = selected
     trees = []
@@ -250,7 +314,29 @@ def project_inputs(
         request=request,
         blobs=_upload_order(contents, listings),
         names=listings,
+        root=project,
     )
+
+
+def _same_toml(one: bytes, other: bytes) -> bool:
+    try:
+        return _typed(tomllib.loads(one.decode())) == _typed(tomllib.loads(other.decode()))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return False
+
+
+def _typed(value: object) -> object:
+    """A TOML value with every scalar's type kept: `true` is not `1`, nor `1` `1.0`."""
+    if isinstance(value, dict):
+        return {key: _typed(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_typed(item) for item in value]
+    return type(value).__name__, value
+
+
+def lakefile_part(lakefile: bytes) -> str:
+    """A lakefile's digest as `ProjectInputs.parts` names it."""
+    return _sha256(_canonical(_sha256(lakefile)))
 
 
 def _upload_order(contents: dict[str, bytes], listings: dict[str, list[str]]) -> dict[str, bytes]:
@@ -303,6 +389,13 @@ def _secret_in_url(url: str) -> bool:
         return ":" in user or (not over_ssh and (bool(at) or query))
     user, at, _ = url.partition("@")
     return bool(at) and ":" in user
+
+
+def _utf8(data: bytes, label: str) -> str:
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ProjectError(f"{label} is not UTF-8 text") from None
 
 
 def _refuse_lakefile_secret(label: str, lakefile: bytes) -> None:
@@ -405,6 +498,75 @@ def _path_trees(manifest: bytes, overrides: bytes | None) -> list[tuple[str, obj
         *sorted(paths, key=lambda tree: tree[0]),
         *sorted(checkouts, key=lambda tree: tree[0]),
     ]
+
+
+def refuse_unknown_libraries(project: Path, selected: Iterable[str]) -> None:
+    """Refuse a `package/Target` the project's lock and that dependency's checkout show
+    is none of its libraries, before a build finds it out. A lakefile.lean whose
+    libraries no `lean_lib` line names is left to the build."""
+    try:
+        manifest = (project / "lake-manifest.json").read_bytes()
+        overrides_path = project / ".lake" / "package-overrides.json"
+        overrides = overrides_path.read_bytes() if overrides_path.is_file() else None
+        locked = {
+            _package_name(package["name"]): package
+            for package in _effective(manifest, overrides)
+            if isinstance(package, dict)
+        }
+    except (OSError, ValueError, KeyError, TypeError, ProjectError):
+        return
+    for selection in sorted(set(selected)):
+        package, _, target = selection.partition("/")
+        entry = locked.get(package)
+        if entry is None:
+            raise ProjectError(
+                f"--library {selection}: lake-manifest.json has no dependency {package}; "
+                f"name one it has ({', '.join(sorted(locked)) or 'none'}) as package/Target",
+                code="unknown_library",
+            )
+        if entry.get("type") == "path" and entry.get("copy") is not True:
+            directory = project / str(entry.get("dir"))
+        else:
+            directory = project / PACKAGES_DIRECTORY / package / str(entry.get("subDir") or "")
+        declared = _declared_libraries(directory, entry.get("configFile"))
+        if declared is not None and target.strip("«»") not in declared[1]:
+            libraries = declared[0]
+            raise ProjectError(
+                f"--library {selection}: {package} has no lean_lib {target}; its lakefile "
+                f"declares {', '.join(sorted(libraries)) or 'none'}",
+                code="unknown_library",
+            )
+
+
+def _declared_libraries(directory: Path, config: object) -> tuple[set[str], set[str]] | None:
+    """The `lean_lib` names a checked-out package's lakefile declares, and every name
+    that could be one; None when they cannot be read from it."""
+    names = [str(config)] if isinstance(config, str) else LAKEFILES
+    for name in names:
+        try:
+            text = (directory / name).read_text()
+        except (OSError, UnicodeDecodeError):
+            continue
+        if name.endswith(".toml"):
+            try:
+                libraries = tomllib.loads(text).get("lean_lib", [])
+                declared = {str(library["name"]) for library in libraries}
+                return declared, declared
+            except (tomllib.TOMLDecodeError, KeyError, TypeError, AttributeError):
+                return None
+        # Lean's syntax is open-ended: only names it never mentions are surely none.
+        found = {
+            match.strip('«»"')
+            for match in re.findall(r"^\s*lean_lib\s+(«[^»]+»|[^\s«»]+)", text, re.MULTILINE)
+        }
+        # Bare words, and whole quoted names such as «Docs-Site» or "Docs-Site".
+        quoted = re.findall(r"«([^»]+)»|\"([^\"]+)\"", text)
+        mentioned = {
+            *re.findall(r"[^\s«»()\[\]{},:=/\"-]+", text),
+            *(name for pair in quoted for name in pair if name),
+        }
+        return (found, found | mentioned) if found else None
+    return None
 
 
 def _package_name(name: object) -> str:
@@ -770,6 +932,15 @@ def _seen_at(anchor: int, names: tuple[str, ...]) -> Seen:
     return again[names]
 
 
+def _selects(anchor: int, name: str) -> bool:
+    """Whether Lake would take ``name`` below a directory descriptor as a file: through
+    any link, as Lake reads it."""
+    try:
+        return stat.S_ISREG(os.stat(name, dir_fd=anchor).st_mode)
+    except OSError:
+        return False
+
+
 def _read_at(
     anchor: int, names: tuple[str, ...], read: dict[tuple[str, ...], Seen]
 ) -> bytes | None:
@@ -785,6 +956,8 @@ def _read_at(
             except FileNotFoundError:
                 read[names] = None
                 return None
+            except OSError as error:
+                raise _not_followed(label, error) from None
             os.close(descriptor)
             descriptor = child
         try:
@@ -792,6 +965,8 @@ def _read_at(
         except FileNotFoundError:
             read[names] = None
             return None
+        except OSError as error:
+            raise _not_followed(label, error) from None
     finally:
         os.close(descriptor)
     # This function alone owns the descriptor and closes it once.
@@ -810,6 +985,13 @@ def _read_at(
         raise ProjectError(f"{label} changed while it was read; try again")
     read[names] = (_identity(after), _sha256(data))
     return data
+
+
+def _not_followed(label: str, error: OSError) -> OSError | ProjectError:
+    """A link where a file or directory must be is refused by name."""
+    if error.errno in (errno.ELOOP, errno.ENOTDIR):
+        return ProjectError(f"{label} must be a regular file, reached through no link")
+    return error
 
 
 def _optional(path: Path) -> bytes | None:
@@ -878,6 +1060,7 @@ def project_answers(
     committed: dict[str, Commit] | None = None,
     stamps: dict[str, Stamp] | None = None,
     deadline: float = math.inf,
+    project: Path | None = None,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, bytes]]:
     """What the project's own files hold at each path its hosted build read: a file's
     digest and size, confirmed absence or a sorted listing; and the files' bytes.
@@ -891,8 +1074,9 @@ def project_answers(
 
     With ``committed``, each file answered as its repository's ``HEAD`` holds it is
     recorded there with that commit: ``changed_answers`` holds it to the commit, not
-    to the copy on disk."""
-    project = lake_root(root)
+    to the copy on disk. With ``project``, the paths are read from that Lake project,
+    found before, never one found again from ``root``."""
+    project = project or lake_root(root)
     if project is None:
         raise ProjectError(f"{root} is not in a Lake project")
     readable, trees = _readable(project.parts[1:])
@@ -911,19 +1095,6 @@ def project_answers(
                 if commit is not None:
                     committed[path] = commit
     return answers, blobs
-
-
-def build_may_read(root: str | Path, path: str) -> bool:
-    """Whether a hosted build that reads this path, named from the Lake project's
-    directory, could be answered."""
-    # What the service asks for is bounded too.
-    if len(path) > 512 or re.search(r"[\x00-\x1f\x7f]", path):
-        return False
-    try:
-        project_answers(root, [path])
-    except (OSError, ProjectError):
-        return False
-    return True
 
 
 def _readable_parts(project: Path, readable: tuple[str, ...], path: str) -> list[str]:
@@ -961,11 +1132,14 @@ def _blob_fingerprint(file: str, repository: str, blob: str) -> str:
 
 
 def answer_fingerprints(
-    root: str | Path, answers: Mapping[str, Any], commits: Mapping[str, Commit]
+    root: str | Path,
+    answers: Mapping[str, Any],
+    commits: Mapping[str, Commit],
+    project: Path | None = None,
 ) -> dict[str, str]:
     """Save only identities of the observations used by the accepted build."""
     fingerprints = {path: _sha256(_canonical(answer)) for path, answer in answers.items()}
-    if commits and (project := lake_root(root)) is not None:
+    if commits and (project := project or lake_root(root)) is not None:
         for path, commit in commits.items():
             if path in answers:
                 file = os.path.normpath(project / path)
@@ -973,43 +1147,49 @@ def answer_fingerprints(
     return fingerprints
 
 
-def observations_match(root: str | Path, saved: Mapping[str, str]) -> bool:
+def changed_observations(root: str | Path, saved: Mapping[str, str]) -> list[str]:
+    """The paths the accepted build read that no longer hold what it read."""
     if not saved:
-        return True
+        return []
     project = lake_root(root)
     if project is None:
-        return False
+        return sorted(saved)
     readable = _readable(project.parts[1:])[0]
     heads: dict[str, str | None] = {}
+    changed = []
     for path, expected in saved.items():
         parts = _readable_parts(project, readable, path)
         if expected.startswith(("git:", "gitblob:")):
-            directory = "/" + "/".join(parts[:-1])
-            # Refuse redirected parents before locating the current checkout.
-            os.close(_open_path(parts[:-1], path))
-            top = _git(directory, "rev-parse", "--show-toplevel")
-            if not top:
-                return False
-            if top not in heads:
-                heads[top] = head_of(top)
-            head = heads[top]
-            if not head:
-                return False
-            file = "/" + "/".join(parts)
-            if expected.startswith("git:"):
-                actual = _commit_fingerprint(file, top, head)
-            else:
-                # Never the working copy: the build read the committed bytes.
-                blob = _committed_blob(top, head, os.path.relpath(file, top))
-                if blob is None:
-                    return False
-                actual = _blob_fingerprint(file, top, blob)
+            actual = _committed_fingerprint(parts, path, expected, heads)
         else:
             # Release each file buffer after computing its identity.
             actual = _sha256(_canonical(_answer_at(parts, path, {})))
         if actual != expected:
-            return False
-    return True
+            changed.append(path)
+    return sorted(changed)
+
+
+def _committed_fingerprint(
+    parts: list[str], path: str, expected: str, heads: dict[str, str | None]
+) -> str | None:
+    """The identity now of a file answered from git, never the working copy: the build
+    read the committed bytes. None if git cannot say."""
+    directory = "/" + "/".join(parts[:-1])
+    # Refuse redirected parents before locating the current checkout.
+    os.close(_open_path(parts[:-1], path))
+    top = _git(directory, "rev-parse", "--show-toplevel")
+    if not top:
+        return None
+    if top not in heads:
+        heads[top] = head_of(top)
+    head = heads[top]
+    if not head:
+        return None
+    file = "/" + "/".join(parts)
+    if expected.startswith("git:"):
+        return _commit_fingerprint(file, top, head)
+    blob = _committed_blob(top, head, os.path.relpath(file, top))
+    return None if blob is None else _blob_fingerprint(file, top, blob)
 
 
 def changed_answers(
@@ -1019,6 +1199,7 @@ def changed_answers(
     stamps: Mapping[str, Stamp] | None = None,
     *,
     deadline: float = math.inf,
+    project: Path | None = None,
 ) -> list[str]:
     """The answered paths that no longer hold: a committed one whose repository has
     moved to another commit, or any other whose copy on disk differs now or was
@@ -1029,7 +1210,7 @@ def changed_answers(
     changed = []
     others = sorted(path for path in answered if path not in committed)
     now: dict[str, Stamp] = {}
-    current = project_answers(root, others, stamps=now)[0] if others else {}
+    current = project_answers(root, others, stamps=now, project=project)[0] if others else {}
     for path, answer in answered.items():
         commit = committed.get(path)
         if commit is None:
@@ -1090,12 +1271,16 @@ def _committed_blob(
 
 
 def committed_bytes(
-    root: str | Path, path: str, commit: Commit, deadline: float = math.inf
+    root: str | Path,
+    path: str,
+    commit: Commit,
+    deadline: float = math.inf,
+    project: Path | None = None,
 ) -> bytes | None:
     """The bytes ``commit`` holds for a file answered at ``path`` (relative to the
     project ``root``), from git's object store alone; None if it cannot say."""
     # The answer's path is relative to the project, wherever the connect started.
-    project = lake_root(root)
+    project = project or lake_root(root)
     if project is None:
         return None
     absolute = os.path.normpath(os.path.join(str(project), path))
@@ -1115,9 +1300,11 @@ def committed_bytes(
     return result.stdout if result.returncode == 0 else None
 
 
-def _git(repository: str, *argv: str, deadline: float = math.inf) -> str | None:
+def _git(
+    repository: str, *argv: str, deadline: float = math.inf, verbatim: bool = False
+) -> str | None:
     """One read-only git query in ``repository``, or None when it cannot answer by
-    ``deadline``."""
+    ``deadline``: its output trimmed, or ``verbatim``."""
     budget = min(30.0, deadline - time.monotonic())
     if budget <= 0:
         return None
@@ -1138,7 +1325,8 @@ def _git(repository: str, *argv: str, deadline: float = math.inf) -> str | None:
         return None
     if result.returncode != 0:
         return None
-    return result.stdout.decode("utf-8", "surrogateescape").strip()
+    output = result.stdout.decode("utf-8", "surrogateescape")
+    return output if verbatim else output.strip()
 
 
 def _readable(

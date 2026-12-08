@@ -2,12 +2,17 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import re
+import shutil
 import subprocess
 from collections.abc import Sequence
+from importlib.resources import files
+from pathlib import Path
 
 import httpx
 import pytest
-from leanwarp_cloud import LeanWarpCloud, __version__, cli, updates
+from leanwarp_cloud import LeanWarpCloud, __version__, agents, cli, updates
 from leanwarp_cloud.agents import setup
 
 
@@ -33,10 +38,18 @@ def test_setup_installs_skills_and_adds_mcp_entries_without_replacing_any(tmp_pa
     (tmp_path / ".codex" / "config.toml").write_text('model = "o4"\n')
     (tmp_path / ".cursor").mkdir()
     (tmp_path / ".cursor" / "mcp.json").write_text('{"mcpServers": {"other": {"command": "x"}}}')
+    (tmp_path / ".gemini" / "config").mkdir(parents=True)
 
     report = setup(home=tmp_path, environ={}, run=no_claude)
     results = {entry["agent"]: entry for entry in report["agents"]}
-    for agent, folder in (("claude-code", ".claude"), ("codex", ".codex"), ("agents", ".agents")):
+    skilled = (
+        ("claude-code", ".claude"),
+        ("codex", ".codex"),
+        ("cursor", ".cursor"),
+        ("antigravity", ".gemini/config"),
+        ("agents", ".agents"),
+    )
+    for agent, folder in skilled:
         skill = tmp_path / folder / "skills" / "leanwarp"
         assert results[agent]["skill"] == str(skill)
         assert (skill / "SKILL.md").read_text().startswith("---\nname: leanwarp")
@@ -51,11 +64,14 @@ def test_setup_installs_skills_and_adds_mcp_entries_without_replacing_any(tmp_pa
     cursor = json.loads((tmp_path / ".cursor" / "mcp.json").read_text())["mcpServers"]
     assert cursor["other"] == {"command": "x"}
     assert cursor["leanwarp"]["args"] == ["--project", "${workspaceFolder}", "mcp"]
+    antigravity = tmp_path / ".gemini" / "config" / "mcp_config.json"
+    assert json.loads(antigravity.read_text())["mcpServers"]["leanwarp"]["args"] == ["mcp"]
 
     again = {
         entry["agent"]: entry for entry in setup(home=tmp_path, environ={}, run=no_claude)["agents"]
     }
     assert again["codex"]["mcp"] == again["cursor"]["mcp"] == "already_configured"
+    assert again["antigravity"]["mcp"] == "already_configured"
     assert (tmp_path / ".codex" / "config.toml").read_text() == codex
 
 
@@ -100,6 +116,7 @@ def test_setup_skips_missing_agents_unless_named_and_honours_their_homes(tmp_pat
         "claude-code": "not_found",
         "codex": "not_found",
         "cursor": "not_found",
+        "antigravity": "not_found",
         # Setup creates no folder for an agent that is not installed, ~/.agents included.
         "agents": "not_found",
     }
@@ -123,6 +140,89 @@ def test_refresh_replaces_installed_skills_only_and_leaves_mcp_alone(tmp_path):
     assert [entry["agent"] for entry in report["agents"]] == ["agents"]
     assert stale.read_text() != "old guide"
     assert not (tmp_path / ".cursor" / "mcp.json").exists()
+
+
+_refresh_skills = agents.refresh_skills
+
+
+def _as_an_earlier_release_installed(home):
+    """Setup's own SKILL.md, as an earlier release wrote and recorded it, for a Codex
+    whose home only setup's environment named."""
+    codex = {"CODEX_HOME": str(home / "codex-elsewhere")}
+    setup(agents=["codex"], mcp=False, home=home, environ=codex, run=no_claude)
+    skill = home / "codex-elsewhere" / "skills" / "leanwarp" / "SKILL.md"
+    skill.write_text("old guide")
+    record = home / ".config" / "leanwarp" / "setup.json"
+    document = json.loads(record.read_text())
+    document["items"][str(skill)]["sha256"] = hashlib.sha256(b"old guide").hexdigest()
+    document["version"] = "an earlier release"
+    record.write_text(json.dumps(document))
+    return skill
+
+
+@pytest.fixture
+def connect_refreshes_skills(tmp_path, monkeypatch):
+    """`connect` with the skill refresh on, for a signed-out home folder in tmp_path."""
+    monkeypatch.setattr(agents, "refresh_skills", _refresh_skills)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for name in ("XDG_CONFIG_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "LEANWARP_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    return tmp_path
+
+
+def test_connect_after_an_upgrade_refreshes_setups_skill(connect_refreshes_skills):
+    skill = _as_an_earlier_release_installed(connect_refreshes_skills)
+    cli.main(["--project", str(connect_refreshes_skills), "connect"])
+    packaged = files("leanwarp_cloud").joinpath("skills/leanwarp/SKILL.md").read_text("utf-8")
+    assert skill.read_text() == packaged
+
+
+def test_connect_after_an_upgrade_leaves_a_skill_file_the_user_changed(connect_refreshes_skills):
+    skill = _as_an_earlier_release_installed(connect_refreshes_skills)
+    skill.write_text("old guide\nMy own notes.\n")
+    cli.main(["--project", str(connect_refreshes_skills), "connect"])
+    assert skill.read_text() == "old guide\nMy own notes.\n"
+
+
+@pytest.mark.parametrize("after_replace", [False, True], ids=["before-rename", "after-rename"])
+def test_connect_retries_an_interrupted_skill_refresh(tmp_path, monkeypatch, after_replace):
+    skill = _as_an_earlier_release_installed(tmp_path)
+    record = tmp_path / ".config/leanwarp/setup.json"
+    with monkeypatch.context() as patch:
+        # The initial write and the directory-relative refresh both rename atomically.
+        def interrupt(operation):
+            def rename(source, target, **kwargs):
+                if os.path.basename(target) != skill.name:
+                    return operation(source, target, **kwargs)
+                if after_replace:
+                    operation(source, target, **kwargs)
+                raise OSError("interrupted skill replacement")
+
+            return rename
+
+        patch.setattr(os, "replace", interrupt(os.replace))
+        patch.setattr(os, "rename", interrupt(os.rename))
+        _refresh_skills(tmp_path, {})
+
+    assert json.loads(record.read_text()).get("version") != __version__
+    _refresh_skills(tmp_path, {})
+    expected = files("leanwarp_cloud").joinpath("skills/leanwarp/SKILL.md").read_bytes()
+    assert skill.read_bytes() == expected
+    saved = json.loads(record.read_text())
+    assert saved["version"] == __version__
+    assert saved["items"][str(skill)]["sha256"] == hashlib.sha256(expected).hexdigest()
+    assert "previous_sha256" not in saved["items"][str(skill)]
+
+
+def test_connect_and_remove_leave_a_replacement_skill_directory_alone(tmp_path):
+    skill = _as_an_earlier_release_installed(tmp_path)
+    original = skill.parent.rename(tmp_path / "original")
+    shutil.copytree(original, skill.parent)
+
+    _refresh_skills(tmp_path, {})
+    assert skill.read_text() == "old guide"
+    setup(agents=["codex"], remove=True, home=tmp_path, environ={})
+    assert skill.read_text() == "old guide"
 
 
 def test_upgrade_command_follows_the_installation(tmp_path):
@@ -328,3 +428,16 @@ def test_update_says_which_skill_files_it_left_as_they_were(monkeypatch):
     assert report["status"] == "skills_partly_refreshed"
     assert report["skill_files_left"] == [left] and report["skills_refreshed"] == ["/s"]
     assert "leanwarp setup --refresh" in report["message"]
+
+
+def test_the_reference_lists_every_command():
+    commands = next(action for action in cli.parser()._actions if action.dest == "command")
+    usage = Path(agents.__file__).parent / "skills/leanwarp/references/usage.md"
+    # The command table, alone: each row names its commands in its first cell.
+    table = usage.read_text().split("| Command | What it does |\n", 1)[1].split("\n\n", 1)[0]
+    listed = {
+        name
+        for line in table.splitlines()
+        for name in re.findall(r"`([a-z][a-z0-9-]*)", line.split("|")[1])
+    }
+    assert set(commands.choices) <= listed

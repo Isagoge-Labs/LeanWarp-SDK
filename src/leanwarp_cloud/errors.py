@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Any, cast
+from collections.abc import Mapping
+from typing import Any, TypeVar, cast
 
 #: Responses that mean "not now" rather than "no".
 RETRYABLE_STATUSES = frozenset({429, 502, 503, 504})
@@ -71,6 +72,7 @@ class LeanWarpCloudError(LeanWarpError):
         retry_after: float | None = None,
         idempotency_key: str | None = None,
         paths: tuple[str, ...] = (),
+        details: Mapping[str, Any] | None = None,
     ) -> None:
         super().__init__(
             message,
@@ -82,6 +84,9 @@ class LeanWarpCloudError(LeanWarpError):
         )
         # The paths an `inputs_required` refusal asks the project's files about.
         self.paths = paths
+        # What a refusal about a base or its changes names: `changed`, or the
+        # `measure` that is over its `limit` and its `value`.
+        self.details = dict(details or {})
 
     @property
     def status_code(self) -> int:
@@ -134,7 +139,8 @@ class SessionError(LeanWarpError):
 
 class EnvironmentBuildError(LeanWarpError):
     """The project's environment failed or was cancelled; ``environment`` says why,
-    with the logical file or package and the action to take."""
+    with the logical file or package and the action to take. ``retryable`` when that
+    action is a retry: ``connect`` with ``retry``, which waits for any cleanup first."""
 
     def __init__(self, environment: dict[str, Any]) -> None:
         error = environment.get("error")
@@ -144,14 +150,17 @@ class EnvironmentBuildError(LeanWarpError):
         message = error.get("message")
         explanation = f". {message}" if isinstance(message, str) and message else ""
         if environment.get("phase") == "retiring":
-            explanation += " Cleanup is in progress; retry after it finishes."
+            explanation += " Cleanup is in progress; `leanwarp connect --retry` waits for it."
         elif not explanation:
             explanation = "; fix the cause, then run `leanwarp connect --retry`"
         super().__init__(
             f"the environment is {environment.get('state')}"
             + (f": {error['code']}" if error.get("code") else "")
             + (f" ({detail})" if detail else "")
-            + explanation
+            + explanation,
+            # The build's own code, such as `build_interrupted`, for callers to branch on.
+            code=error["code"] if isinstance(error.get("code"), str) else None,
+            retryable=error.get("action") == "retry",
         )
         self.environment = environment
 
@@ -174,3 +183,11 @@ class ConfigurationError(LeanWarpError, ValueError):
 
 class EditError(LeanWarpError, ValueError):
     """A result that cannot be applied to this source."""
+
+
+_Error = TypeVar("_Error", bound=LeanWarpError)
+
+
+def reworded(error: _Error, message: str) -> _Error:  # noqa: UP047 - the SDK supports 3.10
+    """``error`` with another message, and every other field as it was."""
+    return cast(_Error, _restore(type(error), message, {**error.__dict__, "message": message}))

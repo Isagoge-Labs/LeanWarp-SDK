@@ -14,10 +14,12 @@ leanwarp setup
 This does two things for each agent installed on this machine:
 
 - It installs the LeanWarp skill: the instructions an agent follows. It goes in
-  `~/.claude/skills` for Claude Code, `~/.codex/skills` for Codex and
+  `~/.claude/skills` for Claude Code, `~/.codex/skills` for Codex,
+  `~/.cursor/skills` for Cursor, `~/.gemini/config/skills` for Antigravity and
   `~/.agents/skills` for other agents.
 - It adds the MCP server to Claude Code (with `claude mcp add`), Codex
-  (`~/.codex/config.toml`) and Cursor (`~/.cursor/mcp.json`).
+  (`~/.codex/config.toml`), Cursor (`~/.cursor/mcp.json`) and Antigravity
+  (`~/.gemini/config/mcp_config.json`).
 
 Setup only touches agents whose configuration folder already exists, `~/.agents`
 included. Use `--agent NAME` to set up one anyway, or `--no-mcp` to install only
@@ -29,9 +31,11 @@ as setup wrote it; anything you have changed since stays and is reported. Add
 `--agent NAME` to remove one agent's.
 
 Then run `leanwarp auth login` yourself and restart the agent. Later,
-`leanwarp update` upgrades the command and refreshes the installed skills.
-Restart the client once when upgrading a server running 0.2.12 or earlier. From
-0.2.13 the installed command picks up compatible updates between calls.
+`leanwarp update` upgrades the command and refreshes the installed skills; a
+running MCP server started from the installed command picks up compatible
+updates between calls. After an upgrade by other means, such as
+`uv tool upgrade leanwarp`, the next `connect` refreshes the skill files setup
+installed and you haven't changed.
 
 ## The instruction
 
@@ -46,11 +50,20 @@ results, verify against a fixed statement, recover from lost responses and stop
 the worker. `leanwarp skill --reference` prints the full reference. Neither needs
 a key or costs anything.
 
+Give each agent its own folder, such as a Git worktree: agents in one folder
+share one workspace, and each one's edits reach the other's checks. While LeanWarp is connected, the agent should check with
+LeanWarp rather than run Lean locally (`lean`, `lake build`).
+
 The skill also asks the agent to report real problems with LeanWarp itself
 through `leanwarp feedback`, and to tell you when it does. A report names the
 command that went wrong; it doesn't quote your source. To turn reports off, set
 `LEANWARP_FEEDBACK=off` in the agent's environment: the command then sends
 nothing and the MCP server offers no `feedback` tool.
+
+Connecting also starts the project's worker, so the first check is quicker. An
+unused worker stops after the idle timeout, and is billed until then. To start
+the worker with the first check instead, set `LEANWARP_EARLY_START=off`.
+Connecting never starts one in CI (when `CI` is set to anything but empty, `0` or `false` (ignoring case and spaces)).
 
 Sign in yourself with `leanwarp auth login`, or give the agent's environment a
 `LEANWARP_API_KEY`. Never put the key in the instruction.
@@ -70,9 +83,11 @@ The command line is built for agents:
   same operation; don't submit it again.
 - Exit codes tell apart "did not pass" (`1`), "could not run" (`2`), "still
   running" (`3`) and "no verdict" (`4`: the check timed out or could not be
-  completed; retry it instead of changing the proof). For `connect`, `3` means
-  only its wait ended: run `connect` again with the same inputs, which rejoins
-  any build under way.
+  completed; retry it when `failure.retryable` is true instead of changing the
+  proof, but for the failure kind `incomplete_reading` remove the `#exit` or the
+  `import` after the header).
+  For `connect`, `3` means only its wait ended: run `connect` again with the
+  same inputs, which rejoins any build under way.
 
 For an agent that `leanwarp setup` doesn't know, point its skill installer at
 the [skill folder](../src/leanwarp_cloud/skills/leanwarp), including
@@ -112,8 +127,8 @@ without installing the command, let
 }
 ```
 
-That copy comes from uv's cache, so `leanwarp update` does not reach it; with
-the installed command, a server running 0.2.13 or later picks up compatible updates between calls.
+That copy comes from uv's cache, so `leanwarp update` does not reach it; a server
+started from the installed command picks up compatible updates between calls.
 
 The server starts even before you sign in, so the agent can read its guides.
 Tools that need LeanWarp then explain how to sign in.
@@ -132,14 +147,16 @@ The agent should first read the resources `leanwarp://guide` and
 The [MCP reference](../src/leanwarp_cloud/skills/leanwarp/references/usage.md#mcp)
 lists every tool and its arguments. Proof tools wait up to 20 seconds for their
 result by default; set `wait_seconds` up to 40. Every operation tool returns its
-`operation_id`, and `wait`, `status` and `cancel` accept one, so an agent can run
-tools in parallel: they take turns on the project. Results are compact, with
+`operation_id`, and `wait`, `status` and `cancel` accept one. A project runs one
+operation at a time: while one runs, another is refused with `operation_running`,
+so an agent batches files or proofs with `check_files` or `verify_batch`. Results are compact, with
 errors first and `omitted` counting what was left out; `detail: "full"` returns
 everything.
 
 ### Spending caps
 
 If you give the agent a budget for the workspace, it passes it to `connect` as
-`max_spend_microusd` ($1 is 1,000,000). Reconnecting without that argument keeps
-the existing cap, and a different cap is refused. You can change a cap in the
+`max_spend_microusd` ($1 is 1,000,000), on the first connect. Reconnecting without
+that argument keeps the existing cap; a different cap, or a cap for a workspace
+created without one, is refused. You can change a cap in the
 dashboard.

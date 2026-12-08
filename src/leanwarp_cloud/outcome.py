@@ -4,7 +4,14 @@ Every verification result (a check, each batch entry, a fixed-target verificatio
 has one status. Verdicts: ``ok``, ``error`` (Lean's errors) and ``rejected``
 (refused; ``failure.kind`` says why). No verdict: ``timeout``,
 ``infrastructure_failure`` and ``not_checked``; the proof was neither accepted
-nor refuted, so retry it (``failure.retryable``) rather than repair it.
+nor refuted, so retry it when ``failure.retryable`` is true rather than repair
+it. One is the source's: ``incomplete_reading``, where Lean stopped reading the
+source before its end (for example at ``#exit``, or an ``import`` after the
+header), so the rest was never checked; not retryable: change the source.
+
+A file rewrite that ran out of time before it reached any target (``failed``
+with no targets, and ``timed_out`` ``file`` or ``operation_timed_out``) found
+nothing: no answer either.
 """
 
 from __future__ import annotations
@@ -19,8 +26,10 @@ from typing import Any
 SUGGESTION_VERIFICATIONS = frozenset({"strict", "declaration"})
 #: The statuses that decide nothing about the proof.
 NON_VERDICTS = frozenset({"timeout", "infrastructure_failure", "not_checked"})
-#: The receipt policy of a fixed-target verification the checker accepted.
-FIXED_TARGET_POLICY = "fixed_target_kernel_check_v2"
+#: The receipt policies of a fixed-target verification the checker accepted: `_v3`
+#: from engines whose strict checks pass over unused unfinished imports, `_v2` before.
+#: A tuple, so a malformed (unhashable) policy is simply not one of them.
+FIXED_TARGET_POLICIES = ("fixed_target_kernel_check_v2", "fixed_target_kernel_check_v3")
 _BATCHES = frozenset({"check_files", "verify_batch"})
 #: A batch's counters and the entry statuses each counts; together they partition the batch.
 BATCH_COUNTERS: Mapping[str, frozenset[str]] = {
@@ -43,7 +52,6 @@ _ANSWERS: dict[str, frozenset[str]] = {
     "suggest": frozenset({"closed", "not_closed", "error"}),
     "holes": frozenset({"ok", "error"}),
     "extract_decls": frozenset({"ok", "error"}),
-    # `unsupported`: the environment's build cannot list them; no answer.
     "proof_states": frozenset({"ok", "error"}),
     "sorry2lemma": frozenset(
         {"extracted", "partial", "unchanged", "no_targets", "failed", "error"}
@@ -102,7 +110,7 @@ def accepted_receipt(receipt: object) -> bool:
     """Whether a fixed-target receipt is the checker's acceptance of a named theorem."""
     return (
         isinstance(receipt, dict)
-        and receipt.get("policy") == FIXED_TARGET_POLICY
+        and receipt.get("policy") in FIXED_TARGET_POLICIES
         and isinstance(receipt.get("candidate_declaration"), str)
         and bool(receipt["candidate_declaration"])
     )
@@ -133,6 +141,8 @@ def judge_result(kind: object, result: object) -> Judgement:
         return UNDECIDED
     answers = _ANSWERS.get(kind)
     if answers is None or status not in answers or not _well_formed(kind, status, result):
+        return UNDECIDED
+    if kind in REWRITE_SUCCESSES and _out_of_time_before_any_target(status, result):
         return UNDECIDED
     return Judgement(success=_succeeded(kind, result), decided=True)
 
@@ -195,6 +205,18 @@ def _well_formed(kind: str, status: str, result: dict[str, Any]) -> bool:
     if status == "rejected" and not _named_failure(result):
         return False
     return isinstance(result.get("diagnostics"), list)
+
+
+def _out_of_time_before_any_target(status: str, result: dict[str, Any]) -> bool:
+    """Whether a file rewrite failed only because its time ran out before any target:
+    the check of the whole file (``timed_out`` ``file``) or the operation's time
+    (``operation_timed_out``). That does not say there are none, or none to rewrite."""
+    return (
+        status == "failed"
+        and result["targets"] == []
+        and not result.get("targets_omitted")
+        and (result.get("timed_out") == "file" or result.get("operation_timed_out") is True)
+    )
 
 
 def _named_failure(result: dict[str, Any]) -> bool:

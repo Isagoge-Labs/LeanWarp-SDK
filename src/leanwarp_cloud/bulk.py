@@ -623,7 +623,9 @@ def _verify(
         except BaseException as error:
             failures.append(error)
 
-    def _line(item: _Item, entry: Mapping[str, Any], operation_id: str) -> dict[str, Any]:
+    def _line(
+        item: _Item, entry: Mapping[str, Any], operation: Mapping[str, Any]
+    ) -> dict[str, Any]:
         status = entry.get("status")
         passed = status in BATCH_COUNTERS["passed"]
         # A timeout, an infrastructure failure or a final not_checked: no verdict.
@@ -639,8 +641,10 @@ def _verify(
             "target_sha256": target_sha256(item.target) if item.target else None,
             # Every chunk this run sends, replays included, has the run's settings.
             "input_sha256": _input_sha256(item, settings),
-            "operation_id": operation_id,
+            "operation_id": operation["operation_id"],
             "result": dict(entry),
+            # Over a base, the base its verdict was reached on.
+            **({"base_sha256": base} if (base := operation.get("base_sha256")) else {}),
         }
 
     def _journal(chunk: _Chunk, workspace_id: str, revision: int) -> None:
@@ -745,7 +749,9 @@ def _verify(
             for item in owned:
                 entry = by_custom[item.id]
                 if last or entry.get("status") not in _UNFINISHED:
-                    lines.append(_line(item, entry, chunk.operation_id))
+                    lines.append(
+                        _line(item, entry, {**operation, "operation_id": chunk.operation_id})
+                    )
                 else:
                     left.append(item)
             run.write(lines)

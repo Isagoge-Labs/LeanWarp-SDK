@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
+import shutil
+import subprocess
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -20,8 +23,9 @@ from leanwarp_cloud import (
 )
 from leanwarp_cloud import session as session_module
 from leanwarp_cloud.environment import project_inputs
-from leanwarp_cloud.project import MAX_UPLOAD_BYTES, ProjectError
+from leanwarp_cloud.project import ProjectError
 from leanwarp_cloud.session import UsageError
+from leanwarp_cloud.sources import MAX_FILE_BYTES
 
 REJECTED = {"status": "rejected", "failure": {"kind": "axioms"}, "diagnostics": []}
 TOOLCHAIN = "leanprover/lean4:v4.26.0"
@@ -31,7 +35,13 @@ class Service:
     def __init__(self) -> None:
         self.requests: list[httpx.Request] = []
         self.receipts: dict[str, tuple[bytes, dict[str, Any]]] = {}
-        self.sources: dict[str, str] = {}
+        # The workspace's own files: over a base, its changes, None for a deleted one.
+        self.sources: dict[str, str | None] = {}
+        # Each project's bases by name, as the listing digest one is built from.
+        self.bases: dict[tuple[str, str], str] = {}
+        self.base_sha256: str | None = None
+        # The names a connect finds changed since its base was built.
+        self.base_changes: list[str] = []
         self.revision = 0
         self.operation: dict[str, Any] = {}
         self.lose = ""
@@ -55,7 +65,15 @@ class Service:
             "dependencies": [],
         }
         self.environment_requests: list[dict[str, Any]] = []
+        # The base of each environment a submission answered with, by its ID, and the
+        # configuration it was submitted with.
+        self.environment_bases: dict[str, dict[str, Any]] = {}
+        self.environment_configurations: dict[str, dict[str, Any]] = {}
         self.blobs: dict[str, bytes] = {}
+        # What a single workspace's read names as its check identity, and what an
+        # operation's worker named, when not the same.
+        self.check_identity: str | None = None
+        self.worker_identity: str | None = None
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
@@ -80,7 +98,7 @@ class Service:
                 json={
                     "upload_id": "u",
                     "expires_at": "2026-09-16T01:00:00Z",
-                    "missing": sorted(blobs),
+                    "missing": sorted(blobs.keys() - self.blobs.keys()),
                 },
             )
         if "/environment-uploads/" in path:
@@ -92,20 +110,83 @@ class Service:
                 *([body["lakefile"]["sha256"]] if "lakefile" in body else []),
                 *(tree["sha256"] for tree in body.get("path_trees", [])),
             }
+            view: dict[str, Any] = {}
+            configuration = {
+                key: value
+                for key, value in body.items()
+                if key not in ("project", "base", "base_action", "confirm_environment_id")
+            }
+            if (confirm := body.get("confirm_environment_id")) is not None:
+                # Only that environment, with its configuration and its base; no name
+                # moves, and anything else is not found.
+                known = self.environment_bases.get(confirm)
+                if (
+                    known is None
+                    or known["sha256"] != body["project"]["sha256"]
+                    or self.environment_configurations.get(confirm) != configuration
+                ):
+                    return httpx.Response(404, json={"error": {"code": "not_found"}})
+                if self.base_changes:
+                    # A read of that environment's build differs.
+                    error = {"code": "base_changed", "changed": self.base_changes}
+                    return httpx.Response(409, json={"error": error})
+                if known["sha256"] not in self.blobs:
+                    # Its listing lost: asked for again, as the service asks.
+                    error = {"code": "upload_required", "blobs": [known["sha256"]]}
+                    return httpx.Response(409, json={"error": error})
+                self.base_sha256 = known["sha256"]
+                self.environment_requests.append(body)
+                # Labeled, as the service labels it, by the base name asked under.
+                named = {**known, "name": body["base"]}
+                confirmed = {**self.environment, "environment_id": confirm, "base": named}
+                return httpx.Response(200, json=confirmed)
+            if project := body.get("project"):
+                pointer = project["name"], body["base"]
+                pointed = None if body["base_action"] == "new" else self.bases.get(pointer)
+                if pointed is None and body["base_action"] == "reuse":
+                    return httpx.Response(404, json={"error": {"code": "base_missing"}})
+                if pointed is not None and self.base_changes:
+                    error = {"code": "base_changed", "changed": self.base_changes}
+                    return httpx.Response(409, json={"error": error})
+                if pointed is None:
+                    needed.add(project["sha256"])
             if needed - set(self.blobs):
                 return httpx.Response(409, json={"error": {"code": "upload_required"}})
+            if project:
+                self.base_sha256 = pointed or project["sha256"]
+                self.bases[pointer] = self.base_sha256
+                # The public view, which names no path dependency.
+                view["base"] = {
+                    "name": body["base"],
+                    "sha256": self.base_sha256,
+                    "project": project["name"],
+                }
+                self.environment_bases[self.environment["environment_id"]] = view["base"]
+                self.environment_configurations[self.environment["environment_id"]] = configuration
             self.environment_requests.append(body)
-            return httpx.Response(200, json=self.environment)
+            return httpx.Response(200, json={**self.environment, **view})
+        if path.endswith("/base"):
+            return httpx.Response(200, content=self.blobs[str(self.base_sha256)])
         if "/environments/" in path and request.method == "GET":
-            return httpx.Response(200, json=self.environment)
+            served = path.rsplit("/", 1)[-1]
+            if (known := self.environment_bases.get(served)) is not None:
+                return httpx.Response(
+                    200, json={**self.environment, "environment_id": served, "base": known}
+                )
+            # As asked for: the project's environment, under whatever ID was read.
+            return httpx.Response(200, json={**self.environment, "environment_id": served})
         if request.method == "GET" and path.endswith("/files"):
             digests = {
-                name: hashlib.sha256(text.encode()).hexdigest()
+                name: None if text is None else hashlib.sha256(text.encode()).hexdigest()
                 for name, text in self.sources.items()
             }
-            return httpx.Response(
-                200, json={"workspace_id": "w", "revision": self.revision, "files": digests}
-            )
+            manifest = {
+                "workspace_id": "w",
+                "revision": self.revision,
+                "files": digests,
+                "base_sha256": self.base_sha256,
+            }
+            return httpx.Response(200, json=manifest)
         if request.method == "GET":
             if "/operations/" in path and self.fail_operation_reads:
                 self.fail_operation_reads -= 1
@@ -119,8 +200,10 @@ class Service:
                 if "/operations/" in path
                 else {
                     "workspace_id": "w",
+                    "environment_id": "e",
                     "revision": self.revision,
                     "max_spend_microusd": self.max_spend_microusd,
+                    "check_identity": self.check_identity,
                 }
             )
             return httpx.Response(200, json=value)
@@ -142,9 +225,10 @@ class Service:
             result = self._commit(body)
         elif path.endswith("/run"):
             # The combined request: an update when sources changed, then the submission.
-            if body["files"] or body["delete_paths"]:
+            changes = ("files", "delete_paths", "restore_paths")
+            if any(body.get(name) for name in changes):
                 update = {
-                    name: body[name] for name in ("expected_revision", "files", "delete_paths")
+                    name: body[name] for name in ("expected_revision", *changes) if name in body
                 }
                 self.receipts["files:" + key.split(":", 1)[1]] = update, self._commit(update)
             if self.reject_submission:
@@ -167,8 +251,19 @@ class Service:
 
     def _commit(self, body: dict[str, Any]) -> dict[str, Any]:
         assert body["expected_revision"] == self.revision
+        if self.base_sha256 is not None:
+            base = json.loads(self.blobs[self.base_sha256])["files"]
+            # Only a file the base has is deleted, and no file is sent as the base has it.
+            assert set(body["delete_paths"]) <= base.keys()
+            for name, text in body["files"].items():
+                assert base.get(name, [None])[0] != hashlib.sha256(text.encode()).hexdigest()
         self.sources.update(body["files"])
         for name in body["delete_paths"]:
+            if self.base_sha256 is None:
+                del self.sources[name]
+            else:
+                self.sources[name] = None
+        for name in body.get("restore_paths", ()):
             del self.sources[name]
         self.revision += 1
         return {"workspace_id": "w", "revision": self.revision}
@@ -181,6 +276,8 @@ class Service:
             "kind": body["kind"],
             "state": "completed",
             "revision": self.revision,
+            "base_sha256": self.base_sha256,
+            "check_identity": self.worker_identity or self.check_identity,
             "result": {
                 "operation_id": f"op-{len(self.receipts)}",
                 "revision": self.revision,
@@ -309,6 +406,14 @@ def test_definite_rejection_does_not_poison_next_request(project):
     assert service.revision == 1
 
 
+def test_plain_files_may_connect_with_retry(project):
+    root, service, _, session = project
+    # Plain files have no base: a retry is only of a failed toolchain environment.
+    (root / "lake-manifest.json").unlink()
+    session.connect(retry=True)
+    assert service.workspace_count == 1
+
+
 def test_lock_prevents_two_local_clients_from_mutating(project):
     root, service, cloud, session = project
     session.connect()
@@ -428,13 +533,15 @@ def test_proof_acceptance_requires_matching_runtime_receipt():
         },
     }
     assert not OperationOutcome(op).verified
-    # Only the checker's current policy is a verification.
+    # Only the checker's policies are a verification.
     op["result"]["result"]["receipt"] = {"policy": "fixed_target_kernel_check_v1"}
     assert not OperationOutcome(op).verified
     op["result"]["result"]["receipt"] = {
         "policy": "fixed_target_kernel_check_v2",
         "candidate_declaration": "proof",
     }
+    assert OperationOutcome(op).verified
+    op["result"]["result"]["receipt"]["policy"] = "fixed_target_kernel_check_v3"
     assert OperationOutcome(op).verified
     op["result"]["revision"] = 1
     assert not OperationOutcome(op).verified
@@ -774,14 +881,82 @@ def test_unhashable_journal_method_fails_closed_with_actionable_error(project):
     assert json.loads(path.read_text()) == state
 
 
+def test_local_state_is_left_out_of_git(project, monkeypatch):
+    root, _, _, session = project
+
+    def git(*argv: str) -> str:
+        return subprocess.run(  # noqa: S603
+            ["git", "-C", str(root), *argv],  # noqa: S607
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+
+    git("init", "-q")
+    # A write that fails leaves nothing behind, and the next command writes it whole.
+    (root / ".leanwarp").mkdir()
+
+    def refuse(*_args):
+        raise OSError("no space left")
+
+    with monkeypatch.context() as failing:
+        failing.setattr(session_module.os, "link", refuse)
+        session_module._ignore_in_git(root / ".leanwarp")
+    assert list((root / ".leanwarp").iterdir()) == []
+    # Where the filesystem has no hard links, it is created in place.
+    for code in (errno.EPERM, errno.EOPNOTSUPP, errno.ENOSYS):
+        unlinked = root / f"unlinked-{code}"
+        unlinked.mkdir()
+
+        def unsupported(*_args, code=code):
+            raise OSError(code, "hard links are not supported")
+
+        with monkeypatch.context() as exfat:
+            exfat.setattr(session_module.os, "link", unsupported)
+            session_module._ignore_in_git(unlinked)
+        assert [path.name for path in unlinked.iterdir()] == [".gitignore"]
+        assert (unlinked / ".gitignore").read_text().endswith("\n*\n")
+    # A write interrupted there leaves nothing for later commands to keep.
+    interrupted = root / "interrupted"
+    interrupted.mkdir()
+
+    def stop(*_args, **_kwargs):
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as exfat:
+        exfat.setattr(session_module.os, "fdopen", stop)
+        with pytest.raises(KeyboardInterrupt):
+            session_module._create_whole(interrupted / ".gitignore")
+    assert list(interrupted.iterdir()) == []
+    session.connect()
+    assert (root / ".leanwarp" / ".gitignore").read_text().endswith("\n*\n")
+    # Its requests can hold whole source files: git never offers it for a commit.
+    listed = git("status", "--porcelain", "--untracked-files=all")
+    assert (root / ".leanwarp" / "session.json").exists()
+    assert ".leanwarp" not in listed and "Main.lean" in listed
+    # One of the user's own is kept as it is.
+    (root / ".leanwarp" / ".gitignore").write_text("session.json\n")
+    session.status()
+    assert (root / ".leanwarp" / ".gitignore").read_text() == "session.json\n"
+
+
 def test_disconnect_requires_confirmed_stop_and_allows_new_dependencies(project, monkeypatch):
     _, _, cloud, session = project
     session.connect()
-    with pytest.raises(SessionError, match="stop"):
+    with pytest.raises(SessionError, match="run `leanwarp stop`"):
         session.disconnect()
+    # Right after a stop, disconnect waits for it; past its wait, waiting is the
+    # instruction, not another stop.
+    states = iter(["stopping", "stopping", "stopped"])
+    monkeypatch.setattr(session_module, "_STOPPING_POLL_SECONDS", 0)
     monkeypatch.setattr(
-        cloud, "workspace", lambda _: {"workspace_id": "w", "state": "stopped", "generation": 1}
+        cloud, "workspace", lambda _: {"workspace_id": "w", "state": next(states), "generation": 1}
     )
+    monkeypatch.setattr(session_module, "_STOPPING_WAIT_SECONDS", 0)
+    with pytest.raises(SessionError, match="still stopping; wait until") as stopping:
+        session.disconnect()
+    assert "run `leanwarp stop`" not in str(stopping.value)
+    monkeypatch.setattr(session_module, "_STOPPING_WAIT_SECONDS", 60)
     monkeypatch.setattr(
         cloud,
         "stop",
@@ -920,6 +1095,22 @@ def test_new_connection_explicitly_selects_prepaid_policy(project):
     assert body["max_spend_microusd"] is None
     assert "resource_profile" not in body
     assert "max_resource_profile" not in body
+
+
+def test_a_cap_below_the_workers_hold_is_refused_before_anything_is_built(project, monkeypatch):
+    _, service, cloud, session = project
+    catalog = {"default_resource_profile": "standard", "resources": [
+        {"name": "standard", "hold_microusd": 222_672}]}  # fmt: skip
+    monkeypatch.setattr(cloud, "resources", lambda: catalog)
+    with pytest.raises(UsageError) as refused:
+        session.connect(max_spend_microusd=50_000)
+    assert str(refused.value).startswith(
+        "a spending cap of $0.05 is below the worker's hold of $0.222672"
+    )
+    assert "at least $0.23" in str(refused.value)
+    assert not any(r.method == "POST" for r in service.requests)
+    session.connect(max_spend_microusd=222_672)
+    assert service.max_spend_microusd == 222_672
 
 
 @pytest.mark.parametrize("cap", [0, 2_000_001, 10**12])
@@ -1228,8 +1419,8 @@ def test_reconcile_adopts_another_clients_revision_explicitly(shared):
     ("name", "content", "message"),
     [
         ("Invalid.lean", b"\xff", "not UTF-8"),
-        ("Invalid.lean", b"a" * (MAX_UPLOAD_BYTES + 1), "larger than"),
-        ("invalid-name.lean", b"def value := 1", "module path"),
+        ("Invalid.lean", b"a" * (MAX_FILE_BYTES + 1), "larger than"),
+        ("Bad\nName.lean", b"def value := 1", "cannot be uploaded"),
     ],
     ids=["utf8", "size", "path"],
 )
@@ -1428,8 +1619,8 @@ def test_an_existing_workspace_must_be_in_the_projects_environment(account):
     ("name", "content", "message"),
     [
         ("Invalid.lean", b"\xff", "not UTF-8"),
-        ("Invalid.lean", b"a" * (MAX_UPLOAD_BYTES + 1), "larger than"),
-        ("invalid-name.lean", b"def value := 1", "module path"),
+        ("Invalid.lean", b"a" * (MAX_FILE_BYTES + 1), "larger than"),
+        ("Bad\nName.lean", b"def value := 1", "cannot be uploaded"),
     ],
     ids=["utf8", "size", "path"],
 )
@@ -1624,6 +1815,24 @@ def test_apply_refuses_a_file_edited_after_the_suggestion(project):
     with pytest.raises(SessionError, match="changed locally"):
         session.apply()
     assert (root / "Main.lean").read_text() == SORRY + "-- edited\n"
+    # Nor is it written into another checkout, the same file in it, put at the path
+    # once the environment was checked.
+    (root / "Main.lean").write_text(SORRY)
+    gone, environment = root.with_name("gone"), session._environment
+
+    def swapping(*args: Any, **kwargs: Any) -> Any:
+        result = environment(*args, **kwargs)
+        root.rename(gone)
+        shutil.copytree(gone, root)
+        return result
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(session, "_environment", swapping)
+        with pytest.raises(ProjectError, match="appeared, moved or went away"):
+            session.apply()
+    assert (root / "Main.lean").read_text() == (gone / "Main.lean").read_text() == SORRY
+    shutil.rmtree(root)
+    gone.rename(root)
 
 
 def test_apply_refuses_a_result_computed_before_a_later_upload(project):
@@ -2347,6 +2556,7 @@ def test_a_rejection_on_a_removed_workspace_leaves_nothing_to_recover(project, m
 
 def test_submissions_carry_the_lakefiles_supported_options(project):
     root, service, _, session = project
+    (root / "lake-manifest.json").write_text('{"version":"1.1.0","name":"p","packages":[]}')
     (root / "lakefile.toml").write_text(
         'name = "p"\n[leanOptions]\nmaxSynthPendingDepth = 3\nwarn.sorry = false\n'
     )
@@ -2358,6 +2568,7 @@ def test_submissions_carry_the_lakefiles_supported_options(project):
 
 def test_status_names_options_the_service_will_not_apply(project):
     root, _, _, session = project
+    (root / "lake-manifest.json").write_text('{"version":"1.1.0","name":"p","packages":[]}')
     (root / "lakefile.toml").write_text('name = "p"\n[leanOptions]\nwarn.sorry = false\n')
     session.connect()
     status = session.status()
@@ -2383,3 +2594,154 @@ def test_recovery_after_a_rejection_never_uploads_what_was_rejected(project, mon
     journal = json.loads(session.path.read_text())
     assert journal["pending"] is None
     assert journal["revision"] == service.revision == 0
+
+
+class EarlyStart(AccountWorkspaces):
+    """Answers a connection's request for its worker with ``answer``."""
+
+    answer: Any = (202, {"workspace_id": "w", "state": "starting", "generation": 1})
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        if not request.url.path.endswith("/workspaces/w/start"):
+            response = super().handle(request)
+            if request.url.path.endswith(("/workspaces", "/workspaces/w")) and response.is_success:
+                return httpx.Response(
+                    response.status_code,
+                    json={**response.json(), "updated_at": "2026-12-04T00:00:00Z"},
+                )
+            return response
+        self.requests.append(request)
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        status, body = self.answer
+        return httpx.Response(status, json=body)
+
+    @property
+    def starts(self) -> int:
+        return sum(request.url.path.endswith("/start") for request in self.requests)
+
+
+@pytest.fixture
+def early(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """A project outside CI, with nothing chosen about early starts."""
+    monkeypatch.delenv("CI")
+    monkeypatch.delenv("LEANWARP_EARLY_START", raising=False)
+    (tmp_path / "lean-toolchain").write_text("leanprover/lean4:v4.26.0\n")
+    (tmp_path / "lake-manifest.json").write_text('{"version":"1.1.0","packages":[]}')
+    (tmp_path / "Main.lean").write_text("theorem candidate : True := by trivial\n")
+    service = EarlyStart()
+    # Retries stay on: an early start must not use them.
+    with LeanWarpCloud(
+        "secret", base_url="https://api.example", transport=httpx.MockTransport(service.handle)
+    ) as cloud:
+        yield service, ProjectSession(cloud, tmp_path)
+
+
+@pytest.mark.parametrize("workspace_id", [None, "w"])
+def test_each_connect_asks_once_for_the_worker_and_operations_never_do(early, workspace_id):
+    service, session = early
+    connected = session.connect(workspace_id=workspace_id)
+    assert service.starts == 1
+    # What connect reports is the workspace as the start left it.
+    assert (connected["state"], connected["generation"]) == ("starting", 1)
+    assert connected.get("connected_existing", False) is (workspace_id is not None)
+    # The worker is asked for last, once the connection is already made.
+    assert service.requests[-1].url.path.endswith("/start")
+    assert json.loads(service.requests[-1].content) == {
+        "expected_updated_at": "2026-12-04T00:00:00Z"
+    }
+    session.connect()
+    assert service.starts == 2
+    session.submit("check", {"file": "Main.lean"})
+    assert service.starts == 2
+    # No worker for another folder put at the project's path as the workspace is read.
+    root, gone, workspace = session.root, session.root.with_name("gone"), session.cloud.workspace
+
+    def swapping(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        result = workspace(*args, **kwargs)
+        root.rename(gone)
+        shutil.copytree(gone, root)
+        return result
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(session.cloud, "workspace", swapping)
+        with pytest.raises(ProjectError, match="appeared, moved or went away"):
+            session.connect()
+    assert service.starts == 2
+    shutil.rmtree(root)
+    gone.rename(root)
+    # Nor one hidden as a failed start: the move the start request found is reported.
+    request = session.cloud._request
+
+    def moving(method: str, path: str, *args: Any, **kwargs: Any) -> Any:
+        if path.endswith("/start"):
+            root.rename(gone)
+            shutil.copytree(gone, root)
+        return request(method, path, *args, **kwargs)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(session.cloud, "_request", moving)
+        with pytest.raises(ProjectError, match="appeared, moved or went away"):
+            session.connect()
+    assert service.starts == 2
+    shutil.rmtree(root)
+    gone.rename(root)
+    # Nor for plain files that became a Lake project as the workspace is read.
+
+    def becoming(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        result = workspace(*args, **kwargs)
+        (root / "lakefile.toml").write_text('name = "p"\n')
+        return result
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(session.cloud, "workspace", becoming)
+        with pytest.raises(ProjectError, match="appeared, moved or went away"):
+            session.connect()
+    assert service.starts == 2
+    (root / "lakefile.toml").unlink()
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        (404, {"detail": "Not Found"}),  # an API without early starts
+        (403, {"error": {"code": "leanwarp_key_scope_denied"}}),
+        (409, {"error": {"code": "operation_limit_exceeded"}}),
+        (503, {"error": {"code": "capacity_unavailable"}}),
+        (202, ["not an object"]),
+        httpx.ConnectError("connection reset"),
+        httpx.ReadTimeout("response lost"),
+    ],
+)
+def test_a_failed_early_start_never_fails_connect(early, answer):
+    service, session = early
+    service.answer = answer
+    assert session.connect()["workspace_id"] == "w"
+    # Asked once, and nothing is left for a later call to repeat.
+    assert service.starts == 1
+    assert session.submit("check", {"file": "Main.lean"})["state"] == "completed"
+    assert service.starts == 1
+
+
+@pytest.mark.parametrize(
+    ("ci", "chosen", "default", "starts"),
+    [
+        ("true", None, "on", 0),
+        ("1", "on", "on", 0),
+        ("false", None, "on", 1),
+        (None, "off", "on", 0),
+        (None, "OFF ", "on", 0),
+        (None, "on", "off", 1),
+        (None, None, "off", 0),
+    ],
+)
+def test_early_starts_are_off_in_ci_and_where_switched_off(
+    early, monkeypatch, ci, chosen, default, starts
+):
+    service, session = early
+    for name, value in (("CI", ci), ("LEANWARP_EARLY_START", chosen)):
+        if value is not None:
+            monkeypatch.setenv(name, value)
+    monkeypatch.setattr("leanwarp_cloud.config.EARLY_START_DEFAULT", default)
+    session.connect()
+    assert service.starts == starts

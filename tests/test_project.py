@@ -3,7 +3,10 @@ from pathlib import Path
 
 import pytest
 from leanwarp_cloud import collect_lean_sources, plan_upload
-from leanwarp_cloud.project import ProjectError, ProjectLeanOptions, project_lean_options
+from leanwarp_cloud import sources as sources_module
+from leanwarp_cloud.errors import ProjectError
+from leanwarp_cloud.project import ProjectLeanOptions, project_lean_options
+from leanwarp_cloud.sources import MAX_CHANGED_BYTES, read_sources
 
 # What Lake 4.26 wrote for a Mathlib project (manifest format 1.1.0).
 LAKE_1_1_MANIFEST = Path(__file__).parent / "fixtures/lake-manifest-1.1.0.json"
@@ -20,6 +23,8 @@ def test_uploads_only_project_lean_sources(tmp_path: Path) -> None:
     (tmp_path / ".secrets").mkdir()
     (tmp_path / ".secrets" / "Private.lean").write_text("secret")
     assert collect_lean_sources(tmp_path) == {"Proof.lean": "example : True := by trivial"}
+    # A file the environment supplies is neither read nor sent.
+    assert collect_lean_sources(tmp_path, environment_files=["Proof.lean"]) == {}
 
 
 def test_rejects_symlink_to_secret_outside_project(tmp_path: Path) -> None:
@@ -40,11 +45,16 @@ def test_rejects_symlinked_source_directory(tmp_path: Path) -> None:
 
 
 def test_limits_include_encoded_unicode_and_total_upload(tmp_path: Path) -> None:
-    (tmp_path / "A.lean").write_text("∀" * 5)
-    with pytest.raises(ValueError, match="limit"):
-        collect_lean_sources(tmp_path, max_file_bytes=10)
-    with pytest.raises(ValueError, match="limit"):
-        collect_lean_sources(tmp_path, max_total_bytes=20)
+    # The stored JSON is what counts, so this name and its quotes do too.
+    room = MAX_CHANGED_BYTES - len('{"A.lean": ""}')
+    for over in (False, True):
+        (tmp_path / "A.lean").write_text("∀" * (room // 3) + "x" * (room % 3 + over))
+        if not over:
+            assert list(collect_lean_sources(tmp_path)) == ["A.lean"]
+            continue
+        with pytest.raises(ProjectError, match=r"bytes of changes: 4,194,305.*limit") as error:
+            collect_lean_sources(tmp_path)
+        assert error.value.code == "changes.too_large"
 
 
 def test_directory_without_lean_files_is_reported_as_the_wrong_directory(tmp_path):
@@ -206,8 +216,8 @@ def test_ignore_files_exclude_an_archive_that_could_not_be_uploaded(tmp_path: Pa
     (tmp_path / "Main.lean").write_text("theorem main : True := trivial\n")
     archive = tmp_path / "archive-2024"
     archive.mkdir()
-    (archive / "Old Draft.lean").write_text("-- not a module path\n")
-    with pytest.raises(ProjectError, match=r"Exclude it in \.leanwarpignore"):
+    (archive / "Old\nDraft.lean").write_text("-- not a path\n")
+    with pytest.raises(ProjectError, match=r"exclude it in \.leanwarpignore"):
         collect_lean_sources(tmp_path)
 
     (tmp_path / ".leanwarpignore").write_text("archive-2024/\n")
@@ -236,28 +246,71 @@ def test_upload_plan_lists_files_and_every_problem(tmp_path: Path) -> None:
     (tmp_path / "Latin1.lean").write_bytes(b"-- caf\xe9\n")
     (tmp_path / "Batteries").mkdir()
     (tmp_path / "Batteries" / "Demo.lean").write_text("-- reserved\n")
-    (tmp_path / ".leanwarpignore").write_text("Ignored.lean\n")
+    # A left-out directory's files count as ignored too, however deep.
+    legacy = tmp_path / "Legacy" / "Old"
+    legacy.mkdir(parents=True)
+    (tmp_path / "Legacy" / "A.lean").write_text("-- ignored\n")
+    (legacy / "B.lean").write_text("-- ignored\n")
+    (legacy / "notes.txt").write_text("not Lean\n")
+    (tmp_path / ".leanwarpignore").write_text("Ignored.lean\n/Legacy/\n")
 
     plan = plan_upload(tmp_path).public()
 
-    assert plan["files"] == [{"path": "Main.lean", "bytes": 31}]
-    assert plan["file_count"] == 1
-    assert plan["total_bytes"] == 31 + len("Main.lean")
-    assert plan["limits"] == {"files": 256, "bytes": 1024 * 1024}
-    assert plan["ignored_lean_files"] == 1
+    # Outside a Lake project the service holds only modules it can check.
+    assert [file["path"] for file in plan["files"]] == ["Main.lean"]
+    assert plan["file_count"] == plan["project_files"] == 1
+    assert plan["limits"] == {"files": 1024, "bytes": 4 * 1024 * 1024}
+    assert plan["ignored_lean_files"] == 3
     assert plan["ignore_files"] == [".leanwarpignore"]
     assert len(plan["problems"]) == 3
-    assert plan["problems"][0].startswith("Bad-Name.lean is not an uploadable Lean module path")
+    assert plan["problems"][0].startswith("Bad-Name.lean cannot be uploaded: outside a Lake")
     assert plan["problems"][1] == "Latin1.lean is not UTF-8 text"
-    assert plan["problems"][2].startswith("Batteries/Demo.lean is under Batteries, a module root")
+    assert plan["problems"][2].startswith("Batteries/Demo.lean cannot be uploaded: outside")
+    # A caller may bound the files more tightly than the service does.
+    assert plan_upload(tmp_path, max_file_bytes=30).problems[-1] == (
+        "Main.lean is 31 bytes, over the 30 asked for"
+    )
+    # Its total counts each path with its text, 9 + 31 bytes here.
+    bounded = plan_upload(tmp_path, max_total_bytes=39)
+    assert bounded.problems[-1] == "the files and their paths are 40 bytes, over the 39 asked for"
+    # The plan reports that bound beside the service's.
+    assert bounded.max_total_bytes == bounded.public()["limits"]["asked_bytes"] == 39
+    assert len(plan_upload(tmp_path, max_total_bytes=40).problems) == 3
 
 
-def test_too_many_files_points_to_the_preview_and_the_ignore_file(tmp_path: Path) -> None:
-    for index in range(257):
+def test_ignored_count_takes_only_what_the_walk_would(tmp_path: Path) -> None:
+    (tmp_path / "Main.lean").write_text("-- main\n")
+    legacy = tmp_path / "Legacy"
+    for folder in ("Dep", "Locked", ".hidden"):
+        (legacy / folder).mkdir(parents=True)
+    (legacy / "A.lean").write_text("-- ignored\n")
+    # Plain files never upload a lakefile, a path dependency's files nor hidden ones.
+    (legacy / "lakefile.lean").write_text("-- not a source\n")
+    (legacy / "Dep" / "B.lean").write_text("-- a path dependency's\n")
+    (legacy / ".hidden" / "C.lean").write_text("-- hidden\n")
+    (legacy / "Locked" / "D.lean").write_text("-- unreadable\n")
+    (tmp_path / ".leanwarpignore").write_text("/Legacy/\n")
+    (legacy / "Locked").chmod(0)
+    try:
+        plan = plan_upload(tmp_path, directories=["Legacy/Dep"]).public()
+    finally:
+        (legacy / "Locked").chmod(0o700)
+    assert [file["path"] for file in plan["files"]] == ["Main.lean"]
+    assert plan["ignored_lean_files"] == 1
+    # A folder it cannot read leaves the count partial, and says so; nothing fails.
+    assert plan["notes"] == [
+        "Legacy holds a folder that cannot be read, so ignored_lean_files leaves out its files"
+    ]
+
+
+def test_too_many_files_names_the_measure_and_the_ignore_file(tmp_path: Path) -> None:
+    for index in range(1024):
         (tmp_path / f"File{index}.lean").write_text("-- x\n")
-    with pytest.raises(ProjectError, match=r"leanwarp files.*\.leanwarpignore"):
+    assert len(collect_lean_sources(tmp_path)) == 1024
+    (tmp_path / "Last.lean").write_text("-- x\n")
+    with pytest.raises(ProjectError, match=r"changed paths: 1,025.*\.leanwarpignore"):
         collect_lean_sources(tmp_path)
-    assert plan_upload(tmp_path).public()["file_count"] == 257
+    assert plan_upload(tmp_path).public()["file_count"] == 1025
 
 
 def test_imports_from_an_ignored_directory_are_reported(tmp_path: Path) -> None:
@@ -275,6 +328,54 @@ def test_imports_from_an_ignored_directory_are_reported(tmp_path: Path) -> None:
     )
 
 
+def test_a_reused_read_still_finds_an_ignored_import_made_since(tmp_path: Path) -> None:
+    (tmp_path / "Main.lean").write_text("import Vendor.Util\n\ntheorem t : True := trivial\n")
+    (tmp_path / "Vendor").mkdir()
+    (tmp_path / ".leanwarpignore").write_text("/Vendor/\n")
+    first = read_sources(tmp_path, lake=False)
+    assert first.problems == []
+    assert read_sources(tmp_path, lake=False, previous=first) is first
+    # No file the walk takes changed, but the import now names one a rule leaves out.
+    (tmp_path / "Vendor" / "Util.lean").write_text("def util := 1\n")
+    again = read_sources(tmp_path, lake=False, previous=first)
+    assert again is not first and "leaves out Vendor/Util.lean" in again.problems[0]
+    # An import another uploaded file may be is no problem, and the read is reused.
+    (tmp_path / "Lib" / "Vendor").mkdir(parents=True)
+    (tmp_path / "Lib" / "Vendor" / "Util.lean").write_text("def util := 2\n")
+    held = read_sources(tmp_path, lake=False)
+    assert held.problems == [] and held.left_out
+    assert read_sources(tmp_path, lake=False, previous=held) is held
+
+
+def test_a_read_after_an_edit_reads_only_that_file_and_finds_what_a_full_one_does(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "Main.lean").write_text("import Vendor.Util\n\ntheorem t : True := trivial\n")
+    (tmp_path / "Other.lean").write_text("def other := 1\n")
+    for name in ("Vendor", "Lib/Vendor"):
+        (tmp_path / name).mkdir(parents=True)
+        (tmp_path / name / "Util.lean").write_text("def util := 1\n")
+    (tmp_path / ".leanwarpignore").write_text("/Vendor/\n")
+    # Every file is older than a timestamp can trail a write: its status is enough.
+    monkeypatch.setattr(sources_module, "_TIMESTAMP_STEP_NS", 0)
+    first = read_sources(tmp_path, lake=False)
+    (tmp_path / "Other.lean").write_text("def other := 22\n")
+    reads: list[str] = []
+    read = sources_module._read
+
+    def counted(relative: str, *rest: object) -> object:
+        reads.append(relative)
+        return read(relative, *rest)
+
+    monkeypatch.setattr(sources_module, "_read", counted)
+    again = read_sources(tmp_path, lake=False, previous=first)
+    assert again is not first and set(reads) == {"Other.lean"}
+    full = read_sources(tmp_path, lake=False)
+    for name in ("files", "changes", "texts", "ignorable", "left_out", "problems"):
+        assert getattr(again, name) == getattr(full, name), name
+    assert again.stored_bytes == full.stored_bytes and again.left_out
+
+
 def test_unreadable_files_say_why(tmp_path: Path) -> None:
     locked = tmp_path / "Locked.lean"
     locked.write_text("-- private\n")
@@ -288,9 +389,9 @@ def test_unreadable_files_say_why(tmp_path: Path) -> None:
 
 
 def test_size_problems_state_the_limits_in_force(tmp_path: Path) -> None:
-    (tmp_path / "Big.lean").write_text("-- " + "x" * 2048 + "\n")
-    assert plan_upload(tmp_path, max_file_bytes=1024).problems == (
-        "Big.lean is larger than the 1 KiB upload limit",
+    (tmp_path / "Big.lean").write_bytes(b"x" * (8 * 1024 * 1024 + 1))
+    assert plan_upload(tmp_path).problems == (
+        "Big.lean is larger than the 8 MiB limit for one file",
     )
 
 
@@ -337,10 +438,10 @@ def test_preview_keeps_complete_metadata_without_retaining_oversized_source_bodi
     plan = plan_upload(tmp_path)
     assert plan.public()["file_count"] == 300
     assert plan.total_bytes > 18 * 1024 * 1024
-    assert "exceed the upload limit" in plan.problems[0]
+    assert "bytes of changes" in plan.problems[0]
     assert "sources" not in asdict(plan)
     assert source not in repr(asdict(plan))
-    with pytest.raises(ProjectError, match="exceed the upload limit"):
+    with pytest.raises(ProjectError, match="bytes of changes"):
         collect_lean_sources(tmp_path)
 
 

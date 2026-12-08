@@ -11,6 +11,7 @@ from leanwarp_cloud.endpoints import ConfigurationError
 TEST_KEY = f"lw_test_{'a' * 32}.{'s' * 43}"
 LIVE_KEY = TEST_KEY.replace("lw_test_", "lw_live_")
 LEGACY_KEY = TEST_KEY.replace("lw_test_", "lw_")
+LOCAL_KEY = TEST_KEY.replace("lw_test_", "lw_local_")
 TEST_ORIGIN = "https://test-api.example"
 
 
@@ -116,6 +117,27 @@ def test_the_test_origin_never_redirects_a_live_key(monkeypatch, origin):
 def test_test_keys_may_reach_a_local_service(monkeypatch, origin):
     monkeypatch.setenv(endpoints.TEST_ORIGIN_VARIABLE, origin)
     assert endpoints.api_origin(TEST_KEY) == origin.rstrip("/")
+
+
+@pytest.mark.parametrize(
+    "origin", ["http://127.0.0.1:8011", "https://localhost:8443/", "http://[::1]:8011"]
+)
+def test_local_keys_reach_only_a_service_on_this_machine(monkeypatch, origin):
+    # A local key works with the CLI against a service on this machine.
+    monkeypatch.setenv(endpoints.TEST_ORIGIN_VARIABLE, origin)
+    assert endpoints.api_origin(LOCAL_KEY) == origin.rstrip("/")
+
+
+@pytest.mark.parametrize("origin", [None, "https://test-api.example", "http://10.0.0.1:8011"])
+def test_local_keys_never_leave_this_machine(monkeypatch, origin):
+    if origin is None:
+        monkeypatch.delenv(endpoints.TEST_ORIGIN_VARIABLE)
+    else:
+        monkeypatch.setenv(endpoints.TEST_ORIGIN_VARIABLE, origin)
+    monkeypatch.setattr(httpx, "Client", lambda **_: pytest.fail("must reject before HTTP"))
+    with pytest.raises(ConfigurationError, match="on this machine") as error:
+        LeanWarpCloud(LOCAL_KEY)
+    assert LOCAL_KEY not in str(error.value) and "lw_live_" not in str(error.value)
 
 
 @pytest.mark.parametrize(

@@ -59,6 +59,8 @@ class Service:
         # Rewrites a completed operation's result, as a malformed answer would.
         self.answer = lambda result: result
         self.deleted_operations: list[str] = []
+        # The base a workspace's operations ran on, if it has one.
+        self.base: str | None = None
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path.removeprefix("/v1/leanwarp/")
@@ -124,6 +126,7 @@ class Service:
                     "kind": "verify_batch",
                     "state": "completed",
                     "result": self.answer({"result": {"status": "ok", "results": results}}),
+                    **({"base_sha256": self.base} if self.base else {}),
                 }
             return httpx.Response(202, json={**self.operations[existing], "state": "queued"})
         if match := re.fullmatch(r"operations/(op\d+)", path):
@@ -180,6 +183,16 @@ def test_a_killed_run_resumes_sending_only_unfinished_items_and_never_charges_tw
     target = target_sha256({"statement": "True", "declaration": "t5"})
     assert {line["id"]: line["target_sha256"] for line in lines}["p5"] == target
     assert {line["id"]: line["passed"] for line in lines}["p3"] is False
+    assert not any("base_sha256" in line for line in lines)
+    # Over a base, each verdict names the base it was reached on.
+    service.base, based = "b" * 64, tmp_path / "based.jsonl"
+    with LeanWarpCloud(
+        "secret", base_url="https://cloud.example", transport=httpx.MockTransport(service.handle)
+    ) as api:
+        api.verify_many(items(3), output=based, environment_id="b", workspaces=1)
+    assert {json.loads(line)["base_sha256"] for line in based.read_text().splitlines()} == {
+        "b" * 64
+    }
 
 
 def test_dataset_runs_need_a_statement_unless_told_otherwise(tmp_path: Path) -> None:

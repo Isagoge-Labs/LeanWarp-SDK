@@ -19,8 +19,8 @@ from .errors import (
     WaitError,
 )
 from .outcome import OperationOutcome
-from .project import UploadPlan, collect_lean_sources, plan_upload
 from .session import ProjectSession, check_project
+from .sources import UploadPlan, collect_lean_sources, plan_upload
 
 __all__ = [
     "AsyncLeanWarpCloud",

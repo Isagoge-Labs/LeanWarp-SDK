@@ -15,8 +15,13 @@ from typing import Any
 import httpx
 import pytest
 from leanwarp_cloud import LeanWarpCloud, LeanWarpTransportError, ProjectSession
+from leanwarp_cloud import client as client_module
 from leanwarp_cloud import environment as environment_module
-from leanwarp_cloud.environment import project_answers, project_inputs
+from leanwarp_cloud.environment import (
+    project_answers,
+    project_inputs,
+    refuse_unknown_libraries,
+)
 from leanwarp_cloud.errors import ConnectTimeout, EnvironmentBuildError, LeanWarpCloudError
 from leanwarp_cloud.project import ProjectError, newest_toolchain
 
@@ -169,7 +174,7 @@ def lake_project(root):
     (project / "lean-toolchain").write_text(TOOLCHAIN + "\n")
     (project / "lakefile.toml").write_text('name = "project"\n')
     (project / "lake-manifest.json").write_text(
-        json.dumps({"version": "1.1.0", "packages": MANIFEST_PACKAGES})
+        json.dumps({"version": "1.1.0", "name": "project", "packages": MANIFEST_PACKAGES})
     )
     (project / "Main.lean").write_text("example : True := by trivial")
     return project
@@ -200,7 +205,7 @@ def test_lake_inputs_are_read_without_lake_and_every_input_changes_the_request(t
     )
     digests.add(project_inputs(project).digest)
     (project / "lake-manifest.json").write_text(
-        json.dumps({"version": "1.1.0", "packages": MANIFEST_PACKAGES})
+        json.dumps({"version": "1.1.0", "name": "project", "packages": MANIFEST_PACKAGES})
     )
     (project / ".lake").mkdir()
     (project / ".lake" / "package-overrides.json").write_text(
@@ -220,6 +225,37 @@ def test_lake_inputs_are_read_without_lake_and_every_input_changes_the_request(t
     for refused, root in (("Archive", project), ("mathlib/A/B", project), ("a/B", tmp_path)):
         with pytest.raises(ProjectError, match=r"package/Target|Lake project"):
             project_inputs(root, libraries=[refused], default_toolchain=lambda: TOOLCHAIN)
+    # One the lock or the dependency's checkout shows is none of its libraries is
+    # refused before a build; one with no checkout here is left to the build.
+    (project / "vendor" / "nested" / "lakefile.lean").write_text(
+        "import Lake\nopen Lake DSL\npackage nested\nlean_lib «Nested» where\n"
+        'lean_lib/- Lake reads this too -/Gap\nlean_lib "Quoted-Name"\n'
+    )
+    # A name Lean's open syntax may declare, or a package only the overrides lock.
+    overrides = project / ".lake" / "package-overrides.json"
+    held = overrides.read_bytes()
+    overrides.write_text(
+        json.dumps(
+            {
+                "version": "1.1.0",
+                "packages": [
+                    {"type": "path", "name": "extra", "dir": "../extra", "inherited": False}
+                ],
+            }
+        )
+    )
+    refuse_unknown_libraries(
+        project,
+        ["nested/Nested", "nested/Gap", "nested/«Quoted-Name»", "mathlib/Archive", "extra/X"],
+    )
+    overrides.write_bytes(held)
+    for refused, named in (
+        ("nested/Nope", "declares Nested, Quoted-Name$"),
+        ("other/X", "no dependency other"),
+    ):
+        with pytest.raises(ProjectError, match=named) as unknown:
+            refuse_unknown_libraries(project, [refused])
+        assert unknown.value.code == "unknown_library"
     # A file whose bytes are another tree's listing still waits for that listing's
     # files: every blob is uploaded after each digest it names.
     nested_listing = project_inputs(project).blobs[
@@ -328,7 +364,9 @@ def test_lake_inputs_refuse_what_lake_would_not_build_from(tmp_path, monkeypatch
             with pytest.raises(ProjectError, match="mathlib a URL with a credential") as error:
                 project_inputs(project)
             assert str(error.value).startswith(f"{label} gives") and secret not in str(error.value)
-            document.write_text(json.dumps({"version": "1.1.0", "packages": MANIFEST_PACKAGES}))
+            document.write_text(
+                json.dumps({"version": "1.1.0", "name": "project", "packages": MANIFEST_PACKAGES})
+            )
     # A key repeated in either document: the request sends the value JSON would drop.
     for document in (manifest, overrides):
         document.write_text(
@@ -339,7 +377,9 @@ def test_lake_inputs_refuse_what_lake_would_not_build_from(tmp_path, monkeypatch
         with pytest.raises(ProjectError, match="not valid JSON") as error:
             project_inputs(project)
         assert document.name in str(error.value)
-        document.write_text(json.dumps({"version": "1.1.0", "packages": MANIFEST_PACKAGES}))
+        document.write_text(
+            json.dumps({"version": "1.1.0", "name": "project", "packages": MANIFEST_PACKAGES})
+        )
     for url in ("ssh://git@github.com/o/r", "git@github.com:o/r", "https://github.com/o/r#a?b"):
         packages = [{**MANIFEST_PACKAGES[0], "url": url}, *MANIFEST_PACKAGES[1:]]
         manifest.write_text(json.dumps({"version": "1.1.0", "packages": packages}))
@@ -392,7 +432,9 @@ def test_lake_inputs_refuse_what_lake_would_not_build_from(tmp_path, monkeypatch
     with pytest.raises(ProjectError, match=re.escape("../sibling/lake-manifest.json gives")):
         project_inputs(project)
     # An absolute configFile is the file it names, however its root is spelled.
-    own.write_text(json.dumps({"version": "1.1.0", "packages": MANIFEST_PACKAGES}))
+    own.write_text(
+        json.dumps({"version": "1.1.0", "name": "project", "packages": MANIFEST_PACKAGES})
+    )
     packages[1] = {**named, "configFile": f"/{custom}"}
     manifest.write_text(json.dumps({"version": "1.1.0", "packages": packages}))
     custom.write_text(f'git = "https://user:{secret}@github.com/o/r"\n')
@@ -401,7 +443,9 @@ def test_lake_inputs_refuse_what_lake_would_not_build_from(tmp_path, monkeypatch
     shutil.rmtree(inner)
     for written in (dependency, own, tmp_path / "sibling" / ".gitignore"):
         written.unlink()
-    manifest.write_text(json.dumps({"version": "1.1.0", "packages": MANIFEST_PACKAGES}))
+    manifest.write_text(
+        json.dumps({"version": "1.1.0", "name": "project", "packages": MANIFEST_PACKAGES})
+    )
     # Nothing outside the declared trees is read: not an absolute path, not a link.
     outside = tmp_path / "outside"
     outside.mkdir()
@@ -416,7 +460,9 @@ def test_lake_inputs_refuse_what_lake_would_not_build_from(tmp_path, monkeypatch
         with pytest.raises(ProjectError, match=message):
             project_inputs(project)
     # A tree that changes while it is read is refused, not half captured.
-    manifest.write_text(json.dumps({"version": "1.1.0", "packages": MANIFEST_PACKAGES}))
+    manifest.write_text(
+        json.dumps({"version": "1.1.0", "name": "project", "packages": MANIFEST_PACKAGES})
+    )
     real = environment_module._walk
     sibling = tmp_path / "sibling"
 
@@ -499,7 +545,9 @@ def test_lake_inputs_refuse_what_lake_would_not_build_from(tmp_path, monkeypatch
         if captured is not None and dependency == "../sibling" and not prefix:
             manifest.write_text(manifest.read_text().replace("a" * 40, "b" * 40))
 
-    manifest.write_text(json.dumps({"version": "1.1.0", "packages": MANIFEST_PACKAGES}))
+    manifest.write_text(
+        json.dumps({"version": "1.1.0", "name": "project", "packages": MANIFEST_PACKAGES})
+    )
     assert "a" * 40 in manifest.read_text()
     monkeypatch.setattr(environment_module, "_walk", same_size_pin_edit)
     with pytest.raises(ProjectError, match="changed"):
@@ -531,6 +579,41 @@ def test_lake_inputs_refuse_what_lake_would_not_build_from(tmp_path, monkeypatch
             ["leanprover/lean4:v4.9.0", "leanprover/lean4:v4.34.10", "leanprover/lean4:nightly"]
         )
         == "leanprover/lean4:v4.34.10"
+    )
+
+
+def test_cli_reports_a_long_build_on_stderr_without_a_terminal(tmp_path, monkeypatch, capsys):
+    from leanwarp_cloud import cli
+
+    project = lake_project(tmp_path)
+    now = [1000.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    with api() as (service, cloud):
+        monkeypatch.setattr(cli, "load_client", lambda **_: nullcontext(cloud))
+        ready = service.environment
+        service.environment = {**ready, "state": "building", "phase": "compiling"}
+
+        # Each poll is four minutes apart; the build is ready after sixteen.
+        def poll(_seconds):
+            now[0] += 4 * 60
+            if now[0] >= 1000 + 16 * 60:
+                service.environment = ready
+
+        monkeypatch.setattr(time, "sleep", poll)
+        assert cli.main(["--project", str(project), "connect"]) == 0
+        output = capsys.readouterr()
+    # An agent's shell is no terminal: it is told too, once per phase and again every
+    # five minutes the phase lasts, while stdout keeps the one JSON result.
+    assert output.err.splitlines() == [
+        "leanwarp: building this project's environment (compiling, 0 min waited)",
+        "leanwarp: building this project's environment (compiling, 8 min waited)",
+    ]
+    assert json.loads(output.out)["environment"]["environment_id"] == ready["environment_id"]
+    # A configuration's reads are counted wherever they are, in the project or not.
+    cli._build_progress()({"phase": "loading", "input_requests": ["lakefile.toml", "../a.json"]})
+    assert capsys.readouterr().err == (
+        "leanwarp: building this project's environment (loading, 0 min waited); "
+        "sending 2 path(s) its configuration reads from this machine\n"
     )
 
 
@@ -627,7 +710,13 @@ def test_connect_uploads_only_missing_inputs_and_waits_for_a_build(tmp_path):
         )
         assert ("../a.json",) in reports and ("../b.json",) in reports
         sent = service.environment_requests[0]
-        assert set(service.blobs) == {sent["lakefile"]["sha256"], *project_inputs(project).blobs}
+        inputs = project_inputs(project)
+        files = [(project / "Main.lean").read_bytes()]
+        assert set(service.blobs) == {
+            *inputs.blobs,
+            *(hashlib.sha256(data).hexdigest() for data in files),
+            sent["project"]["sha256"],
+        }
         # Each listing is stored after the files it names.
         order = list(service.blobs)
         for tree in sent["path_trees"]:
@@ -641,8 +730,10 @@ def test_connect_uploads_only_missing_inputs_and_waits_for_a_build(tmp_path):
         with pytest.raises(EnvironmentBuildError, match="package sibling"):
             cloud.connect_environment(project, poll_seconds=0)
         service.environment["phase"] = "retiring"
-        with pytest.raises(EnvironmentBuildError, match="package sibling"):
-            cloud.connect_environment(project, poll_seconds=0, retry=True)
+        with pytest.raises(EnvironmentBuildError, match=r"package sibling.*waits for it") as raised:
+            cloud.connect_environment(project, poll_seconds=0)
+        # Fixing the project, not a retry, is what it needs.
+        assert not raised.value.retryable
         service.environment["phase"] = None
         # The service's own explanation, when it sends one, says what to do.
         service.environment["error"] = {
@@ -746,6 +837,31 @@ def test_connect_uploads_only_missing_inputs_and_waits_for_a_build(tmp_path):
         with pytest.raises(ProjectError, match="commit"):
             cloud.connect_environment(project, poll_seconds=0)
         config.write_bytes(b'{"flag": 1}')
+        # Nor is what it was given read again from another folder put in its place
+        # as the build became ready.
+        answered.clear()
+        service.environment = asking
+        aside, reread = tmp_path / "aside", []
+
+        def replaced(request):
+            response = exchange(request)
+            if service.environment is ready and not aside.exists():
+                project.rename(aside)
+                shutil.copytree(aside, project)
+            return response
+
+        def rereading(*args: Any, **kwargs: Any) -> Any:
+            reread.append(args)
+            return []
+
+        cloud._client._transport = httpx.MockTransport(replaced)
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(client_module, "changed_answers", rereading)
+            with pytest.raises(ProjectError, match="appeared, moved or went away"):
+                cloud.connect_environment(project, poll_seconds=0)
+        assert reread == []
+        shutil.rmtree(project)
+        aside.rename(project)
         # Nor does a replay that starts another build, given the edited copy: every
         # build this connect answered must have read the same files.
         replayed: list[dict] = []
@@ -1367,10 +1483,12 @@ def test_first_source_update_keeps_configuration_sources_out_of_source_sync(tmp_
         session = ProjectSession(cloud, project)
         session.connect()
         assert json.loads(session.path.read_text())["files"] == {}
+        source.write_text("example : True := trivial\n")
         if command == "sync":
             session.sync()
         else:
             session.submit("check", {"file": "Main.lean"})
+        # Only the edit: the base has the rest, and the environment what its build read.
         assert service.sources == {"Main.lean": source.read_text()}
         updates = [r for r in service.requests if r.url.path.endswith(("/files", "/run"))]
         assert len(updates) == 1
@@ -1404,17 +1522,21 @@ def test_changed_environment_file_requires_reconnect_before_first_update(tmp_pat
             helper.unlink()
         before = session.path.read_bytes()
         service.requests.clear()
-        with pytest.raises(SessionError, match=r"disconnect.*connect"):
+        # It names what changed and the way to a new base.
+        with pytest.raises(SessionError, match=r"Config\.lean.*disconnect.*--new-base") as error:
             if command == "sync":
                 session.sync()
             else:
                 session.submit("check", {"file": "Main.lean"})
+        assert error.value.code == "base.changed"
         assert service.requests == []
         assert session.path.read_bytes() == before
 
 
 @pytest.mark.parametrize("selected", [None, ["Config.lean"]])
 def test_only_the_selected_sets_reads_are_left_out_of_sources(tmp_path, selected):
+    from leanwarp_cloud.errors import SessionError
+
     project = lake_project(tmp_path)
     (project / "Config.lean").write_text("def selected := true\n")
     # Read only by a ready set the answers ruled out.
@@ -1425,11 +1547,13 @@ def test_only_the_selected_sets_reads_are_left_out_of_sources(tmp_path, selected
         session = ProjectSession(cloud, project)
         session.connect()
         session.sync()
+        assert service.sources == {}
         if selected is None:
-            # A service that does not name the selected set's reads: all stay out of source sync.
-            assert set(service.sources) == {"Main.lean"}
+            # A service that does not name the selected set's reads: all are its own.
+            extra.write_text("def extra := 2\n")
+            with pytest.raises(SessionError, match=r"Extra\.lean"):
+                session.sync()
             return
-        assert set(service.sources) == {"Extra.lean", "Main.lean"}
         # It is an ordinary source: an edit syncs, never a configuration change.
         extra.write_text("def extra := 2\n")
         session.submit("check", {"file": "Main.lean"})
@@ -1444,10 +1568,10 @@ def test_environment_files_count_against_no_upload_limit(tmp_path, monkeypatch):
     for helper in helpers:
         (project / helper).write_text("-- " + "x" * 550 * 1024 + "\n")
     source = project / "Main.lean"
-    source.write_text("example : True := by trivial\n")
     with environment_api(helpers) as (service, cloud):
         session = ProjectSession(cloud, project)
         session.connect()
+        source.write_text("example : True := by trivial\n")
         report = session.doctor()
         assert (report["compatible"], report["upload"]["file_count"]) == (True, 1)
         session.sync()
@@ -1455,110 +1579,72 @@ def test_environment_files_count_against_no_upload_limit(tmp_path, monkeypatch):
         assert set(project_upload_plan(project).sizes) == {"Main.lean"}
         assert session.reconcile()["upload"] == []
 
+        # Files the environment's build read are still base files the workspace holds:
+        # each is checked.
         def check_chunk(kind, payload, **kwargs):
-            assert (kind, payload["files"]) == ("check_files", ["Main.lean"])
+            assert (kind, payload["files"]) == ("check_files", [*helpers, "Main.lean"])
             return {"state": "cancelled", "kind": kind, "operation_id": "cancelled"}
 
         monkeypatch.setattr(session, "submit_and_wait", check_chunk)
-        assert session.check_all()["files"] == 1
+        assert session.check_all()["files"] == 3
+        # A file whose path is no module is in the base and can be changed, never checked.
+        (project / "no-module.lean").write_text("-- a script\n")
+        report = session.check_all()
+        assert (report["files"], report["not_checked"]) == (4, 4)
+        assert report["cannot_check"] == ["no-module.lean"]
+        with pytest.raises(ProjectError, match=r"no-module\.lean cannot be checked"):
+            session.submit("check", {"file": "no-module.lean"})
+        session.sync()
+        assert "no-module.lean" in service.sources
         # Connected and ready, a source its next sync refuses still makes it not ready.
-        (project / "Big.lean").write_text("-- " + "x" * 1024 * 1024 + "\n")
+        (project / "Big.lean").write_bytes(b"x" * (8 * 1024 * 1024 + 1))
         report = session.doctor()
         assert report["compatible"] is False
         assert report["message"].startswith("Big.lean is larger than")
 
 
 @pytest.mark.parametrize(
-    ("name", "size", "lakefile", "expected"),
+    ("issue", "named"),
     [
-        # Files the hosted build may turn out to read: one over the limit, one whose
-        # path is no module, and the files together over the total limit.
-        ("Config.lean", 1_160_032, "lakefile.lean", "undecided"),
-        ("my-config.lean", 10, "lakefile.lean", "undecided"),
-        ("Helper.lean", 600 * 1024, "lakefile.lean", "undecided"),
-        # A TOML lakefile reads nothing, and a build cannot be given a file this large.
-        ("Config.lean", 1_160_032, "lakefile.toml", False),
-        ("Config.lean", 8 * 1024 * 1024 + 1, "lakefile.lean", False),
-        # Nor one whose path no build may read.
-        ("Bad\\Name.lean", 10, "lakefile.lean", False),
-        ("Bad\nName.lean", 10, "lakefile.lean", False),
+        ("oversize", "Big.lean is larger than"),
+        ("path", r"'Bad\nName.lean' cannot be uploaded"),
+        ("ignored import", "imports Hidden"),
+        ("secret", "has a URL with a credential"),
+        ("link", "Linked.lean cannot be read; symlinked"),
     ],
 )
-def test_doctor_leaves_a_file_only_the_build_can_classify_undecided(
-    tmp_path, monkeypatch, capsys, name, size, lakefile, expected
-):
-    from leanwarp_cloud import cli
+def test_doctor_refuses_a_file_no_base_may_hold(tmp_path, issue, named):
     from leanwarp_cloud.session import check_project
 
     project = lake_project(tmp_path)
-    if not (project / lakefile).exists():
-        for other in ("lakefile.lean", "lakefile.toml"):
-            (project / other).unlink(missing_ok=True)
-        (project / lakefile).write_text(
-            'name = "p"\n' if lakefile.endswith("toml") else "import Lake\npackage p\n"
-        )
-    (project / "Main.lean").write_text("-- " + "x" * 550 * 1024 + "\n")
-    (project / name).write_text("x" * size)
-    with environment_api([name]) as (_, cloud):
-        session = ProjectSession(cloud, project)
-        reports = [session.doctor(), check_project(project, cloud.versions())]
-        for report in reports:
-            assert report["compatible"] == expected
-            assert "Main.lean" not in str(report["upload"]["problems"])
-            if expected is False:
-                assert report["message"] == report["upload"]["problems"][0]
-                assert "undecided" not in report["upload"]
-                continue
-            assert report["upload"]["problems"] == []
-            (problem,) = report["upload"]["undecided"]
-            assert problem in report["message"] and "connect decides" in report["message"]
-        monkeypatch.setattr(cli, "load_client", lambda **_: cloud)
-        monkeypatch.setattr(cli, "signed_in", lambda: True)
-        code = cli.main(["--project", str(project), "doctor"])
-        assert (code, json.loads(capsys.readouterr().out)["compatible"]) == (
-            1 if expected is False else 0,
-            expected,
-        )
-    if expected is False:
-        return
-    with environment_api([name]) as (_, cloud):
-        session = ProjectSession(cloud, project)
-        session.connect()
-        # Connected, what the build read is known: that file is no upload, any other is.
-        assert session.doctor()["compatible"] is True
-        (project / "Big.lean").write_text("-- " + "x" * 1024 * 1024 + "\n")
-        assert session.doctor()["compatible"] is False
-
-
-@pytest.mark.parametrize("issue", ["ignored import", "total bytes", "file count"])
-def test_doctor_refuses_problems_a_build_cannot_remove(tmp_path, issue):
-    from leanwarp_cloud.session import check_project
-
-    project = lake_project(tmp_path)
-    (project / "lakefile.toml").unlink()
+    # Neither is the project's own: its configuration, and a path dependency's file.
     (project / "lakefile.lean").write_text("import Lake\npackage p\n")
-    manifest = project / "lake-manifest.json"
-    manifest.write_text(manifest.read_text().replace("vendor/nested", "Dep"))
-    dep = project / "Dep"
-    (project / "vendor" / "nested").rename(dep)
-    # These files remain workspace sources, but cannot be read as build inputs.
-    (dep / ".gitignore").write_text("*.lean\n")
-    if issue == "ignored import":
-        (dep / "Nested.lean").write_text("import Hidden\n")
+    (project / "vendor" / "nested" / "Bad\nName.lean").write_text("")
+    if issue == "oversize":
+        (project / "Big.lean").write_bytes(b"x" * (8 * 1024 * 1024 + 1))
+    elif issue == "path":
+        (project / "Bad\nName.lean").write_text("")
+    elif issue == "ignored import":
+        (project / "Main.lean").write_text("import Hidden\n")
         (project / "Hidden.lean").write_text("def hidden := 1\n")
         (project / ".leanwarpignore").write_text("Hidden.lean\n")
-    elif issue == "total bytes":
-        for name in ("One", "Two"):
-            (dep / f"{name}.lean").write_text("x" * (600 * 1024))
+        # No Git package, whose locked commit might supply the import.
+        manifest = {"version": "1.1.0", "name": "project", "packages": MANIFEST_PACKAGES[1:]}
+        (project / "lake-manifest.json").write_text(json.dumps(manifest))
+    elif issue == "secret":
+        (project / "inner").mkdir()
+        (project / "inner" / "lakefile.lean").write_text('"https://u:p@example.com/x"\n')
     else:
-        for index in range(256):
-            (dep / f"M{index}.lean").write_text("-- source\n")
-    with environment_api([]) as (_, cloud):
+        (project / "Linked.lean").symlink_to(project / "Main.lean")
+    with environment_api([]) as (service, cloud):
         report = check_project(project, cloud.versions())
-    assert report["compatible"] is False
-    assert ("imports Hidden" if issue == "ignored import" else "exceed the upload limit") in report[
-        "message"
-    ]
+        assert report["compatible"] is False
+        assert named in report["message"]
+        service.requests.clear()
+        with pytest.raises(ProjectError):
+            ProjectSession(cloud, project).connect()
+        sent = [r for r in service.requests if not r.url.path.endswith("/account")]
+        assert sent == []
 
 
 @pytest.mark.parametrize("delivered", [False, True])
@@ -1680,13 +1766,12 @@ def test_environment_directory_listing_keeps_existing_source_bytes_mutable(tmp_p
         session = ProjectSession(cloud, project)
         session.connect()
         session.submit("check", {"file": "Sources/Main.lean"})
-        assert service.sources["Sources/Main.lean"] == source.read_text()
         source.write_text("example : False := by sorry\n")
         session.submit("check", {"file": "Sources/Main.lean"})
         assert service.sources["Sources/Main.lean"] == source.read_text()
         (directory / "New.lean").write_text("def added := 1\n")
         service.requests.clear()
-        with pytest.raises(SessionError, match=r"disconnect.*connect"):
+        with pytest.raises(SessionError, match=r"Sources.*disconnect.*--new-base"):
             session.submit("check", {"file": "Sources/Main.lean"})
         assert service.requests == []
 
@@ -1726,7 +1811,7 @@ def test_committed_environment_file_keeps_its_build_bytes_until_reconnect(tmp_pa
         # working copy changes. Never overlay the dirty copy onto what the build read.
         helper.write_text("def selected := false\n")
         session.submit("check", {"file": "Main.lean"})
-        assert set(service.sources) == {"Main.lean"}
+        assert service.sources == {}
         # Commits that keep the build-read file's committed bytes keep the session.
         git("commit", "-q", "--allow-empty", "-m", "nothing")
         git("add", "Main.lean")
@@ -1748,7 +1833,7 @@ def test_committed_environment_file_keeps_its_build_bytes_until_reconnect(tmp_pa
             if kept:
                 session.submit("check", {"file": "Main.lean"})
                 continue
-            with pytest.raises(SessionError, match=r"disconnect.*connect"):
+            with pytest.raises(SessionError, match=r"Config\.lean.*disconnect.*--new-base"):
                 session.submit("check", {"file": "Main.lean"})
             assert service.requests == []
 

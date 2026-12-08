@@ -2,6 +2,216 @@
 
 Update an installed SDK with `leanwarp update`.
 
+## 0.2.15
+
+### Whole Lake projects
+
+- The first `leanwarp connect` in a Lake project uploads every `.lean` file of the
+  project once and builds it, as the project's **base**. A workspace then holds
+  only what differs from the base: edited, added and deleted files. A sync sends
+  only those, and a file that is back as the base has it is no longer a
+  difference. The limit of 256 files and 1 MiB is gone: a base holds up to 4,096
+  files and 128 MiB, 8 MiB each, and the differences up to 1,024 paths and 4 MiB.
+  Plain `.lean` files outside a Lake project have no base, and the same 1,024
+  paths and 4 MiB. Results of a Lake project name their base in `base_sha256`.
+- A Lake project connected with an earlier SDK must connect again: run
+  `leanwarp stop`, `leanwarp disconnect`, then `leanwarp connect`.
+- LeanWarp requires 0.2.15: older SDKs are refused new work with
+  `sdk_upgrade_required` (they can still read results, cancel, stop and delete).
+- `leanwarp connect` uses the base there is, or builds the first one; checks and
+  syncs never build one. `--new-base` builds a new base from the files as they
+  are, for every folder that uses it, `--base NAME` uses a separate one, such as
+  for a pull request's code, and `--no-build` builds nothing. MCP `connect` takes
+  `base`, `new_base` and `build`.
+- `connect --ephemeral` in a Lake project builds nothing and never replaces the
+  default base, unless `--base` names a separate base: in CI, connect once
+  yourself first.
+- Bases belong to your account and are found by the project's package name, so a
+  base may have been built from another project of the same name. `connect`
+  answers `base.missing` when `--no-build` or `--ephemeral` lets it use only a
+  base that does not exist, and says how to build one. It answers `base.changed`,
+  naming what differs, when the dependencies, the configuration or a file the
+  build read differ from the base: it builds nothing, names the base and the
+  project, and offers both ways on, each charged from prepaid credit:
+  `--base NAME` builds a separate base and leaves that one as it is, and
+  `--new-base` replaces it for every folder that uses it. Give your `--max-spend` if you set
+  one, and repeat every original `--library` flag. Either refusal also names the
+  base this folder last connected with, when that is another. `changes.too_large`
+  and `base.too_large` name the limit that was passed.
+- A `lakefile.toml` that differs from the one this folder connected with only in
+  comments or layout keeps the base. `connect` adds a `note` when the base has
+  files this folder does not.
+- `connect --workspace ID` attaches to the environment that workspace was made
+  in, even after another checkout built a new base under the same name. It builds
+  nothing and moves no base name, and it refuses a project whose configuration is
+  not that environment's.
+- A file whose path is no module LeanWarp can check, such as
+  `scripts/run-it.lean`, no longer stops a Lake project's upload. `check --all`
+  lists such files under `cannot_check` and counts them as `not_checked`. Plain
+  files outside a Lake project are still module paths.
+- In a Lake project, a draft check (`check --draft`, `check-files --draft`),
+  `inspect`, `try-tactics`, `holes` and `proof-states` may reuse an older build of
+  an imported file that reads another file as text (such as with
+  `include_str`); a strict check and `verify` never do. Files that Lean reads
+  while compiling are not uploaded, so a check that needs one fails with a
+  message saying so.
+- A project with both `lakefile.lean` and `lakefile.toml` uses `lakefile.lean`,
+  as Lake does, instead of failing its build.
+- A Lake project that locks neither Mathlib nor a package Mathlib uses gets no
+  Mathlib, so its workers start faster. Its environment is built once more, from
+  prepaid credit, on its next new connect; existing workspaces keep theirs.
+- Building a file's local imports may use the operation's whole time limit, not
+  300 seconds. When that time runs out, the worker keeps the modules it built for
+  a retry, unless the build cannot be stopped in time; then the next operation
+  starts on a new worker.
+
+### Connecting
+
+- `connect` starts the project's worker and returns without waiting for it, so
+  the first check is quicker and uses that worker. If the worker can't start,
+  `connect` still succeeds and the first operation starts one. An unused worker
+  stops after the idle timeout, and is billed until then. It is off in CI (when
+  `CI` is set to anything but empty, `0` or `false`, ignoring case and spaces);
+  to turn it off elsewhere, set `LEANWARP_EARLY_START=off`.
+- Before it builds anything, `connect` refuses a spending cap below the worker's
+  hold, naming both, and a `--library PACKAGE/TARGET` whose package the lock does
+  not name, or whose library its checked-out lakefile does not declare. Before it
+  creates a workspace or starts a worker, it refuses a project the first sync
+  would refuse (a file too large, a path that cannot upload, too many changes).
+- `leanwarp connect` reports a build's progress on stderr whether or not it runs
+  in a terminal, and repeats it every five minutes while the build stays in one
+  phase. Python's `connect(progress=...)` is called then too.
+- A failed environment build's error has the build's own code, such as
+  `build_interrupted`, instead of `local_error`, and is `retryable` when the
+  build's action is a retry. `connect --retry` (MCP `connect` with `retry`)
+  waits for a failed build's cleanup to finish, within the connect timeout, and
+  then retries it, instead of refusing while cleanup runs.
+- A build that LeanWarp interrupted is not charged: when LeanWarp restarted or
+  its storage failed, a step of the build failed to start, or the build stopped
+  before the project's own configuration or build began, what it was charged is credited back
+  automatically once its billing settles, up to $20 per build. Any other stop
+  while the project's own build runs is charged; contact LeanWarp to have one
+  reviewed.
+- A file that changes while a connect or sync reads the project is refused by
+  name, also a `.lean` file edited in place at the same size on a file system
+  whose timestamps step too coarsely to show the edit. Run the command again.
+- `disconnect` right after `stop` waits up to two minutes for the worker to
+  finish stopping, then says to wait if it has not.
+- `leanwarp doctor` no longer reports `compatible: "undecided"`: a file that
+  cannot be uploaded is `false`.
+- `leanwarp files` counts the Lean files inside ignored folders in
+  `ignored_lean_files`.
+- `.leanwarp/` holds a `.gitignore` of its own, so git leaves the folder out.
+
+### Checking
+
+- A strict `check --all` reuses a pass recorded in this folder for a file that,
+  with every project file it imports, is unchanged under the same check
+  identity: such a file is `ok` with `cached: true` and is not checked again, and
+  `cached` counts them. A file that could read another file while it is checked,
+  or imports one that could, is never recorded: its text names `include_str`,
+  file or process IO, `unsafe`, `#eval` or its kin, `initialize`, or its own
+  elaborators, macros or simprocs, even in a comment. A library's macro that
+  reads project files goes unseen. `--no-cache` checks every file again;
+  `verify` and `--draft` never use the record. The record is a local speed-up
+  that anyone who can write the folder can change, so a report holding a cached
+  pass says so in `note`. Gate CI on the whole project with
+  `check --all --no-cache`, and certify a proof of a fixed statement with
+  `verify`.
+- `check --all --file-timeout SECONDS` sets each file's time. A file that timed
+  out among a batch's other files is checked again on its own, once, after the
+  batches. When that check ends `ok`, `error`, `rejected` or `timeout`, the
+  file's row is that check's, with `rechecked: true`, and is `timeout` only if
+  the file timed out alone too; otherwise the batch's `timeout` stands.
+- Later batches of `check --all` reuse its first scan of the project's files:
+  each only checks every file's status, and reads again just a file whose status
+  changed or is too recent to trust. A file edited mid-run still stops the run.
+- A single `check` gives Lean 60 seconds of its own work on the file, as
+  `check-files` does by default, so a proof that never ends is a `timeout`. For a
+  longer limit, use `check-files FILE --file-timeout SECONDS`.
+- A `check-files` or `verify-batch` entry the operation's time limit cut off or
+  never reached is `not_checked`, not `timeout`, with `failure.kind`
+  `time_limit` and `retryable: true`, so the rule "retry the entries whose
+  `failure.retryable` is true" covers it, and `execution.stopped_by` is
+  `time_limit`. An entry a cancellation left `not_checked` has no `failure`.
+  Every cancelled operation that had started keeps the `execution` and `timing`
+  recorded before it stopped, not only a batch.
+- A file's or proof's `timeout` bounds Lean's own work. Waiting for a worker and
+  LeanWarp's independent re-check (its export, then the checker) count only
+  against the operation's time limit, and a re-check that limit stops is
+  `not_checked` with `failure.kind` `time_limit`. A source using `native_decide`
+  exports within its own `timeout`, and a proof with a `target` has all its
+  fixed-target work, re-check included, bounded by it (its waits only by the
+  operation's).
+- A source that Lean stops reading before its end (for example at `#exit`, or an
+  `import` after the header) no longer gets a verdict: its status is
+  `infrastructure_failure` with the failure kind `incomplete_reading`, since the
+  rest was never checked. It used to be `error`. It is not retryable: change the
+  source.
+- A fixed-target verification also counts as verified with the receipt policy
+  `fixed_target_kernel_check_v3`. `fixed_target_kernel_check_v2` still counts.
+- `holes` lists only placeholders that may still need a proof: one Lean filled,
+  such as a term `_`, is counted in `resolved_count` but not listed. `have2lemma`
+  extracts a `have` from a recursive theorem instead of refusing it with
+  `changes_dependencies`.
+- `simplify-proofs` and `repair-proofs` return the edits that pass when others
+  do not: a target whose edit was left out has `reason` and, when another
+  declaration decided it, `blocked_by`, and the rest of the file is returned.
+- A rewrite attempt's time limit covers only the theorem it changes:
+  `--tactic-timeout`, or the tactic's own budget, plus time for the rest of that
+  theorem. Each target of `simplify-proofs` and `repair-proofs` lists its
+  `attempts`, and an attempt that ran out of time says what ran out in
+  `timed_out`: `declaration`, `file` or `operation`. `operation_timed_out` says
+  that the operation's time ran out, for `sorry2lemma` and `have2lemma` too. A
+  rewrite whose time ran out before it found any target is `failed`, with no
+  verdict (exit `4`). `budget_too_small` is no longer returned.
+- A rewrite result too large to return leaves out skipped entries of `targets`
+  first: `targets_omitted` counts them, and `skipped` still counts all.
+- `proof-states --max-bytes` outside 4096 to 524288 is refused locally.
+
+### Results
+
+- A failed operation has `retryable`, beside its `error_code` and
+  `error_message`: true when LeanWarp, not the work, stopped it, such as
+  `runtime_unavailable` or `worker_start_timeout`, so submitting it again may
+  succeed. It is in the compact MCP result too.
+- A `check-files` or `verify-batch` entry that ran has `timing`: `wait_ms`,
+  `elaboration_ms` (with `imports_ms` inside it) and, for a strict entry,
+  `export_ms` and `checker_ms`, so a timeout shows which part used the time. Its
+  `elapsed_ms` is its whole run after the wait for a worker; a targeted entry's
+  includes its waits. An operation's `timing` also has `export_ms` and
+  `checker_ms` for a strict `check`, and its `elaboration_ms` is Lean's own work
+  only.
+- A `worker_start_timeout` keeps how far the start got in `timing`: `port_ms`
+  once the worker first answered, and its `isolation_ms` and `library_ms` once
+  it reported them. Without `port_ms`, it was still unpacking its libraries.
+- `resources` reports a usage-based worker's reserved memory as a range: it is
+  sized to your project's libraries, from `memory_request_mib` up to
+  `maximum_memory_request_mib`, and the starting rate is the smallest
+  reservation's.
+
+### Agents and MCP
+
+- The installed skill follows the installed release. After an upgrade by any
+  means, such as `uv tool upgrade leanwarp` or `pip install -U leanwarp`, the
+  next `connect` (command or MCP tool) refreshes the skill files
+  `leanwarp setup` installed, as `setup --refresh` does, and leaves any you have
+  changed.
+- `leanwarp setup` installs the skill for Cursor, in `~/.cursor/skills`, and sets
+  up Antigravity: the skill in `~/.gemini/config/skills` and the MCP server in
+  `~/.gemini/config/mcp_config.json`, when `~/.gemini/config` exists.
+- The MCP server logs only warnings to stderr, not every HTTP request.
+- The guide says to give each agent its own folder and not to run Lean locally
+  while LeanWarp is connected; that one operation runs at a time in a project (a
+  second is refused with `operation_running`); that `try-tactics` works only at a
+  `sorry` or `?_`; and that `verify` can't check a statement over the project's
+  own definitions. It says what to do about `operation_running`,
+  `worker_start_timeout` and `build_interrupted`, gives each operation's default
+  time limit (120 seconds for most; 600 for `suggest`, `simplify-proofs`,
+  `repair-proofs`, `check-files` and `verify-batch`; 330 for `verify`), says
+  that the spending cap counts the worker's hold, and documents `inspect`'s
+  `status: metadata_only`.
+
 ## 0.2.14
 
 - `leanwarp connect` sends several of the files the environment is built from at

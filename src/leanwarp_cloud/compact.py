@@ -24,8 +24,10 @@ VERDICT_FIELDS = (
     "kind",
     "state",
     "revision",
+    "base_sha256",
     "error_code",
     "error_message",
+    "retryable",
 )
 # Successively tighter (characters per text, entries per list) until it fits.
 _LIMITS = ((2000, 20), (600, 8), (200, 3))
@@ -88,9 +90,14 @@ def _size(value: Any) -> int:
 
 
 def _rank(entry: Any) -> int:
-    """Lower first: errors, trials that closed the goal, entries that failed or are unfinished."""
+    """Lower first: errors, trials that closed the goal, entries that failed or are unfinished.
+
+    An attempt that ran out of time comes before one that failed: more time may help it.
+    """
     if not isinstance(entry, Mapping):
         return 1
+    if "timed_out" in entry:
+        return -1
     if "severity" in entry:
         return 0 if entry["severity"] == "error" else 1
     if "outcome" in entry:

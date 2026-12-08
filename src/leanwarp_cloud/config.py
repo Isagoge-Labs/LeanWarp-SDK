@@ -61,6 +61,21 @@ def feedback_enabled() -> bool:
     return os.environ.get("LEANWARP_FEEDBACK", "").strip().lower() != "off"
 
 
+#: Whether connecting starts the project's worker when ``LEANWARP_EARLY_START`` is unset.
+EARLY_START_DEFAULT = "on"
+
+
+def early_start_enabled() -> bool:
+    """Whether connecting also starts the project's worker.
+
+    Never in CI (``CI`` set); elsewhere ``LEANWARP_EARLY_START`` (``on`` or ``off``) decides.
+    """
+    if os.environ.get("CI", "").strip().lower() not in {"", "0", "false"}:
+        return False
+    chosen = os.environ.get("LEANWARP_EARLY_START", "").strip().lower()
+    return (chosen if chosen in {"on", "off"} else EARLY_START_DEFAULT) == "on"
+
+
 def signed_in() -> bool:
     """Whether a key is configured, valid or not; load_client reports any problem."""
     return "LEANWARP_API_KEY" in os.environ or credentials_path().exists()

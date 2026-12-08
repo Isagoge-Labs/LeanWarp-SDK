@@ -149,15 +149,19 @@ def test_pooled_connection_uses_new_request_deadline(monkeypatch):
 @pytest.mark.parametrize(
     ("origin", "bypass", "direct"),
     [
-        ("http://localhost:7777", "localhost:7777", True),
-        ("http://localhost:8888", "localhost:7777", False),
+        ("http://bypass.example:7777", "bypass.example:7777", True),
+        ("http://bypass.example:8888", "bypass.example:7777", False),
+        # This machine's own service never goes through a proxy.
+        ("http://localhost:8011", "", True),
+        ("http://127.0.0.1:8011", "other.example", True),
+        ("http://[::1]:8011", "", True),
         ("https://api.example", "https://api.example", True),
         ("https://api.example", "http://api.example", False),
         ("https://api.example", "example", True),
         ("https://example", ".example", False),
         ("https://api.example", ".example", True),
-        ("http://127.0.0.1", "127.0.0.1", True),
-        ("http://[::1]", "::1", True),
+        ("http://10.0.0.1", "10.0.0.1", True),
+        ("http://[fd00::1]", "fd00::1", True),
         ("https://api.example", "*", True),
         ("https://api.example", "all://*", True),
         ("https://api.example", "https://*", True),

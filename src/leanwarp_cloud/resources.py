@@ -25,6 +25,7 @@ def published_worker_resources(catalog: Mapping[str, Any]) -> dict[str, Any]:
             "cpu_request_cores",
             "cpu_limit_cores",
             "memory_request_mib",
+            "maximum_memory_request_mib",
             "memory_limit_mib",
             "customer_cpu_cores",
             "customer_memory_mib",

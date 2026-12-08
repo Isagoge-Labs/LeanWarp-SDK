@@ -16,7 +16,7 @@ You can check whether a project will run on LeanWarp before you sign up: run
 `leanwarp doctor` in the project's folder. Without a key, it compares your
 project with the environments LeanWarp offers. It uploads nothing.
 
-New connections require LeanWarp SDK 0.2.14 or later. Check your installed version with `leanwarp --version`, and run `leanwarp update` if it is older.
+New connections require LeanWarp SDK 0.2.15 or later. Check your installed version with `leanwarp --version`, and run `leanwarp update` if it is older.
 
 ## 1. Sign in
 
@@ -39,7 +39,8 @@ Commands that run Lean use prepaid credit, which you add in the dashboard.
 
 LeanWarp uploads only your `.lean` files to a workspace. It runs them in your
 project's own **environment**, built once from what a local `lake build` reads:
-`lean-toolchain`, the lakefile, `lake-manifest.json` and any path dependencies.
+`lean-toolchain`, the lakefile, `lake-manifest.json`, any path dependencies and the
+project's own `.lean` files.
 A path dependency sends its files except what its own `.gitignore` and
 `.leanwarpignore` leave out, build outputs, version control and credential
 files; `leanwarp files --dependencies` lists them. LeanWarp fetches pinned Git
@@ -64,8 +65,9 @@ From that folder run:
 leanwarp connect
 ```
 
-Plain Lean files use a ready environment with Mathlib. Connecting them is free;
-the first proof operation starts a worker and uses prepaid credit. If your files
+Plain Lean files use a ready environment with Mathlib. Connecting them
+builds nothing. It starts a worker, so the first check is quicker. A worker uses
+prepaid credit while it runs, and stops when left unused. If your files
 need only core Lean (`Init`, `Std` and `Lean`), `leanwarp connect --no-mathlib`
 connects them without Mathlib instead, and the worker starts faster. LeanWarp
 does not read this choice from your imports: in such a workspace, `import
@@ -75,12 +77,13 @@ run `leanwarp stop`, `leanwarp disconnect` and `leanwarp connect` again.
 **Using your own Lake project?** Run LeanWarp from its main folder, where its
 lakefile is, and give file paths from there, such as `sub/A.lean`. If a session is
 open in a folder inside the project, run `leanwarp stop` there, then
-`leanwarp connect` from the main folder. Run `leanwarp doctor` to check
-the toolchain. Where project builds are available, `leanwarp connect` uses
-prepaid credit to build a new environment and reuses a matching ready one for
-free. A workspace spending cap applies to workspace operations; the environment
-build is billed separately. If the service returns `project_builds_unavailable`,
-you can still try the plain-file example above. `--no-mathlib` is refused on a
+`leanwarp connect` from the main folder. A Lake project connected with an SDK
+before 0.2.15 must connect again: run `leanwarp stop`, `leanwarp disconnect`,
+then `leanwarp connect`. Run `leanwarp doctor` to check
+the toolchain. `leanwarp connect` uses prepaid credit to build the project's
+environment and base, and reuses a matching ready one for free. A workspace
+spending cap applies to workspace operations; the build is billed separately.
+`--no-mathlib` is refused on a
 Lake project, whose libraries are the ones its `lake-manifest.json` locks; for
 some libraries but not Mathlib, make a Lake project that requires only those.
 
@@ -93,12 +96,52 @@ by content. If a build fails, fix the reported problem and run
 
 Each dependency's default libraries are built. To use a module from another of
 its libraries, name that library when connecting, such as
-`leanwarp connect --library mathlib/Archive` (repeatable). Other libraries make
-another environment: run `leanwarp stop`, `leanwarp disconnect` and connect again.
+`leanwarp connect --library mathlib/Archive` (repeatable). Other libraries change
+the base: run `leanwarp stop` and `leanwarp disconnect`, then connect with the
+`--library` options you need and `--new-base`.
 
-Add `.leanwarp/` to `.gitignore`. It holds this project's connection.
+`.leanwarp/` holds this project's connection. It has a `.gitignore` of its own, so
+git leaves it out.
 
-A workspace source sync accepts at most 256 `.lean` files and 1 MiB in total.
+The first connect also uploads every `.lean` file of a Lake project and builds it.
+That is the project's **base**, and it never changes. The workspace holds only what
+differs from it, so a sync sends only the files you edit, add or delete, on any Git
+branch. A module that does not compile is left unbuilt: the connect reports how many
+were built (`project`).
+
+| Command | Base |
+| --- | --- |
+| `leanwarp connect` | Uses the project's base, or builds the first one. |
+| `leanwarp connect --new-base` | Builds a new one from the files as they are, for every folder that uses it. Open workspaces keep theirs. |
+| `leanwarp connect --base NAME` | Uses the separate base of that name, or builds it from the files as they are if there is none, such as for a pull request's code. The default one is untouched. |
+| `leanwarp connect --no-build` | Uses the base there is, and builds nothing. |
+
+Bases belong to your account and are found by the project's package name, so a
+base may have been built from another project of the same name. If a dependency,
+the configuration or a file the build read differs from the base, `connect` stops
+with `base.changed`, names what differs and builds nothing. Run `leanwarp stop` and
+`leanwarp disconnect` if connected, then choose; either way is charged from prepaid
+credit. `leanwarp connect --base NAME` builds a separate base and leaves the other as
+it is. `leanwarp connect --new-base`, with `--base NAME` for a base other than
+`default`, replaces that base for every folder that uses it, another project's of
+the same name included. Give your `--max-spend` if you set one, and repeat every
+`--library PACKAGE/TARGET` from the original connect. A connect without `--base`
+always means `default`. End an `--ephemeral` workspace with `leanwarp stop --delete`
+instead: it is never moved to another base. Checks and syncs never
+build a base.
+
+A base holds at most 4,096 `.lean` files and 128 MiB, 8 MiB each. The differences are
+at most 1,024 paths and 4 MiB; plain files, which have no base, have the same limit.
+If too many files differ, build a new base. For more, email contact@isagoge.in.
+
+In a Lake project, a draft check (`check --draft`, `check-files --draft`), `inspect`,
+`try-tactics`, `holes` and `proof-states` may
+reuse an older build of an imported file that reads another file as text (such as
+with `include_str`). A strict check, `verify` and every other operation never do.
+
+Files that Lean reads while compiling, such as with `include_str`, are not
+uploaded, so a check that needs one fails with a message saying so.
+
 The Lean options your `lakefile` sets, such as `maxSynthPendingDepth`, apply to
 every check and verification, as Lake would apply them. Options that could weaken
 checking, such as `debug.*` and `warn.sorry`, are not applied: `leanwarp status`
@@ -109,7 +152,8 @@ must write its options as literal lists, or earlier `Array LeanOption` definitio
 for the SDK to read them from your local file. If LeanWarp cannot read every option the lakefile sets, including a
 `-D` argument in `moreLeanArgs`, it applies none and lists `leanOptions` there.
 
-`leanwarp files` lists workspace source files for sync. Environment inputs are sent separately. Files listed in `.gitignore` are left
+`leanwarp files` lists the files the next command would upload: before a Lake project's
+first connect, all of them; after it, those that differ from its base. Environment inputs are sent separately. Files listed in `.gitignore` are left
 out. To leave out more, such as an archive folder, list it in
 `.leanwarpignore` in the project's root, using the same syntax as `.gitignore`
 (`archive/`).
@@ -133,9 +177,8 @@ leanwarp verify LeanWarpExample.lean \
   --declaration add_zero_example --target '∀ n : Nat, n + 0 = n'
 ```
 
-The first command starts a server, called a worker, so it takes a little
-longer. Later commands reuse it. Each command uploads the files you changed,
-waits up to 30 seconds and prints the result. A shortened example:
+The first check may wait for the worker to finish starting. Later checks reuse it. Each
+command uploads the files you changed, waits up to 30 seconds and prints the result. A shortened example:
 
 ```json
 {
@@ -149,7 +192,7 @@ waits up to 30 seconds and prints the result. A shortened example:
       "file": "LeanWarpExample.lean",
       "status": "ok",
       "receipt": {
-        "policy": "fixed_target_kernel_check_v2",
+        "policy": "fixed_target_kernel_check_v3",
         "candidate_declaration": "add_zero_example"
       }
     }
@@ -165,13 +208,14 @@ How to read it:
   `false` when it wasn't. Lean's messages are in `result.result`.
 - `decided` is `false` when there was no verdict: the check timed out
   (`timeout`), LeanWarp could not complete it (`infrastructure_failure`) or it
-  was not checked (`not_checked`). The exit code is then `4`: run it again rather
-  than changing the proof. A wrong proof is `decided: true` with exit code `1`.
+  was not checked (`not_checked`). The exit code is then `4`: run it again when
+  `failure.retryable` is true, rather than changing the proof. A wrong proof is
+  `decided: true` with exit code `1`.
 - If the command takes longer than the wait, `success` is `null` and the exit
   code is `3`. Run `leanwarp wait` to get the result. Don't run the command
   again.
-- `execution` says what LeanWarp reused. Here, `"worker": "warm"` means the
-  worker the check started was still running, with Lean loaded.
+- `execution` says what LeanWarp reused. Here, `"worker": "warm"` means a worker
+  that was already running, with Lean loaded, ran the check.
 - `timing` says where the time went.
 
 While you edit, use `leanwarp check --draft LeanWarpExample.lean`. The worker
@@ -230,20 +274,22 @@ items = [
     },
 ]
 with load_client() as client:
+    # The ready Mathlib environment. Save its ID and pass the same one to resume.
     environment_id = client.toolchain_environment()["environment_id"]
     summary = client.verify_many(
         items, output="verdicts.jsonl", environment_id=environment_id, workspaces=4
     )
 ```
 
-If the run stops, run it again with the same `output`: written items are
-skipped, and a chunk that was running is read back rather than run and charged
-again. A resumed run must give each item the same proof and target, and the same
-`strict`, `timeout` and `timeout_seconds`; if any differ, it stops before sending
-anything, so write changed items to a new `output`. An output is verified in one
-environment: once its first proof chunk is journaled or a verdict written, a
-resumed run with another `environment_id`, or with workspaces in another, is
-refused. One run at a time uses an output; a second one started
+If the run stops, run it again with the same `output` and `environment_id`:
+written items are skipped, and a chunk that was running is read back where it can
+be, never charged again; one that cannot be is run, and charged, again only with
+`rerun_lost=True`. A resumed run must give each item the same proof and target,
+and the same `strict`, `timeout` and `timeout_seconds`; if any differ, it stops
+before sending anything, so write changed items to a new `output`. An output is
+verified in one environment: once its first proof chunk is journaled or a verdict
+written, a resumed run with another `environment_id`, or with workspaces in
+another, is refused. One run at a time uses an output; a second one started
 meanwhile is refused at once. Each line keeps the item's `id`, `passed`,
 `decided`, `environment_id`, the `target_sha256` of the statement it was checked
 against and the `input_sha256` of its proof, target and settings. `decided` is
@@ -269,9 +315,17 @@ command starts a new worker.
 
 Three commands check every file in a fresh checkout and leave nothing behind:
 
-- `leanwarp connect --ephemeral` creates a workspace for this run alone.
-- `leanwarp check --all` checks every file that uploads, strictly, in as many
-  batches of 64 as it needs, and prints one result. It waits until the last
+- `leanwarp connect --ephemeral` creates a workspace for this run alone. It builds
+  nothing: run `leanwarp connect` yourself first and, when it answers `base.changed`,
+  choose `--base NAME` or `--new-base` as above, repeating every original `--library`
+  flag. To let a run build a base of its own, such as for a
+  pull request that changes dependencies, name one: `--ephemeral --base NAME`.
+- `leanwarp check --all --no-cache` checks every file of the project, strictly, in
+  as many batches of 64 as it needs, and prints one result. `--no-cache` keeps a
+  pass recorded in `.leanwarp/check-cache.json`, a local speed-up that anyone who
+  can write the checkout can change, from standing in for a check. A file whose path is no module
+  LeanWarp can check is `not_checked` (`cannot_check` lists it): leave it out in
+  `.leanwarpignore`. It waits until the last
   batch finishes; its exit code is `0` if every file passed, `1` if any failed,
   `4` if a file was left without a verdict (timed out or not completed), and `3`
   if the work outlived the wait.
@@ -294,7 +348,7 @@ jobs:
       - uses: astral-sh/setup-uv@v6
       - run: uv tool install leanwarp
       - run: leanwarp connect --ephemeral --max-spend 1
-      - run: leanwarp check --all
+      - run: leanwarp check --all --no-cache
       - if: always()
         run: leanwarp stop --delete
 ```
@@ -302,8 +356,9 @@ jobs:
 Any other operation takes `--block` to wait until it finishes in the same way,
 for example `leanwarp verify Main.lean --declaration NAME --target '…' --block`,
 and so does `leanwarp wait --block`. A blocking wait ends at the operation's
-`--execution-timeout` (600 seconds unless you set one) plus five minutes to start
-a worker.
+`--execution-timeout`, or 600 seconds if you set none, plus five minutes to start
+a worker. The operation's own limit without `--execution-timeout` is shorter for
+most commands: 120 seconds for `check`, for example (see the reference).
 
 Next: [set up an agent](agents.md), or read the
 [reference](../src/leanwarp_cloud/skills/leanwarp/references/usage.md) for every

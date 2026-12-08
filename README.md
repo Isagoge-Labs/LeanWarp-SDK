@@ -44,7 +44,8 @@ the hypothesis `h : True`. A `goal_status` of `no_goals` means the selected
 tactic state has no remaining goals. With `omitted`, the goals did not fit
 and `context_omitted.goal_contexts` gives their count.
 
-A per-tactic timeout above 60,000 ms is capped at 60,000 ms.
+From Python or the HTTP API, a per-tactic `timeout_ms` (default 30,000) above
+60,000 ms is capped at 60,000 ms.
 Tactic trials default to 30 seconds plus the sum of those tactic
 budgets and 100 ms, rounded up and bounded to 120–600 seconds. An explicit
 operation limit shorter than the sum scales down the per-tactic budgets.
@@ -58,7 +59,7 @@ repair or simplification edits complete, with no axiom beyond Lean's own.
 
 ## Install in two steps
 
-New connections require LeanWarp SDK 0.2.14 or later.
+New connections require LeanWarp SDK 0.2.15 or later.
 
 **1. Install.** In a terminal, with [uv](https://docs.astral.sh/uv/getting-started/installation/):
 
@@ -68,9 +69,9 @@ uv tool install leanwarp && leanwarp setup
 
 This installs the `leanwarp` command and its MCP server from
 [PyPI](https://pypi.org/project/leanwarp/). `leanwarp setup` adds the LeanWarp
-skill and MCP server to Claude Code, Codex and Cursor where they are installed,
-and the skill to `~/.agents/skills` if that folder exists; `leanwarp setup
---remove` takes them out again. It runs on Linux, macOS and WSL, with Python
+skill and MCP server to Claude Code, Codex, Cursor and Antigravity where they are
+installed, and the skill to `~/.agents/skills` if that folder exists; `leanwarp
+setup --remove` takes them out again. It runs on Linux, macOS and WSL, with Python
 3.10 to 3.14. You don't need Lean installed: LeanWarp runs Lean and Mathlib for
 you.
 
@@ -96,16 +97,15 @@ It opens the dashboard to create an API key; paste the key at the hidden prompt.
 Never paste it into an agent conversation. Then restart your agent.
 
 When a new release is out, results include `update_available`; run
-`leanwarp update` to upgrade and refresh the installed skills. If your MCP server runs
-0.2.12 or earlier, restart the client once after updating. From 0.2.13, a server
+`leanwarp update` to upgrade and refresh the installed skills. An MCP server
 launched with the installed `leanwarp` command picks up compatible updates between
 calls. A separate `uvx` installation has its own version.
 
 ## Quick start
 
 Save [LeanWarpExample.lean](https://github.com/Isagoge-Labs/LeanWarp-SDK/blob/main/examples/lean-4.35/LeanWarpExample.lean) by itself in a
-folder outside any Lake project and run these commands there. Plain files connect
-for free. Checking them uses prepaid credit.
+folder outside any Lake project and run these commands there. Plain files build
+nothing. Checking them, and the worker `connect` starts, use prepaid credit.
 
 ```sh
 leanwarp doctor              # which environment this project runs on
@@ -127,12 +127,16 @@ Every command prints one JSON object. Results start with `success`: `true` when
 the check passed or the proof was verified, `false` when it did not, and `null`
 while the work is still running, in which case run `leanwarp wait`. `decided` is
 `false` when there was no verdict (a timeout, or a check LeanWarp could not
-complete): retry it rather than changing the proof. The exit code says the same
-thing: `0` passed, `1` did not pass, `2` the command failed, `3` still running,
-`4` no verdict. For `connect`, exit `3` means only its wait ended: run `connect`
-again, not `wait`.
+complete): retry it when `failure.retryable` is true, rather than changing the
+proof. The exception is the failure kind `incomplete_reading`: Lean stopped
+reading the source before its end (for example at `#exit`, or an `import` after
+the header), so the rest was never checked; not retryable: change the source.
+The exit code says the same thing: `0` passed, `1` did not pass, `2` the command
+failed, `3` still running, `4` no verdict. For `connect`, exit `3` means only its
+wait ended: run `connect` again, not `wait`.
 
-In CI, `leanwarp connect --ephemeral`, `leanwarp check --all` and, always last,
+In CI, `leanwarp connect --ephemeral`, which uses the base you already built,
+`leanwarp check --all --no-cache` and, always last,
 `leanwarp stop --delete` check every file and leave nothing behind; see the
 [GitHub Actions recipe](https://isagoge.in/leanwarp/docs/getting-started#6-check-a-project-in-ci).
 
@@ -169,7 +173,8 @@ against. You don't pick one from a list: your project defines it.
   file paths from there, such as `sub/A.lean`. If a session is open in a folder
   inside the project, run `leanwarp stop` there, then `leanwarp connect` from the
   main folder.
-  Lake never runs on your machine. A path dependency sends its files except
+  Lake never runs on your machine. The project's own files are built too, as its
+  [base](#the-base-of-a-lake-project). A path dependency sends its files except
   what its own `.gitignore` and `.leanwarpignore` leave out, build outputs,
   version control and credential files; `leanwarp files --dependencies` lists
   them. Its libraries are the ones its lockfile pins, so `--no-mathlib` is
@@ -193,7 +198,56 @@ with or without `--no-mathlib`; results from one environment are not reused in
 the other.
 
 Only your `.lean` files are uploaded to the workspace. `leanwarp files` lists
-them; patterns in `.gitignore` and `.leanwarpignore` leave files out.
+what the next command would upload; patterns in `.gitignore` and
+`.leanwarpignore` leave files out.
+
+### The base of a Lake project
+
+The first `leanwarp connect` uploads every `.lean` file of a Lake project once and
+builds it. That is the project's **base**; it never changes. A workspace holds only
+what differs from it, so you can edit, add, rename and delete files, or switch Git
+branches, and only the differences are sent.
+
+- `leanwarp connect` uses the base there is, or builds the first one. Checks and
+  syncs never build one.
+- `leanwarp connect --new-base` builds a new one from the files as they are, for
+  every folder that uses that base. Run it when you are asked to, or when many files
+  differ. Workspaces that are open keep the base they have.
+- `leanwarp connect --base NAME` uses a separate base, such as for a pull request's
+  code. It never changes the default one.
+- `leanwarp connect --no-build` builds nothing. `--ephemeral`, for CI, implies it
+  unless `--base` names a separate base.
+
+Bases belong to your account and are found by the project's package name, so a
+base may have been built from another project of the same name. If a dependency,
+the configuration or a file the build read differs from the base, `connect` stops
+with `base.changed`, names what differs and builds nothing: the base is another
+folder's of that name, or this project's from before the change. Run `leanwarp stop`
+and `leanwarp disconnect` if connected, then choose; either way is charged from
+prepaid credit:
+
+- `leanwarp connect --base NAME` builds a separate base and leaves the other as it
+  is.
+- `leanwarp connect --new-base`, with `--base NAME` for a base other than `default`,
+  replaces that base for every folder that uses it, another project's of the same
+  name included.
+
+Give your `--max-spend` if you set one, and repeat every `--library PACKAGE/TARGET`
+from the original connect. A connect without `--base` always means `default`; a
+refusal names the base this folder last connected with when that is another. End
+an `--ephemeral` workspace with `leanwarp stop --delete` instead: it is never moved
+to another base.
+
+A base holds up to 4,096 `.lean` files and 128 MiB, 8 MiB each. The differences are
+limited to 1,024 paths and 4 MiB. For more, email contact@isagoge.in.
+
+In a Lake project, a draft check (`check --draft`, `check-files --draft`), `inspect`,
+`try-tactics`, `holes` and `proof-states` may
+reuse an older build of an imported file that reads another file as text (such as
+with `include_str`). A strict check, `verify` and every other operation never do.
+
+Files that Lean reads while compiling, such as with `include_str`, are not
+uploaded, so a check that needs one fails with a message saying so.
 
 ### What a build reads
 
@@ -238,8 +292,9 @@ package and the `--library` to add.
 
 ### Lean versions
 
-LeanWarp serves the Lean 4 stable versions and release candidates from 4.26.0
-that `leanwarp versions` lists, and adds new versions once they pass its checks. A Lake
+LeanWarp serves the Lean 4 stable versions and release candidates from
+v4.26.0-rc1 that `leanwarp versions` lists, no nightlies, and adds new versions
+once they pass its checks. A Lake
 project's `lean-toolchain` must name one; `connect` refuses any other with
 `unsupported_toolchain` before anything is built or charged. `leanwarp doctor`
 shows whether your project's toolchain is supported. The ready-built Mathlib
@@ -295,8 +350,9 @@ You pay from prepaid credit, billed by the second while a worker runs. Run
 `leanwarp resources` to see the published worker's starting minute price, whether
 charges depend on usage, startup credit hold and idle timeout. LeanWarp selects
 the worker. Use `leanwarp connect --max-spend 2` to create a workspace with a $2
-cap, or edit an existing cap in the dashboard. A first-time Lake
-project build uses prepaid credit separately from this cap. Reusing a ready environment is free. Reconnecting without a cap keeps
+cap, or edit an existing cap in the dashboard. Building a Lake project's
+environment and base uses prepaid credit separately from this cap. Reusing a ready
+environment or base is free. Reconnecting without a cap keeps
 the saved cap.
 
 When the worker uses usage billing, CPU and RAM charges increase independently
@@ -305,14 +361,16 @@ worker runs, including idle time.
 Otherwise, the listed minute rate applies for the time the worker runs. Existing
 workspaces keep their saved billing terms.
 
-A worker starts with your first operation and stays warm between calls. Run
-`leanwarp stop` when finished; closing the SDK client or your terminal does not
-stop it. Unused held credit is released once shutdown and final usage are confirmed.
-Stopping keeps your uploaded files and
-completed results; the next operation reconstructs the worker. Set a spending cap
-for each workspace in the [dashboard](https://isagoge.in/dashboard).
+Connecting starts your project's worker, except in CI or with
+`LEANWARP_EARLY_START=off`. Shared checks use that worker. A verification that
+needs a worker of its own stops the unused one first. A shared worker stays warm
+between calls and stops when left unused. Run `leanwarp stop` when finished;
+closing the SDK client or your terminal does not stop it. Unused held credit is
+released once shutdown and final usage are confirmed. Stopping keeps your uploaded
+files and completed results; the next operation reconstructs the worker. Set a
+spending cap for each workspace in the [dashboard](https://isagoge.in/dashboard).
 
-LeanWarp is in beta. For more capacity, larger workers, higher limits or a custom
+LeanWarp is in beta. For larger workers, higher limits or a custom
 setup for your team, email contact@isagoge.in or tell us with `leanwarp feedback`.
 
 ## Concepts
@@ -320,8 +378,8 @@ setup for your team, email contact@isagoge.in or tell us with `leanwarp feedback
 | Term | Meaning |
 | --- | --- |
 | Environment | The Lean toolchain and libraries a workspace uses. Plain Lean files use a ready environment with Mathlib, or core Lean alone with `--no-mathlib`. |
-| Workspace | Your project's files on LeanWarp. One per project; creating it starts no compute. |
-| Worker | The machine that runs Lean for a workspace. It starts on demand and stays warm. |
+| Workspace | Your project's files on LeanWarp. One per project. |
+| Worker | The machine that runs Lean for a workspace. It starts when you connect or run an operation, and stays warm. |
 | Operation | One request, such as a check or a verification, and its result. |
 | Revision | A numbered version of the workspace's files. Each result names the one it checked. |
 | Receipt | The part of a verification result that records exactly what was checked. |

@@ -49,8 +49,8 @@ class Claude:
 
 @pytest.fixture
 def machine(tmp_path: Path):
-    for folder in (".claude", ".codex", ".cursor", ".agents"):
-        (tmp_path / folder).mkdir()
+    for folder in (".claude", ".codex", ".cursor", ".gemini/config", ".agents"):
+        (tmp_path / folder).mkdir(parents=True)
     (tmp_path / ".codex" / "config.toml").write_text(CODEX_BEFORE)
     (tmp_path / ".cursor" / "mcp.json").write_text(json.dumps(CURSOR_BEFORE))
     (tmp_path / ".claude.json").write_text(json.dumps({"mcpServers": {}, "theme": "light"}))

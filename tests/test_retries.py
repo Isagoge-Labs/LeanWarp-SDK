@@ -509,7 +509,6 @@ def test_a_malformed_sunset_is_ignored(no_sunset_seen, value):
 
 def _calls():
     from leanwarp_cloud.amounts import usd_spending_cap
-    from leanwarp_cloud.project import plan_upload
 
     cloud = LeanWarpCloud("secret", base_url=BASE, transport=httpx.MockTransport(pytest.fail))
     return [
@@ -527,7 +526,7 @@ def _calls():
         lambda: cloud.submit("w", "check", expected_revision=1, payload={}, timeout_seconds=0),
         lambda: cloud.submit("w", "check", expected_revision=1, payload={"x": float("nan")}),
         lambda: usd_spending_cap("lots"),
-        lambda: plan_upload(".", max_file_bytes=0),
+        lambda: cloud.connect_environment(".", base="a/b"),
     ]
 
 

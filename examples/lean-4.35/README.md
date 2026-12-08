@@ -1,8 +1,8 @@
 # Lean 4.35 example
 
 This Lake project pins Lean 4.35 and Mathlib. Run `leanwarp versions` to see
-the hosted toolchains. A first-time environment build uses prepaid credit when
-project builds are available. To try the example without a build, copy only
+the hosted toolchains. The first `leanwarp connect` builds the project's
+environment and base, which uses prepaid credit. To try the example without a build, copy only
 `LeanWarpExample.lean` into a new folder outside any Lake project. From your
 chosen folder, after `leanwarp auth login`:
 

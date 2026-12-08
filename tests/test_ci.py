@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
 import pytest
 from leanwarp_cloud import LeanWarpCloud, ProjectSession, SessionError, UsageError, cli
 from leanwarp_cloud import session as session_module
+from leanwarp_cloud import sources as sources_module
+from leanwarp_cloud.errors import ProjectError
 
 from .test_session import Service
 
@@ -133,6 +137,7 @@ def test_wait_block_waits_for_the_latest_operation(project, capsys):
         ("check",),
         ("check", "Main.lean", "--all"),
         ("check", "--all", "--wait", "5"),
+        ("check", "Main.lean", "--file-timeout", "90"),
     ],
 )
 def test_contradictory_waits_are_refused_before_anything_is_sent(project, capsys, arguments):
@@ -174,13 +179,104 @@ def test_check_all_splits_the_project_into_batches_and_combines_them(project, ca
     assert all("result" not in operation for operation in report["operations"])
 
 
+@pytest.mark.parametrize("edit", [None, "between", "during"])
+def test_check_all_reads_the_project_once_and_stops_on_an_edit(project, capsys, monkeypatch, edit):
+    root, service = project
+    many_files(root, 130)
+    run(root, capsys, "connect")
+    # Every file is older than a timestamp can trail a write: its status is enough.
+    monkeypatch.setattr(sources_module, "_TIMESTAMP_STEP_NS", 0)
+    reads: list[str] = []
+    read = sources_module._read
+
+    def counted(relative: str, *rest: Any) -> Any:
+        reads.append(relative)
+        return read(relative, *rest)
+
+    monkeypatch.setattr(sources_module, "_read", counted)
+    answer = service.result_for
+
+    def edited_after_the_first(body: dict[str, Any]) -> dict[str, Any]:
+        if edit == "between" and service.batches == 0:
+            (root / "F007.lean").write_text("theorem t7 : True := by trivial\n")
+        return answer(body)
+
+    service.result_for = edited_after_the_first
+    statuses = sources_module._statuses
+    edited: list[str] = []
+
+    def edited_once_looked_at(*args: Any) -> Any:
+        # Before the second batch, just after a pass looks at a file of that batch.
+        for item in statuses(*args):
+            yield item
+            if (edit, service.batches, item[0], edited) == ("during", 1, "F064.lean", []):
+                edited.append(item[0])
+                (root / "F064.lean").write_text("theorem t64 : True := by trivial\n")
+
+    monkeypatch.setattr(sources_module, "_statuses", edited_once_looked_at)
+    code, report = run(root, capsys, "check", "--all")
+    if edit is None:
+        # One scan for three batches: the later ones only look at each file's status.
+        assert code == 0 and report["passed"] == 130 and len(reads) == 130
+    else:
+        # Only the changed file is read again, and the rest of the run stops.
+        changed = "F007.lean" if edit == "between" else "F064.lean"
+        assert (report["passed"], report["not_checked"]) == (64, 66)
+        assert len(reads) > 130 and set(reads[130:]) == {changed}
+
+
+def test_check_all_reads_a_just_written_file_again_only_until_it_is_settled(
+    project, capsys, monkeypatch
+):
+    root, service = project
+    many_files(root, 130)
+    run(root, capsys, "connect")
+    # A clock that starts as the first file was written, however long the rest took,
+    # and at each batch is a minute past the last: the first rescans read them again,
+    # as their timestamps could hide a write, and find them the same.
+    written = [
+        max(status.st_mtime_ns, status.st_ctime_ns)
+        for status in (path.stat() for path in root.glob("*.lean"))
+    ]
+    clock = [min(written)]
+    monkeypatch.setattr(sources_module, "time", SimpleNamespace(time_ns=lambda: clock[0]))
+    reads: list[str] = []
+    read = sources_module._read
+
+    def counted(relative: str, *rest: Any) -> Any:
+        reads.append(relative)
+        return read(relative, *rest)
+
+    monkeypatch.setattr(sources_module, "_read", counted)
+    answer = service.result_for
+    before: list[int] = []
+
+    def later(body: dict[str, Any]) -> dict[str, Any]:
+        before.append(len(reads))
+        clock[0] = max(clock[0], *written) + 60 * 10**9
+        return answer(body)
+
+    service.result_for = later
+    code, report = run(root, capsys, "check", "--all")
+    assert code == 0 and report["passed"] == 130
+    # A scan and the first reuse, each in two passes that read them all; the next
+    # reuse's first pass, its files a minute older; then nothing more.
+    assert before == [520, 650, 650]
+
+
 def test_check_all_fails_when_any_file_fails(project, capsys):
-    root, _ = project
+    root, service = project
     many_files(root, 70, bad=(66,))
     run(root, capsys, "connect")
-    code, report = run(root, capsys, "check", "--all", "--draft")
+    code, report = run(root, capsys, "check", "--all", "--draft", "--file-timeout", "90")
     assert code == 1 and report["success"] is False and report["strict"] is False
     assert report["failed"] == 1 and report["passed"] == 69
+    # Each file of every batch has the time asked for.
+    assert [
+        json.loads(r.content)["payload"]["timeout"]
+        for r in service.requests
+        if r.method == "POST" and r.url.path.endswith(("/run", "/operations"))
+    ] == [90, 90]
 
 
 def test_check_all_counts_a_failed_operation_as_not_checked(project, capsys):
@@ -268,9 +364,13 @@ def test_check_all_preserves_valid_partial_results_in_any_order(project, capsys)
 
     service.result_for = partial
     code, report = run(root, capsys, "check", "--all")
-    assert code == 4 and report["success"] is False and report["decided"] is False
-    assert (report["passed"], report["timed_out"], report["not_checked"]) == (69, 1, 0)
-    assert len(report["results"]) == 70
+    # The file that timed out among the others is checked again alone, and passes.
+    assert code == 0 and report["success"] is True and service.batches == 3
+    assert (report["passed"], report["timed_out"], report["not_checked"]) == (70, 0, 0)
+    assert len(report["results"]) == 70 and len(report["operations"]) == 3
+    assert [entry for entry in report["results"] if entry.get("rechecked")] == [
+        {"file": "F000.lean", "status": "ok", "rechecked": True}
+    ]
 
 
 def test_check_all_reports_an_operation_that_outlived_its_wait(project, capsys, monkeypatch):
@@ -310,6 +410,103 @@ def test_an_ephemeral_workspace_leaves_nothing_behind(project, capsys):
     journal = json.loads((root / ".leanwarp/session.json").read_text())
     assert "workspace_id" not in journal and journal["pending"] is None
     assert not (root / ".leanwarp/ephemeral.json").exists()
+
+
+def test_stop_delete_deletes_nothing_for_a_checkout_put_in_its_place(project, capsys, monkeypatch):
+    root, service = project
+    assert run(root, capsys, "connect", "--ephemeral")[0] == 0
+    handle, gone = service.handle, root.with_name("gone")
+
+    def swapping(request: httpx.Request) -> httpx.Response:
+        response = handle(request)
+        if request.url.path.endswith("/stop") and not gone.exists():
+            # Another checkout, its journal the same, takes the path as the stop returns.
+            root.rename(gone)
+            shutil.copytree(gone, root)
+        return response
+
+    monkeypatch.setattr(service, "handle", swapping)
+    code, result = run(root, capsys, "stop", "--delete")
+    assert code != 0 and "appeared, moved or went away" in result["message"]
+    assert service.deleted == []
+    shutil.rmtree(root)
+    gone.rename(root)
+    # Nor is the account asked again for one put there as it is first asked.
+    accounts: list[httpx.Request] = []
+
+    def asking(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/account"):
+            accounts.append(request)
+            root.rename(gone)
+            shutil.copytree(gone, root)
+            return httpx.Response(503, json={"error": {"code": "capacity_unavailable"}})
+        return handle(request)
+
+    with (
+        LeanWarpCloud(
+            "another-key",
+            base_url="https://api.example",
+            retries=1,
+            transport=httpx.MockTransport(asking),
+        ) as cloud,
+        pytest.raises(ProjectError, match="appeared, moved or went away"),
+    ):
+        ProjectSession(cloud, root).stop(delete=True)
+    assert len(accounts) == 1 and service.deleted == []
+    shutil.rmtree(root)
+    gone.rename(root)
+    # Nor are the files of one put there as the disconnect is saved removed.
+    monkeypatch.setattr(service, "handle", handle)
+    save = ProjectSession._save
+
+    def saving(self: ProjectSession, state: dict[str, Any]) -> None:
+        save(self, state)
+        if "workspace_id" not in state and not gone.exists():
+            root.rename(gone)
+            shutil.copytree(gone, root)
+
+    monkeypatch.setattr(ProjectSession, "_save", saving)
+    code, result = run(root, capsys, "stop", "--delete")
+    assert code != 0 and "appeared, moved or went away" in result["message"]
+    assert (root / ".leanwarp/ephemeral.json").exists()
+    shutil.rmtree(root)
+    gone.rename(root)
+
+
+def test_a_finished_operation_is_noted_only_in_the_folder_that_asked(project, capsys, monkeypatch):
+    root, service = project
+    run(root, capsys, "connect")
+    handle, gone, cached = service.handle, root.with_name("gone"), ProjectSession._cached
+    polled: list[str] = []
+
+    def swap() -> None:
+        # Another checkout takes the path.
+        root.rename(gone)
+        shutil.copytree(gone, root)
+
+    for moment in ("poll", "cache read"):
+
+        def swapping(request: httpx.Request) -> httpx.Response:
+            if "/operations/" in request.url.path:
+                polled.append(request.url.path)
+                if moment == "poll" and not gone.exists():  # noqa: B023
+                    swap()
+            return handle(request)
+
+        def reading(self: ProjectSession, name: str) -> Any:
+            if moment == "cache read" and polled and not gone.exists():  # noqa: B023
+                swap()
+            return cached(self, name)
+
+        monkeypatch.setattr(service, "handle", swapping)
+        monkeypatch.setattr(ProjectSession, "_cached", reading)
+        service.pending_polls, polled[:] = 1, []
+        assert run(root, capsys, "check", "Main.lean", "--wait", "5")[0] == 0
+        for folder in (root, gone):
+            cache = json.loads((folder / ".leanwarp/cache.json").read_text())
+            assert cache.get("finished_operation") is None
+        shutil.rmtree(root)
+        gone.rename(root)
 
 
 def test_stop_delete_refuses_a_workspace_that_is_not_ephemeral(project, capsys):
@@ -506,6 +703,7 @@ def test_a_resend_accepted_with_its_response_lost_is_stopped_after_it(project, c
         (["error", "timeout"], "failed", 1),
         (["ok", "timeout"], "incomplete", 4),
         (["ok", "infrastructure_failure"], "incomplete", 4),
+        (["timeout"], "incomplete", 4),
     ],
 )
 def test_check_all_counts_every_status_and_exits_on_the_decision(
@@ -523,19 +721,22 @@ def test_check_all_counts_every_status_and_exits_on_the_decision(
         "not_checked": "not_checked",
     }
 
+    statuses: dict[str, str] = {}
+
     def batch(body: dict[str, Any]) -> dict[str, Any]:
         if body["kind"] != "check_files":
             return {"status": "ok", "diagnostics": []}
         files = body["payload"]["files"]
+        # Each file's own answer, alone or among the others.
+        statuses.update(zip(files, entries, strict=False) if not statuses else ())
+        answers = [statuses[name] for name in files]
         counts = dict.fromkeys(counted.values(), 0)
-        for entry in entries:
+        for entry in answers:
             counts[counted[entry]] += 1
         return {
-            "status": status,
+            "status": status if len(files) == len(entries) else "incomplete",
             **counts,
-            "results": [
-                {"file": name, "status": entry} for name, entry in zip(files, entries, strict=True)
-            ],
+            "results": [{"file": name, "status": statuses[name]} for name in files],
         }
 
     service.result_for = batch
@@ -544,4 +745,10 @@ def test_check_all_counts_every_status_and_exits_on_the_decision(
     totals = [report[name] for name in sorted(set(counted.values()))]
     assert sum(totals) == report["files"] == len(entries)
     assert report["timed_out"] == entries.count("timeout")
+    # A timeout stands only once the file timed out alone as well; one that was alone
+    # in its batch already did.
+    shared = len(entries) > 1
+    timeouts = [row for row in report["results"] if row["status"] == "timeout"]
+    assert all(bool(row.get("rechecked")) == shared for row in timeouts)
+    assert len(report["operations"]) == 1 + shared * len(timeouts)
     assert report["infrastructure_failures"] == entries.count("infrastructure_failure")

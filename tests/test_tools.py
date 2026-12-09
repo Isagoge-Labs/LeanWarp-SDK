@@ -435,6 +435,33 @@ def test_cli_reports_argument_mistakes_as_json(capsys):
 
 
 @pytest.mark.parametrize(
+    ("arguments", "option"),
+    [
+        (["check", "--all", "--file-timeout", "600"], "--file-timeout"),
+        (["check-files", "Main.lean", "--file-timeout", "0"], "--file-timeout"),
+        (["verify-batch", "proofs.jsonl", "--proof-timeout", "1.5"], "--proof-timeout"),
+    ],
+)
+def test_cli_refuses_a_per_entry_time_out_of_range_before_any_request(
+    arguments, option, monkeypatch, capsys
+):
+    from leanwarp_cloud import cli
+
+    def never(**_: object) -> None:
+        raise AssertionError("no client is made for a refused argument")
+
+    monkeypatch.setattr(cli, "load_client", never)
+    with pytest.raises(SystemExit) as exited:
+        cli.main(arguments)
+    assert exited.value.code == 2
+    error = json.loads(capsys.readouterr().out)
+    assert error["error"] == "invalid_arguments"
+    assert (
+        f"argument {option}: must be a whole number of seconds from 1 to 300" in (error["message"])
+    )
+
+
+@pytest.mark.parametrize(
     "arguments",
     [
         ["connect", "--profile", "standard"],

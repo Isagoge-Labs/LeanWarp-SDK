@@ -57,7 +57,7 @@ LeanWarp returns a rewritten file only after checking it: no errors, every
 statement unchanged, nothing added but the reported lemmas, and every theorem a
 repair or simplification edits complete, with no axiom beyond Lean's own.
 
-## Install in two steps
+## Set up in three steps
 
 New connections require LeanWarp SDK 0.2.15 or later.
 
@@ -95,6 +95,12 @@ leanwarp auth login
 
 It opens the dashboard to create an API key; paste the key at the hidden prompt.
 Never paste it into an agent conversation. Then restart your agent.
+
+**3. Connect**, in your Lean project's folder:
+
+```sh
+leanwarp connect
+```
 
 When a new release is out, results include `update_available`; run
 `leanwarp update` to upgrade and refresh the installed skills. An MCP server

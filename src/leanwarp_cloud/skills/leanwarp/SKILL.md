@@ -201,7 +201,13 @@ LeanWarp keeps state, so when you time it, for a benchmark or to compare it with
 local Lean, compare like with like. The first operation on a worker loads the
 project; later ones reuse it, and a draft check redoes only what changed. Time
 first runs against first runs and warm repeats against warm repeats, with the
-same file, mode and Lean version, and say which you measured.
+same file, mode and Lean version, and say which you measured. Before a file is
+checked, the worker builds the project's own files it imports; that counts
+against the operation's time limit. `timing` reports it as `local_imports_ms`,
+with `local_imports_modules` (the project's modules it covered) and
+`local_imports_rebuilt` (those Lean built rather than reuse). On a large project
+the first check after `connect` can spend most of its time there; what it built
+is kept, so run it again. Through MCP, `timing` needs `detail="full"`.
 
 ## Read the answer
 
@@ -224,7 +230,8 @@ a batch):
 - `ok`: accepted. For a strict check or `verify`, by Lean's kernel in
   LeanWarp's checker.
 - `error`: Lean's errors, in `diagnostics`. Exceeding `maxHeartbeats` or
-  `maxRecDepth` is an `error` too.
+  `maxRecDepth` is an `error` too. A lakefile's `warningAsError` is not
+  applied: if the project sets it, treat warnings in an `ok` result as errors.
 - `rejected`: refused; `failure.kind` says why: `axioms` (`sorry`, `admit`,
   `native_decide` or another axiom beyond `propext`, `Classical.choice` and
   `Quot.sound`), `kernel`, `policy` (such as a context importing the project's
@@ -282,7 +289,9 @@ a batch):
   (`declaration_has_other_holes`): solve them together, or separate them into
   lemmas first. `not_closed` lists in `rejections` each tactic that closed the
   goal but failed the recheck, with its `reason`; a tactic refused with
-  `recheck_incomplete` may still be right. Then inspect the goal, try your own
+  `recheck_incomplete` may still be right. Its default tactics never search the
+  library, and its premises are the same file's declarations: for a library
+  lemma, try `suggest --tactic 'exact?'`. Then inspect the goal, try your own
   tactics (`try-tactics`, or `suggest --tactic`), or edit by hand, and check.
 - `sorry2lemma`, `have2lemma`, `simplify-proofs`, `repair-proofs`: `status` is
   `extracted`, `simplified` or `repaired` when every target changed, `partial`
@@ -290,6 +299,10 @@ a batch):
   asked for ended without a verdict: see `final_check` and
   `strict_final_check`), `unchanged` or `no_targets` when nothing did, `failed`,
   or `rejected` with a `reason` when the rewritten file failed LeanWarp's recheck.
+  `simplify-proofs` and `repair-proofs` on a file that fails outside the targets
+  answer `rejected` with `file_has_errors` and the file's first errors in
+  `diagnostics`: fix those first. A failed attempt gives its first error in
+  `diagnostic`.
   All four say when time ran out. `operation_timed_out` is true when the
   operation's time did; if that was in the audit of `have2lemma`,
   `simplify-proofs` or `repair-proofs`, `status` is `rejected` with reason
@@ -331,7 +344,7 @@ a batch):
 | `base.too_large`, `changes.too_large` with plain files, or a file can't be uploaded | Run `leanwarp files` to see every problem, then add unrelated paths to `.leanwarpignore` (git's syntax). Never delete or move the user's files. For a larger project, the user can email contact@isagoge.in |
 | `environment_reconnect_required` | The environment was built for an earlier LeanWarp release; files and results are kept. Tell the user it needs one new build, charged from prepaid credit; then `leanwarp stop`, `leanwarp disconnect` and `leanwarp connect` with the same options (`--library`, `--no-mathlib`) |
 | `connect_timeout` (exit `3` from `connect`) | Only the wait ended: run the same `leanwarp connect` again, with the project unchanged, to rejoin the build; never `leanwarp wait` for it. If your shell stops long commands, pass `--timeout SECONDS`. If the build then fails with `input_unanswered`, run `leanwarp connect --retry` |
-| A file of `check --all` is `timeout` or `not_checked` | `timeout`: if its row has `rechecked`, `check --all` already checked it again alone; either way, raise `--file-timeout`, up to 300, with `leanwarp check-files FILE` (adding the `--draft` the run had); if it is `timeout` even then, the proof most likely never ends: change it. For many such files, run `check --all` again with a longer `--file-timeout`. `not_checked`: no verdict yet. A file in `cannot_check` has a path LeanWarp cannot check as a module, so every rerun skips it. If `running` names a batch, it is still going: `leanwarp wait` for it first. If `stopped` names a change to the project's configuration, put it back before running again, or, to keep it, follow the `base.changed` row. Otherwise read the file's `diagnostics` or `failure`, where present, and run `leanwarp check --all` again. Never change the proof because of either |
+| A file of `check --all` is `timeout` or `not_checked` | `timeout`: if its row has `rechecked`, `check --all` already checked it again alone, as it does any file whose own failure was retryable (a run that `stopped` first did not), so raise `--file-timeout`, up to 300, with `leanwarp check-files FILE` (adding the `--draft` the run had); if it is `timeout` even then, the proof most likely never ends: change it. For many such files, run `check --all` again with a longer `--file-timeout`. `not_checked`: no verdict yet (with `failure.kind` `time_limit`, its batch's time limit cut it off, and `check --all` did not send it again alone). A file in `cannot_check` has a path LeanWarp cannot check as a module, so every rerun skips it. If `running` names a batch, it is still going: `leanwarp wait` for it first. If `stopped` names a change to the project's configuration, put it back before running again, or, to keep it, follow the `base.changed` row. If it names `leanwarp_budget_exceeded` or `leanwarp_insufficient_credit`, the rows it kept stand: tell the user, who raises the cap or adds credit, before running again. Otherwise read the file's `diagnostics` or `failure`, where present, and run `leanwarp check --all` again. Never change the proof because of either |
 | A file of `check --all` is `ok` with `cached: true` | This run skipped it: the folder's local record reports a strict pass for it, with it and every project file it imports unchanged since. A file that could read another while checked (`include_str`, IO, `#eval`, its own macros or elaborators; in a comment too), or imports one that could, is never cached, but a library's macro that reads project files goes unseen. That is all it says, and the cache is a local speed-up only: anyone who can write the folder can change its record. To gate CI on the whole project, run `check --all --no-cache`, which checks every file again; to certify a proof of a fixed statement, run `verify` (with `--block` in CI) |
 | `project_busy` | Another LeanWarp command is using the project; run yours again once it finishes |
 | `operation_running` | The project's previous operation hasn't finished: `leanwarp wait` for it (or `leanwarp cancel`, then `wait`), then run yours |

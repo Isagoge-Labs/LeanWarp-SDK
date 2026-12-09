@@ -40,8 +40,8 @@ from .environment import (
     Stamp,
     answer_fingerprints,
     changed_answers,
+    commit_holds,
     committed_bytes,
-    head_of,
     lake_root,
     project_answers,
     project_inputs,
@@ -98,6 +98,8 @@ _EXCHANGE_RESTARTS = 3
 # A build that stays in one phase is reported again this often, so a waiting caller
 # sees it is still going.
 _PROGRESS_REPEAT_SECONDS = 300.0
+# The most environments the service lists at once.
+_ENVIRONMENT_PAGE = 100
 # The most blobs one upload names.
 _UPLOAD_BATCH = 4096
 _UPLOAD_RECEIPT_BYTES = 512 * 1024 * 1024
@@ -218,11 +220,26 @@ def _upload_batches(sizes: Mapping[str, int]) -> Iterator[dict[str, int]]:
         yield batch
 
 
-def _changed(paths: list[str]) -> ProjectError:
-    return ProjectError(
-        f"{', '.join(paths[:3])} changed while connect ran, after the build read it; run "
-        "connect again, or commit it so LeanWarp reads the committed copy"
-    )
+def _changed(read: Mapping[str, Mapping[str, Any]], *, finished: bool = False) -> ProjectError:
+    """Paths that changed after a build read them, each named with what it read there
+    (a file, a directory or absent); ``finished``, once a build of the connect is
+    ready, and so kept."""
+    named = ", ".join(f"{path} ({answer.get('kind')})" for path, answer in sorted(read.items()))
+    them = "it" if len(read) == 1 else "them"
+    message = f"{named} changed while connect ran, after the build read {them}"
+    if finished:
+        message += (
+            ". The build finished and is kept: once these paths are as it read them again, "
+            "run connect again and it attaches to that build without building"
+        )
+    else:
+        message += "; run connect again"
+    if any(answer.get("kind") != "absent" for answer in read.values()):
+        message += (
+            ". Commit a file before a build reads it and LeanWarp reads the committed copy, "
+            "whatever you edit meanwhile"
+        )
+    return ProjectError(message, retryable=True)
 
 
 @dataclass(frozen=True)
@@ -342,7 +359,8 @@ class _Exchange:
     deadline: float = math.inf
     restarts: int = 0
     # Told each change in a waited-on build (its phase, or the reads it asks for), and
-    # again every _PROGRESS_REPEAT_SECONDS it lasts.
+    # again every _PROGRESS_REPEAT_SECONDS it lasts; and, before any build, once as the
+    # project's files start to upload: phase "uploading", with their "files" and "bytes".
     progress: Callable[[Mapping[str, Any]], None] | None = None
     _seen: tuple[object, ...] | None = field(default=None, init=False)
     _reported_at: float = field(default=-math.inf, init=False)
@@ -362,6 +380,8 @@ class _Exchange:
     # The folder the connect began with, a Lake project or plain files: every answer
     # is read from it, and no request is sent once another is at its path.
     pin: Pin | None = None
+    # Once a build this connect waited on is ready: it is kept, whatever is refused after.
+    ready: bool = False
 
     @property
     def project(self) -> Path | None:
@@ -375,18 +395,17 @@ class _Exchange:
         for path, answer in answers.items():
             self.given.setdefault(path, (answer, committed.get(path), self.stamps.get(path)))
 
-    def held(self, paths: Iterable[str]) -> dict[str, Any]:
+    def held(self, root: str | Path, paths: Iterable[str]) -> dict[str, Any]:
         """The answers builds already got from a commit that still holds: given again
         as they were, whatever the working copies hold since."""
+        project = self.project or lake_root(root)
         heads: dict[str, str | None] = {}
         held: dict[str, Any] = {}
         for path in paths:
             answer, commit, _ = self.given.get(path, (None, None, None))
-            if commit is None:
+            if commit is None or project is None:
                 continue
-            if commit.repository not in heads:
-                heads[commit.repository] = head_of(commit.repository, deadline=self.deadline)
-            if heads[commit.repository] == commit.head:
+            if commit_holds(project, path, commit, heads, deadline=self.deadline):
                 held[path] = answer
                 self.committed[path] = commit
         return held
@@ -398,7 +417,7 @@ class _Exchange:
         while its commit holds; any other read from the project now."""
         if self.pin is not None:
             self.pin.check()
-        held = self.held(paths)
+        held = self.held(root, paths)
         try:
             answers, blobs = project_answers(
                 root,
@@ -420,13 +439,13 @@ class _Exchange:
 
     def agree(self, answers: Mapping[str, Any]) -> None:
         """Refuse answers that differ from what a build was already given."""
-        conflicts = sorted(
-            path
+        conflicts = {
+            path: self.given[path][0]
             for path, answer in answers.items()
             if path in self.given and self.given[path][0] != answer
-        )
+        }
         if conflicts:
-            raise _changed(conflicts)
+            raise _changed(conflicts, finished=self.ready)
 
     def changed(self, root: str | Path, answered: Mapping[str, Any]) -> None:
         """Refuse the connect if an answer it gave no longer holds."""
@@ -452,7 +471,16 @@ class _Exchange:
             raise
         self.in_project()
         if changed:
-            raise _changed(changed)
+            raise _changed({path: answers[path] for path in changed}, finished=self.ready)
+
+    def uploading(self, inputs: ProjectInputs) -> None:
+        """Tell the observer the project's files start to upload: how many (its own by
+        path, the rest by content), and the bytes of those that differ, the most sent."""
+        sizes = _blob_sizes(inputs)
+        files = len(inputs.blobs) + (0 if inputs.base is None else len(inputs.base.listing.files))
+        # Each upload is told, even one right after another.
+        self._seen = None
+        self.report({"phase": "uploading", "files": files, "bytes": sum(sizes.values())})
 
     def report(self, environment: Mapping[str, Any]) -> None:
         """Tell the observer of a change, once, and of a build still unchanged, every
@@ -830,6 +858,7 @@ class LeanWarpCloud:
                     # A stored copy this project cannot send: its base's file list.
                     raise _BaseLost(_BASE_LOST) from None
                 if error.code == "upload_required" and not uploaded:
+                    exchange.uploading(inputs)
                     self.upload_project_inputs(inputs, before=exchange.check)
                     uploaded = True
                 elif (
@@ -941,7 +970,7 @@ class LeanWarpCloud:
             path, commit = commits[digest]
             data = committed_bytes(root, path, commit, exchange.deadline, exchange.project)
             if data is None or hashlib.sha256(data).hexdigest() != digest:
-                raise _changed([path])
+                raise _changed({path: batch[path]})
             return data
 
         if sizes:
@@ -977,7 +1006,29 @@ class LeanWarpCloud:
         return self._request("GET", f"environments/{quote(environment_id, safe='')}/base")
 
     def environments(self) -> dict[str, Any]:
-        return self._request("GET", "environments")
+        """Every environment of this account, oldest first: the service's pages, each
+        read after the last one's final entry, until one is not full."""
+        listed: list[Any] = []
+        query: dict[str, Any] = {}
+        while True:
+            page = self._request(
+                "GET", f"environments?{urlencode({**query, 'limit': _ENVIRONMENT_PAGE})}"
+            )
+            entries = page.get("environments")
+            if not isinstance(entries, list):
+                raise LeanWarpCloudError(502, "invalid_response", "expected environments")
+            listed.extend(entries)
+            if len(entries) < _ENVIRONMENT_PAGE:
+                return {**page, "environments": listed}
+            last = entries[-1]
+            after = {
+                "after_created_at": last.get("created_at") if isinstance(last, dict) else None,
+                "after_id": last.get("environment_id") if isinstance(last, dict) else None,
+            }
+            # Each page must move past the one before, so the listing ends.
+            if not all(after.values()) or after == query:
+                raise LeanWarpCloudError(502, "invalid_response", "expected a later page")
+            query = after
 
     def retry_environment(self, environment_id: str, attempt_id: str) -> dict[str, Any]:
         """Retry a failed or cancelled build, naming the attempt it failed in."""
@@ -1119,6 +1170,7 @@ class LeanWarpCloud:
                         exchange.restore = True
                         # A stored copy of an input was lost: every input is offered
                         # again, and the service asks for those it no longer holds.
+                        exchange.uploading(current)
                         self.upload_project_inputs(current, before=exchange.check)
                         current = _over(read(root), own, exchange.pin, attached)
                         if _changed_since(failed, current, files=files):
@@ -1294,6 +1346,7 @@ class LeanWarpCloud:
             if environment.get("state") != "ready":
                 # With what was submitted: a retry is of these inputs only.
                 raise EnvironmentBuildError({**environment, "inputs_sha256": inputs.digest})
+            exchange.ready = True
             if not confirm_ready:
                 return environment, answered
             # What this connect told the build must still hold, before a replay could

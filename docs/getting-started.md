@@ -147,7 +147,10 @@ every check and verification, as Lake would apply them. Options that could weake
 checking, such as `debug.*` and `warn.sorry`, are not applied: `leanwarp status`
 lists them under `lean_options_ignored`. LeanWarp checks every file with one set
 of options, so an option that only some of your libraries or executables set, or
-that they set differently, is listed there too instead of reaching the others. A `lakefile.lean`
+that they set differently, is listed there too instead of reaching the others.
+`warningAsError` is not applied either: a file with only warnings passes a check
+though `lake build` would fail it, so if your project sets it, treat a passing
+check's warnings as errors. A `lakefile.lean`
 must write its options as literal lists, or earlier `Array LeanOption` definitions of them,
 for the SDK to read them from your local file. If LeanWarp cannot read every option the lakefile sets, including a
 `-D` argument in `moreLeanArgs`, it applies none and lists `leanOptions` there.

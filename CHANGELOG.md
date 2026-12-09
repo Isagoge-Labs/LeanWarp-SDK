@@ -2,6 +2,55 @@
 
 Update an installed SDK with `leanwarp update`.
 
+## 0.2.16
+
+- `connect` attaches to a finished build when what changed while it ran did not
+  change what it read: a path it read as absent that is still absent, though
+  files appeared beside it, or a committed file a later commit holds unchanged.
+  Otherwise it names each changed path with what the build read there, says
+  the build is kept, and is `retryable`: connect again attaches to it without
+  building if those paths are back as the build read them.
+- `connect`'s progress lines name the environment and the paths the build asks
+  for, and one line says when the project's files start to upload.
+- `environments` lists every environment, not only the oldest 50; the CLI
+  prints the newest first.
+- `status` in a folder never connected says so without creating `.leanwarp/`.
+- `check --all` prints a line on stderr after each batch, checks again alone
+  each file whose own failure is `retryable` (such as `memory_limit`), not only
+  one that timed out beside others, but not the files a batch's time limit left
+  `not_checked`, and adds a `hint` naming `--file-timeout 300`
+  when files time out. Its help and the docs say that `.leanwarpignore` scopes it.
+- A batch a spending cap or a lack of credit stops keeps the entries it
+  finished, once the service sends them: `check --all` counts them, checks no
+  more batches, and says why in `stopped`; `verify_many` writes them and stops
+  rather than sending its chunk again, and a resumed run sends only the rest.
+- `--file-timeout` and `--proof-timeout` outside 1 to 300 are refused before
+  any request, naming the option and its range. The service's own refusal of a
+  payload field now names it, as `payload.timeout`, with its bound.
+- The docs say that a lakefile's `warningAsError` is not applied, and what
+  `suggest` tries without `--tactic`: no library search unless asked
+  (`--tactic 'exact?'`), and premises from the same file.
+- `simplify-proofs` and `repair-proofs` on a file that fails outside the
+  targets answer `rejected` with `file_has_errors` and the file's first errors
+  in `diagnostics`, not `failed`. A failed attempt gives its first error in
+  `diagnostic`, so a tactic's failure reads apart from the file's.
+- The docs give the diagnostic limits: 32 a file, 4 KiB a message.
+- A `timeout` keeps what Lean printed before its time ran out in
+  `diagnostics`, when Lean returned it.
+- A strict check's export is limited to 64 MiB, counting every project file the
+  checked file imports. A file past it is `infrastructure_failure` with
+  `resource_limit`, not retryable, and its message says to strict-check the
+  files it imports instead. The docs list the limit.
+- `timing` gives `local_imports_modules` and `local_imports_rebuilt` beside
+  `local_imports_ms`: how many of the project's own modules the import
+  preparation covered, and how many of them Lean built rather than reused. The
+  docs say that this time counts against the operation's time limit.
+- An `axioms` rejection's `failure.message` ends with LeanWarp's reason
+  (`LeanWarp reported: …`), cut to 2,000 characters. What a strict check
+  accepts is unchanged: the docs say that a file whose expected error leaves a
+  `sorry` in an `example`, such as a `#guard_msgs` test of an elaboration
+  error, cannot pass it, and passes a draft check, as it passes `lake build`.
+
 ## 0.2.15
 
 ### Whole Lake projects

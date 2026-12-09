@@ -1,0 +1,61 @@
+{
+  "operation_id": "0a72c75c-e460-43a7-a763-e8aa55789474",
+  "workspace_id": "7e9c1a8e-6c3b-4f9a-9d0e-2a1b3c4d5e6f",
+  "revision": 1,
+  "workspace_generation": 1,
+  "kind": "check_files",
+  "state": "failed",
+  "result": {
+    "operation_id": "0a72c75c-e460-43a7-a763-e8aa55789474",
+    "revision": 1,
+    "generation": 1,
+    "base_sha256": null,
+    "result": {
+      "status": "failed",
+      "passed": 1,
+      "failed": 1,
+      "timed_out": 0,
+      "infrastructure_failures": 0,
+      "not_checked": 1,
+      "results": [
+        {
+          "file": "A.lean",
+          "status": "ok",
+          "diagnostics": []
+        },
+        {
+          "file": "Bad.lean",
+          "status": "error",
+          "diagnostics": [
+            {
+              "severity": "error",
+              "message": "type mismatch",
+              "line": 1,
+              "column": 20
+            }
+          ]
+        },
+        {
+          "file": "Main.lean",
+          "status": "not_checked",
+          "diagnostics": []
+        }
+      ]
+    }
+  },
+  "execution": null,
+  "timing": {
+    "total_ms": 360000,
+    "queued_ms": 4,
+    "worker_ms": 12,
+    "run_ms": 360000
+  },
+  "build": null,
+  "base_sha256": null,
+  "check_identity": null,
+  "error_code": "leanwarp_budget_exceeded",
+  "error_message": "This workspace has reached its spending cap, which counts what it has spent and what a running worker holds in reserve (the worker's hold; `leanwarp resources` shows it). A running worker stops when its next hold would pass the cap, so spending stops up to one hold short of it. The account owner raises the cap in the dashboard; an API key cannot change it.",
+  "retryable": false,
+  "created_at": "2026-12-09T02:00:00Z",
+  "updated_at": "2026-12-09T02:06:00Z"
+}

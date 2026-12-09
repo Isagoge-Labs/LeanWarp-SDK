@@ -727,7 +727,9 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
         no statement may change. A target with status rejected, with reason, is an
         edit LeanWarp's audit left out; the whole result rejected, with reason, means
         no edit could be kept, and every target that had an edit is rejected too.
-        operation_timed_out: the operation's time ran out; with reason
+        A file that fails outside the targets is rejected with file_has_errors, its
+        first errors in diagnostics: fix those first. A failed attempt gives its first
+        error in diagnostic. operation_timed_out: the operation's time ran out; with reason
         recheck_incomplete, in the audit. Tactics may not use sorry or admit. The file
         is not changed until apply. May use credit.
         targets_omitted counts skipped entries left out of a result too large to
@@ -767,7 +769,10 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
         remaining holes together or manually separate them into lemmas. Tactics
         may not use sorry or admit. A rejected target in a returned file gives the
         audit's reason, and only its edit was left out; a rejected response gives the
-        reason, and every target that had an edit is rejected with it. operation_timed_out: the
+        reason, and every target that had an edit is rejected with it. A file that
+        fails outside the targets is rejected with file_has_errors, its first errors in
+        diagnostics: fix those first. A failed attempt gives its first error in
+        diagnostic. operation_timed_out: the
         operation's time ran out; with reason recheck_incomplete, in the audit. The file
         is not changed until apply. May use credit.
         targets_omitted counts skipped entries left out of a result too large to

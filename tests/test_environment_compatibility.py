@@ -605,15 +605,17 @@ def test_cli_reports_a_long_build_on_stderr_without_a_terminal(tmp_path, monkeyp
     # An agent's shell is no terminal: it is told too, once per phase and again every
     # five minutes the phase lasts, while stdout keeps the one JSON result.
     assert output.err.splitlines() == [
-        "leanwarp: building this project's environment (compiling, 0 min waited)",
-        "leanwarp: building this project's environment (compiling, 8 min waited)",
+        "leanwarp: checking this project's 6 files (0.0 MB) and uploading those LeanWarp lacks",
+        "leanwarp: building this project's environment e (compiling, 0 min waited)",
+        "leanwarp: building this project's environment e (compiling, 8 min waited)",
     ]
     assert json.loads(output.out)["environment"]["environment_id"] == ready["environment_id"]
-    # A configuration's reads are counted wherever they are, in the project or not.
-    cli._build_progress()({"phase": "loading", "input_requests": ["lakefile.toml", "../a.json"]})
+    # A configuration's reads are each named wherever they are, in the project or not.
+    asked = ["lakefile.lean", *(f"../{index}" for index in range(11))]
+    cli._build_progress()({"environment_id": "e", "phase": "loading", "input_requests": asked})
     assert capsys.readouterr().err == (
-        "leanwarp: building this project's environment (loading, 0 min waited); "
-        "sending 2 path(s) its configuration reads from this machine\n"
+        "leanwarp: building this project's environment e (loading, 0 min waited); "
+        f"sending what its configuration reads from this machine: {', '.join(asked)}\n"
     )
 
 
@@ -678,8 +680,9 @@ def test_connect_uploads_only_missing_inputs_and_waits_for_a_build(tmp_path):
         seen: list[Mapping[str, Any]] = []
         result = cloud.connect_environment(project, poll_seconds=0, progress=seen.append)
         assert result["state"] == "ready" and result["environment_id"] == ready["environment_id"]
-        # The waiting caller is told each change in the build once, not each poll.
-        assert [item["phase"] for item in seen] == ["compiling"]
+        # The waiting caller is told the upload, then each change in the build once,
+        # not each poll.
+        assert [item["phase"] for item in seen] == ["uploading", "compiling"]
         # Different reads asked in the same phase are a change too; an observer that
         # fails changes nothing about the connect.
         asked = [{**building, "input_requests": [path]} for path in ("../a.json", "../b.json")]
@@ -913,7 +916,8 @@ def test_connect_uploads_only_missing_inputs_and_waits_for_a_build(tmp_path):
         config.write_bytes(b'{"flag": 1}')
         service.environment = ready
         # A committed helper a build read is answered from its commit again in the
-        # replay, whatever its working copy holds since.
+        # replay, whatever its working copy holds since, and after a commit of another
+        # file.
         ident = ["-c", "user.name=t", "-c", "user.email=t@t"]
         for argv in (["init", "-q"], ["add", "config.json"], ["commit", "-qm", "a"]):
             subprocess.run(["git", "-C", str(tmp_path), *ident, *argv], check=True)  # noqa: S603, S607
@@ -927,6 +931,9 @@ def test_connect_uploads_only_missing_inputs_and_waits_for_a_build(tmp_path):
                 replays.append(json.loads(request.content))
                 if len(replays) == 2:
                     config.write_bytes(b'{"flag": 8}')
+                    (tmp_path / "note.md").write_text("x")
+                    for argv in (["add", "note.md"], ["commit", "-qm", "b"]):
+                        subprocess.run(["git", "-C", str(tmp_path), *ident, *argv], check=True)  # noqa: S603, S607
                     return httpx.Response(
                         409,
                         json={
@@ -1836,6 +1843,94 @@ def test_committed_environment_file_keeps_its_build_bytes_until_reconnect(tmp_pa
             with pytest.raises(SessionError, match=r"Config\.lean.*disconnect.*--new-base"):
                 session.submit("check", {"file": "Main.lean"})
             assert service.requests == []
+
+
+def test_a_finished_build_is_attached_while_every_read_still_holds(tmp_path):
+    project = lake_project(tmp_path)
+
+    def git(*args):
+        subprocess.run(  # noqa: S603
+            ["git", "-C", str(project), "-c", "user.name=t", "-c", "user.email=t@t", *args],  # noqa: S607
+            check=True,
+            capture_output=True,
+        )
+
+    git("init", "-q")
+    git("add", "lakefile.toml", "lean-toolchain", "lake-manifest.json")
+    git("commit", "-qm", "configuration")
+    # Lake's own reads of a project with a lakefile.toml and a git dependency: the
+    # lakefile it tries first, the dependency's URL as a path, the package's name.
+    asked = ["lakefile.lean", "https:", "project", "lakefile.toml"]
+
+    def edit(path, text):
+        (project / path).parent.mkdir(exist_ok=True)
+        (project / path).write_text(text)
+
+    cases = [
+        # A scratch file beside them, while the build runs: each is still absent.
+        (lambda: edit("Scratch.lean", "example : True := trivial"), None),
+        # A commit of another file: the commit holds the read files as they were.
+        (lambda: (edit("docs/a.md", "x"), git("add", "docs"), git("commit", "-qm", "a")), None),
+        # One of them appears, or a commit changes what the build read.
+        (lambda: (project / "https:").mkdir(), r"https: \(absent\) changed"),
+        (
+            lambda: (edit("lakefile.toml", 'name = "other"\n'), git("commit", "-qam", "lake")),
+            r"lakefile\.toml \(file\) changed",
+        ),
+    ]
+    with api() as (service, cloud):
+        ready = service.environment
+        for change, refused in cases:
+            building = {
+                **ready,
+                "state": "building",
+                "phase": "loading",
+                "input_requests": asked,
+                "input_token": "c" * 64,
+            }
+            service.environment = building
+
+            def answering(request, change=change):
+                if request.url.path.endswith("/inputs"):
+                    # Kernels without fine-grained timestamps stamp at their clock
+                    # tick: let one pass, so the change shows in the stamps.
+                    time.sleep(0.05)
+                    change()
+                    service.environment = ready
+                    return httpx.Response(202, json=ready)
+                return service.handle(request)
+
+            cloud._client._transport = httpx.MockTransport(answering)
+            if refused is None:
+                assert cloud.connect_environment(project, poll_seconds=0)["state"] == "ready"
+                continue
+            with pytest.raises(ProjectError, match=refused) as raised:
+                cloud.connect_environment(project, poll_seconds=0)
+            # The finished build is kept, and connect again may attach to it; committing
+            # helps only a file.
+            assert raised.value.retryable
+            assert "build finished and is kept" in str(raised.value)
+            assert ("Commit a file" in str(raised.value)) == (r"\(file\)" in refused)
+    # A still absent path holds through its directory's writes only if every read
+    # path is the same in two reads after them: so all held together at one instant.
+    (project / "https:").rmdir()
+    stamps: dict = {}
+    answered = project_answers(project, ["https:", "Main.lean"], stamps=stamps)[0]
+    # Its directory written since it was read, whatever the clock's resolution: on
+    # coarse file times, a write within the same tick leaves the stamp as it was.
+    stamps["https:"] = (*stamps["https:"][:3], -1, -1)
+    reads = []
+
+    def rewritten_between(*args, **kwargs):
+        reads.append(args)
+        if len(reads) == 2:
+            edit("Main.lean", "example : 1 = 1 := rfl")
+        return project_answers(*args, **kwargs)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(environment_module, "project_answers", rewritten_between)
+        assert environment_module.changed_answers(project, answered, {}, stamps) == ["Main.lean"]
+    assert len(reads) == 2
 
 
 @pytest.mark.parametrize("mathlib,expected", [(True, "4.36.0"), (False, "4.37.0")])

@@ -1201,28 +1201,68 @@ def changed_answers(
     deadline: float = math.inf,
     project: Path | None = None,
 ) -> list[str]:
-    """The answered paths that no longer hold: a committed one whose repository has
-    moved to another commit, or any other whose copy on disk differs now or was
-    written since its ``stamps`` were taken (so unchanged ones all held together
-    since the last was read). Git is asked nothing past ``deadline``, a
-    ``time.monotonic()`` instant."""
+    """The answered paths that no longer hold: a committed one whose repository's
+    ``HEAD`` no longer holds its object at that path, or any other whose copy on disk
+    differs now or was written since its ``stamps`` were taken. A path still absent
+    holds whatever its directory gained or lost since; then every path is read twice
+    and must be the same both times. So the paths that hold all held together at
+    one instant. Git is asked nothing past ``deadline``, a ``time.monotonic()``
+    instant."""
+    project = project or lake_root(root)
     heads: dict[str, str | None] = {}
     changed = []
     others = sorted(path for path in answered if path not in committed)
     now: dict[str, Stamp] = {}
     current = project_answers(root, others, stamps=now, project=project)[0] if others else {}
+    # An absent answer whose directory was written since it was read.
+    rewritten = False
     for path, answer in answered.items():
         commit = committed.get(path)
         if commit is None:
             stamp = (stamps or {}).get(path)
-            holds = current.get(path) == answer and (stamp is None or now.get(path) == stamp)
+            holds = current.get(path) == answer
+            if holds and stamp is not None and now.get(path) != stamp:
+                # A file's or a listing's stamp is its own; an absence's, its directory's.
+                holds = answer["kind"] == "absent"
+                rewritten = rewritten or holds
         else:
-            if commit.repository not in heads:
-                heads[commit.repository] = head_of(commit.repository, deadline=deadline)
-            holds = heads[commit.repository] == commit.head
+            holds = project is not None and commit_holds(
+                project, path, commit, heads, deadline=deadline
+            )
         if not holds:
             changed.append(path)
+    if rewritten and not changed:
+        again: dict[str, Stamp] = {}
+        reread = project_answers(root, others, stamps=again, project=project)[0]
+        changed = [
+            path
+            for path in others
+            if reread.get(path) != current.get(path) or again.get(path) != now.get(path)
+        ]
     return sorted(changed)
+
+
+def commit_holds(
+    project: Path,
+    path: str,
+    commit: Commit,
+    heads: dict[str, str | None],
+    *,
+    deadline: float = math.inf,
+) -> bool:
+    """Whether the repository's ``HEAD`` still holds the file answered at ``path``
+    (relative to ``project``) from ``commit``: that commit, or a later one with the
+    same object there. ``heads`` keeps each repository's ``HEAD``, asked once."""
+    if commit.repository not in heads:
+        heads[commit.repository] = head_of(commit.repository, deadline=deadline)
+    head = heads[commit.repository]
+    if head is None:
+        return False
+    if head == commit.head:
+        return True
+    file = os.path.normpath(os.path.join(str(project), path))
+    relative = os.path.relpath(file, commit.repository)
+    return _committed_blob(commit.repository, head, relative, deadline=deadline) == commit.blob
 
 
 def head_of(repository: str, *, deadline: float = math.inf) -> str | None:

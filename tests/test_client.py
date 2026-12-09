@@ -153,6 +153,44 @@ def test_does_not_forward_authentication_on_redirect() -> None:
     assert len(requests) == 1
 
 
+def test_environments_lists_every_page_and_the_cli_shows_the_newest_first(
+    monkeypatch, capsys
+) -> None:
+    from contextlib import nullcontext
+
+    from leanwarp_cloud import cli
+
+    # The service's order: oldest first, a page at a time after the cursor named.
+    held = [
+        {"environment_id": f"{index:08d}", "created_at": f"2026-12-08T00:{index // 60:02d}:"
+         f"{index % 60:02d}+00:00", "state": "ready"}
+        for index in range(120)
+    ]  # fmt: skip
+    pages: list[dict[str, str]] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        query = dict(request.url.params)
+        pages.append(query)
+        after = (query.get("after_created_at"), query.get("after_id"))
+        listed = [
+            item
+            for item in held
+            if after == (None, None) or (item["created_at"], item["environment_id"]) > after
+        ]
+        return httpx.Response(200, json={"environments": listed[: int(query["limit"])]})
+
+    with LeanWarpCloud(
+        "secret", base_url="https://cloud.example", transport=httpx.MockTransport(handle)
+    ) as api:
+        assert api.environments()["environments"] == held
+        assert [page.get("after_id") for page in pages] == [None, "00000099"]
+        assert pages[1]["after_created_at"] == "2026-12-08T00:01:39+00:00"
+        monkeypatch.setattr(cli, "load_client", lambda **_: nullcontext(api))
+        assert cli.main(["environments"]) == 0
+    # The build in progress, the newest, leads.
+    assert json.loads(capsys.readouterr().out)["environments"] == held[::-1]
+
+
 def test_polling_returns_failure_as_operation_and_timeout_keeps_handle() -> None:
     with LeanWarpCloud(
         "secret",
@@ -825,6 +863,9 @@ def test_a_retry_after_a_lost_stored_input_offers_every_input_again(tmp_path: Pa
             return httpx.Response(204)
         if path == "environments/e/retry":
             return httpx.Response(202, json={**failed, "attempt_id": "a2", "state": "building"})
+        if path == "environments" and not any(method == "PUT" for method, _ in requests):
+            # The first submission's inputs are uploaded first.
+            return httpx.Response(409, json={"error": {"code": "upload_required"}})
         if path == "environments":
             retried = any(route == "environments/e/retry" for _, route in requests)
             return httpx.Response(
@@ -835,12 +876,21 @@ def test_a_retry_after_a_lost_stored_input_offers_every_input_again(tmp_path: Pa
     with LeanWarpCloud(
         "secret", base_url="https://cloud.example", transport=httpx.MockTransport(handle)
     ) as api:
-        ready = api.connect_environment(tmp_path, retry=True, timeout=30, poll_seconds=0)
+        seen: list[Any] = []
+        ready = api.connect_environment(
+            tmp_path, retry=True, timeout=30, poll_seconds=0, progress=seen.append
+        )
     assert ready["state"] == "ready"
-    # The inputs are offered (and the missing one sent) before the build is retried.
+    # Each upload is told, the repair's right after the first one's.
+    assert [item["phase"] for item in seen][:2] == ["uploading", "uploading"]
+    # The inputs are offered again (and the missing one sent) after the failed
+    # submission, before the build is retried.
     routes = [route for _, route in requests]
-    assert routes.index("environment-uploads") < routes.index("environments/e/retry")
-    assert any(method == "PUT" for method, _ in requests)
+    retried_at = routes.index("environments/e/retry")
+    failed_at = max(index for index in range(retried_at) if routes[index] == "environments")
+    repair = requests[failed_at:retried_at]
+    assert ("POST", "environment-uploads") in repair
+    assert any(method == "PUT" for method, _ in repair)
     # A project edited before the failure reached it is connected as it is now: the
     # failed environment, of other inputs, is not retried.
     requests.clear()

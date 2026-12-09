@@ -63,7 +63,7 @@ from typing import TYPE_CHECKING, Any
 
 from .client import MAX_BATCH_BYTES, MAX_BATCH_PROOFS, batch_payload, payload_bytes
 from .errors import LeanWarpCloudError, LeanWarpError, LeanWarpTransportError, UsageError
-from .outcome import BATCH_COUNTERS
+from .outcome import BATCH_COUNTERS, financially_stopped
 
 if TYPE_CHECKING:
     from .client import LeanWarpCloud
@@ -276,8 +276,12 @@ def _input_sha256(item: _Item, settings: list[Any]) -> str:
 REPLAY_SECONDS = 6 * 24 * 3600
 # What _submit answers once a chunk's key is too old to send.
 _TOO_OLD: dict[str, Any] = {}
-# What _submit answers once the run is stopped: nothing was sent.
+# What _submit answers once the run is stopped: nothing was sent, or nothing more.
 _STOPPED: dict[str, Any] = {}
+
+
+class _Halted(Exception):
+    """The run stopped between two attempts of one request."""
 
 
 @dataclass
@@ -709,6 +713,24 @@ def _verify(
                 continue
             owned = [item for item in chunk.items if item.id in chunk.owned]
             last = chunk.attempt + 1 >= CHUNK_ATTEMPTS
+            if financially_stopped(operation):
+                # The spending cap or the credit refuses another attempt too, in every
+                # lane: none sends again, though each writes what it already has. The
+                # rows the batch kept are written, the rest journaled as a new chunk
+                # for a run resumed once the cap or the credit is raised.
+                run.stopped.set()
+                kept = isinstance(operation.get("result"), dict)
+                left = _write(chunk, operation, owned, last=False) if kept else owned
+                for part in again(left, chunk.attempt + 1):
+                    _journal(part, workspace_id, revision)
+                code = operation["error_code"]
+                raise LeanWarpCloudError(
+                    402,
+                    code,
+                    f"{operation.get('error_message') or code} ({len(owned) - len(left)} of "
+                    f"{len(owned)} items of operation {chunk.operation_id} written; run again "
+                    "with the same output once it is raised to send the rest)",
+                )
             if operation["state"] != "completed":
                 if last:
                     raise LeanWarpCloudError(
@@ -718,45 +740,7 @@ def _verify(
                     )
                 work += again(owned, chunk.attempt + 1)
                 continue
-            answer = operation.get("result")
-            result = answer.get("result") if isinstance(answer, dict) else None
-            entries = result.get("results") if isinstance(result, dict) else None
-            if not isinstance(entries, list):
-                entries = []
-            by_custom = {
-                entry["custom_id"]: entry
-                for entry in entries
-                if isinstance(entry, dict) and isinstance(entry.get("custom_id"), str)
-            }
-            # The service answers each item once, with a batch status. Any other
-            # answer is refused whole, kept and never resent, so reading it back on
-            # resume charges nothing.
-            if (
-                len(entries) != len(chunk.items)
-                or by_custom.keys() != {item.id for item in chunk.items}
-                or not all(
-                    isinstance(entry.get("status"), str) and entry["status"] in _STATUSES
-                    for entry in by_custom.values()
-                )
-            ):
-                raise LeanWarpCloudError(
-                    502,
-                    "invalid_response",
-                    f"operation {chunk.operation_id} did not answer one result per item of "
-                    "its chunk, each with a known status; nothing of it was written",
-                )
-            lines, left = [], []
-            for item in owned:
-                entry = by_custom[item.id]
-                if last or entry.get("status") not in _UNFINISHED:
-                    lines.append(
-                        _line(item, entry, {**operation, "operation_id": chunk.operation_id})
-                    )
-                else:
-                    left.append(item)
-            run.write(lines)
-            with counting:
-                counts["written"] += len(lines)
+            left = _write(chunk, operation, owned, last=last)
             # Entries the batch's deadline left unchecked go again as a new chunk,
             # journaled before the operation that answered for them is deleted.
             follow = again(left, chunk.attempt + 1)
@@ -766,6 +750,54 @@ def _verify(
             with contextlib.suppress(LeanWarpError):
                 client.delete_operation(chunk.operation_id)
             work += follow
+
+    def _write(
+        chunk: _Chunk, operation: dict[str, Any], owned: list[_Item], *, last: bool
+    ) -> list[_Item]:
+        """Write the verdicts ``operation`` answered for ``owned``; return those it left
+        unchecked, unless this was their ``last`` attempt."""
+        answer = operation.get("result")
+        result = answer.get("result") if isinstance(answer, dict) else None
+        entries = result.get("results") if isinstance(result, dict) else None
+        if not isinstance(entries, list):
+            entries = []
+        by_custom = {
+            entry["custom_id"]: entry
+            for entry in entries
+            if isinstance(entry, dict) and isinstance(entry.get("custom_id"), str)
+        }
+        # The service answers each item once, with a batch status. Any other
+        # answer is refused whole, kept and never resent, so reading it back on
+        # resume charges nothing.
+        if (
+            len(entries) != len(chunk.items)
+            or by_custom.keys() != {item.id for item in chunk.items}
+            or not all(
+                isinstance(entry.get("status"), str) and entry["status"] in _STATUSES
+                for entry in by_custom.values()
+            )
+        ):
+            raise LeanWarpCloudError(
+                502,
+                "invalid_response",
+                f"operation {chunk.operation_id} did not answer one result per item of "
+                "its chunk, each with a known status; nothing of it was written",
+            )
+        lines, left = [], []
+        for item in owned:
+            entry = by_custom[item.id]
+            if last or entry.get("status") not in _UNFINISHED:
+                lines.append(_line(item, entry, {**operation, "operation_id": chunk.operation_id}))
+            else:
+                left.append(item)
+        run.write(lines)
+        with counting:
+            counts["written"] += len(lines)
+        return left
+
+    def _halted() -> None:
+        if run.stopped.is_set():
+            raise _Halted
 
     def _submit(chunk: _Chunk, workspace_id: str) -> dict[str, Any] | None:
         request = chunk.request or {}
@@ -783,20 +815,25 @@ def _verify(
             # its connection slack); a cutoff past that window leaves its timeouts
             # and retries as they are.
             deadline = None if remaining > client.resend_horizon else anchor + remaining
-            # The last check before a proof is sent, after its journaling.
+            # The last check before a proof is sent, after its journaling, and again
+            # before each of the client's own attempts: a run stopped meanwhile sends
+            # it no more, and its journal keeps it for the resumed run.
             if run.stopped.is_set():
                 return _STOPPED
             try:
-                return client.verify_batch(
-                    workspace_id,
-                    [item.code() for item in chunk.items],
-                    expected_revision=request["revision"],
-                    strict=request["strict"],
-                    timeout=request["timeout"],
-                    timeout_seconds=request["timeout_seconds"],
-                    idempotency_key=chunk.key,
-                    deadline=deadline,
-                )
+                with client.attempts_checked(_halted):
+                    return client.verify_batch(
+                        workspace_id,
+                        [item.code() for item in chunk.items],
+                        expected_revision=request["revision"],
+                        strict=request["strict"],
+                        timeout=request["timeout"],
+                        timeout_seconds=request["timeout_seconds"],
+                        idempotency_key=chunk.key,
+                        deadline=deadline,
+                    )
+            except _Halted:
+                return _STOPPED
             except LeanWarpTransportError:
                 if (chunk.journaled_at or 0) + REPLAY_SECONDS <= time.time():
                     return _TOO_OLD

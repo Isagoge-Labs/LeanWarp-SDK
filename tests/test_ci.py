@@ -373,6 +373,114 @@ def test_check_all_preserves_valid_partial_results_in_any_order(project, capsys)
     ]
 
 
+def test_check_all_tries_retryable_failures_again_and_tells_its_progress(project, capsys):
+    root, service = project
+    many_files(root, 4)
+    run(root, capsys, "connect")
+    capsys.readouterr()
+    memory = {"kind": "memory_limit", "retryable": True}
+    first = {
+        # Retryable: a larger worker may pass it.
+        "F000.lean": ("infrastructure_failure", memory),
+        # Not retryable: running it again cannot succeed.
+        "F001.lean": ("infrastructure_failure", {"kind": "internal", "retryable": False}),
+        # Out of its own time beside the others, and alone too.
+        "F002.lean": ("timeout", None),
+        # Retryable, and alone at the largest worker: no further try can succeed.
+        "F003.lean": ("infrastructure_failure", memory),
+    }
+    alone = {
+        "F000.lean": ("ok", None),
+        "F002.lean": ("timeout", None),
+        "F003.lean": ("infrastructure_failure", {**memory, "retryable": False}),
+    }
+    counted = {
+        "ok": "passed",
+        "timeout": "timed_out",
+        "infrastructure_failure": "infrastructure_failures",
+    }
+
+    def batch(body: dict[str, Any]) -> dict[str, Any]:
+        if body["kind"] != "check_files":
+            return {"status": "ok", "diagnostics": []}
+        files = body["payload"]["files"]
+        rows = []
+        for name in files:
+            status, failure = (alone if len(files) == 1 else first)[name]
+            rows.append(
+                {"file": name, "status": status, **({"failure": failure} if failure else {})}
+            )
+        counts = dict.fromkeys(
+            ["passed", "failed", "timed_out", "infrastructure_failures", "not_checked"], 0
+        )
+        for row in rows:
+            counts[counted[row["status"]]] += 1
+        status = "ok" if counts["passed"] == len(files) else "incomplete"
+        return {"status": status, **counts, "results": rows}
+
+    service.result_for = batch
+    code = cli.main(["--project", str(root), "check", "--all"])
+    output = capsys.readouterr()
+    report = json.loads(output.out)
+    everything = ["F000.lean", "F001.lean", "F002.lean", "F003.lean"]
+    sent = [
+        json.loads(r.content)["payload"]["files"]
+        for r in service.requests
+        if r.method == "POST" and r.url.path.endswith(("/run", "/operations"))
+    ]
+    # Each retryable failure and the shared timeout are sent again alone, once.
+    assert sent == [everything, ["F000.lean"], ["F002.lean"], ["F003.lean"]]
+    rows = {row["file"]: row for row in report["results"]}
+    assert rows["F000.lean"] == {"file": "F000.lean", "status": "ok", "rechecked": True}
+    assert rows["F001.lean"]["status"] == "infrastructure_failure"
+    assert "rechecked" not in rows["F001.lean"]
+    # The second try's own answer: no further try can succeed.
+    assert rows["F003.lean"]["rechecked"] and not rows["F003.lean"]["failure"]["retryable"]
+    assert (report["passed"], report["infrastructure_failures"], report["timed_out"]) == (1, 2, 1)
+    assert code == 4
+    # A timeout that stood names the longer file time to try.
+    assert "--file-timeout 300" in report["hint"]
+    # One line on stderr after each operation, a second try with no verdict too;
+    # stdout keeps the one JSON result.
+    assert output.err.splitlines() == [
+        "leanwarp: 4 of 4 files done: 0 passed, 0 failed, 4 without a verdict",
+        *3 * ["leanwarp: 4 of 4 files done: 1 passed, 0 failed, 3 without a verdict"],
+    ]
+    # At the most a file can have, a longer time is not offered.
+    report = run(root, capsys, "check", "--all", "--file-timeout", "300")[1]
+    assert "the most a file can have" in report["hint"]
+    assert "--file-timeout" not in report["hint"]
+
+
+def test_check_all_leaves_files_its_time_limit_cut_off_not_checked(project, capsys):
+    root, service = project
+    many_files(root, 6)
+    run(root, capsys, "connect")
+    cut_off = {"kind": "time_limit", "retryable": True}
+
+    def finished_one(body: dict[str, Any]) -> dict[str, Any]:
+        if body["kind"] != "check_files":
+            return {"status": "ok", "diagnostics": []}
+        files = body["payload"]["files"]
+        rows = [{"file": files[0], "status": "ok"}] + [
+            {"file": name, "status": "not_checked", "failure": cut_off} for name in files[1:]
+        ]
+        counts = {"passed": 1, "failed": 0, "timed_out": 0, "infrastructure_failures": 0}
+        return {"status": "incomplete", **counts, "not_checked": 5, "results": rows}
+
+    service.result_for = finished_one
+    code, report = run(root, capsys, "check", "--all")
+    sent = [
+        json.loads(r.content)["payload"]["files"]
+        for r in service.requests
+        if r.method == "POST" and r.url.path.endswith(("/run", "/operations"))
+    ]
+    # The batch's time limit, not the files, stopped them: none is sent again alone.
+    assert code == 4 and len(sent) == 1 and len(sent[0]) == 6
+    assert (report["passed"], report["not_checked"]) == (1, 5)
+    assert not any(entry.get("rechecked") for entry in report["results"])
+
+
 def test_check_all_reports_an_operation_that_outlived_its_wait(project, capsys, monkeypatch):
     root, service = project
     monkeypatch.setattr(session_module, "_BLOCK_GRACE_SECONDS", 0.5)
@@ -382,6 +490,15 @@ def test_check_all_reports_an_operation_that_outlived_its_wait(project, capsys, 
     code, report = run(root, capsys, "check", "--all", "--execution-timeout", "1")
     assert code == 3 and report["success"] is None and report["running"]
     assert report["not_checked"] == 70 and service.batches == 1
+
+
+def test_status_of_a_folder_never_connected_leaves_it_as_it_was(project, capsys):
+    root, service = project
+    before = sorted(path.name for path in root.iterdir())
+    code, result = run(root, capsys, "status")
+    assert code == 2 and "not connected" in result["message"]
+    assert sorted(path.name for path in root.iterdir()) == before
+    assert service.requests == []
 
 
 def test_check_all_needs_files(tmp_path):
@@ -752,3 +869,60 @@ def test_check_all_counts_every_status_and_exits_on_the_decision(
     assert all(bool(row.get("rechecked")) == shared for row in timeouts)
     assert len(report["operations"]) == 1 + shared * len(timeouts)
     assert report["infrastructure_failures"] == entries.count("infrastructure_failure")
+
+
+# A batch the spending cap stopped, as the API serializes one that keeps its rows.
+BUDGET_STOPPED = Path(__file__).parent / "fixtures/budget-stopped-batch.json"
+
+
+@pytest.mark.parametrize("kept", [True, False])
+def test_a_batch_the_spending_cap_stopped_shows_the_rows_it_kept(
+    project, capsys, monkeypatch, kept
+):
+    """Its rows count where the API keeps them; an API that keeps none leaves every
+    file of the batch `not_checked`. Either way the batches stop there."""
+    root, service = project
+    for name in ("A", "Bad", "Zeta", "Zoo"):
+        (root / f"{name}.lean").write_text(f"theorem {name.lower()} : True := trivial\n")
+    monkeypatch.setattr(session_module, "MAX_BATCH_FILES", 3)
+    assert run(root, capsys, "connect")[0] == 0
+    recorded = json.loads(BUDGET_STOPPED.read_text())
+    submitted = service._submit
+
+    def stopped_by_the_cap(body: dict[str, Any]) -> dict[str, Any]:
+        operation = submitted(body)
+        if body["kind"] != "check_files":
+            return operation
+        envelope = {**recorded["result"], **{key: operation[key] for key in ("operation_id",)}}
+        envelope["revision"] = operation["revision"]
+        service.operation = {
+            **recorded,
+            **{key: operation[key] for key in ("operation_id", "workspace_id", "revision")},
+            "base_sha256": operation["base_sha256"],
+            "result": envelope if kept else None,
+        }
+        return service.operation
+
+    service._submit = stopped_by_the_cap
+    code, shown = run(root, capsys, "check-files", "A.lean", "Bad.lean", "Main.lean")
+    # check-files shows the failure with the rows it kept, and no verdict.
+    assert code == 4
+    assert (shown["state"], shown["error_code"]) == ("failed", "leanwarp_budget_exceeded")
+    rows = (shown["result"] or {}).get("result", {}).get("results")
+    assert rows == (recorded["result"]["result"]["results"] if kept else None)
+
+    sent = len(service.receipts)
+    code, report = run(root, capsys, "check", "--all")
+    # One batch was sent: the cap would refuse the rest and any second look.
+    assert len(service.receipts) == sent + 1
+    assert report["stopped"].startswith("leanwarp_budget_exceeded: This workspace has reached")
+    counts = [report[name] for name in ("passed", "failed", "not_checked")]
+    if kept:
+        assert counts == [1, 1, 3] and code == 1
+        assert [(row["file"], row["status"]) for row in report["results"]] == [
+            ("A.lean", "ok"),
+            ("Bad.lean", "error"),
+            ("Main.lean", "not_checked"),
+        ]
+    else:
+        assert counts == [0, 0, 5] and code == 4 and report["results"] == []

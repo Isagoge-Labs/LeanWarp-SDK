@@ -63,7 +63,13 @@ from .errors import (
     WaitError,
     reworded,
 )
-from .outcome import BATCH_COUNTERS, OperationOutcome, judge_batch, reported
+from .outcome import (
+    BATCH_COUNTERS,
+    OperationOutcome,
+    financially_stopped,
+    judge_batch,
+    reported,
+)
 from .project import listed_toolchains, newest_toolchain, project_lean_options
 from .resources import published_worker_resources
 from .sources import (
@@ -1566,7 +1572,10 @@ class ProjectSession:
         return result
 
     def status(self, *, operation_id: str | None = None) -> dict[str, Any]:
-        """The workspace and an operation: the latest, or the one named."""
+        """The workspace and an operation: the latest, or the one named. A folder
+        never connected is told so, and left as it was."""
+        if not os.path.lexists(self.directory):
+            self._workspace({})
         with self._locked() as state:
             return self._status(state, operation_id)
 
@@ -2003,8 +2012,12 @@ class ProjectSession:
         timeout_seconds: int | None = None,
         file_timeout: int | None = None,
         cache: bool = True,
+        progress: Callable[[Mapping[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         """Check every Lean file of this project, as one result.
+
+        Its files are those the project uploads: its top-level ``.gitignore`` and
+        ``.leanwarpignore`` leave others out.
 
         Files go in sorted order, up to 64 to a ``check_files`` operation, each run
         to completion before the next, since a workspace runs one operation at a
@@ -2013,7 +2026,9 @@ class ProjectSession:
         operation. The counts (`passed`, `failed`, `timed_out`,
         `infrastructure_failures`, `not_checked`) count every file once: a file
         an operation did not report on, because it failed or was cancelled, is
-        `not_checked`. ``status`` is ``ok``, ``failed`` (a file was refused) or
+        `not_checked`. A batch the workspace's spending cap or the account's
+        credit stopped counts the rows it kept, and the batches stop there, with
+        ``stopped`` saying why. ``status`` is ``ok``, ``failed`` (a file was refused) or
         ``incomplete``, and ``success`` and ``decided`` follow it as for one
         ``check_files`` operation. Both are null if an operation outlived its
         wait (see `block_seconds`); its files and the rest are then
@@ -2022,9 +2037,13 @@ class ProjectSession:
         If the project's configuration changes between batches, the rest are
         ``not_checked`` and ``stopped`` says why.
 
-        A file that is ``timeout`` among a batch's other files is checked again on
-        its own, once, after the batches: its row is then that check's, with
-        ``rechecked`` set, and is ``timeout`` only if it timed out alone too.
+        A file that is ``timeout`` among a batch's other files, or whose own
+        ``failure.retryable`` is true, is checked again on its own, once, after the
+        batches (not one a batch's time limit left ``not_checked``): its row is then
+        that check's, with ``rechecked`` set, except that a ``timeout`` stands when
+        the file had no verdict alone either. ``hint`` says
+        how to give files that timed out longer.
+        ``progress``, when given, is told the counts so far after each operation.
 
         A strict check reuses this folder's record (see `check_cache`) unless not
         ``cache``: a file that passed before, with itself and every project file it
@@ -2074,8 +2093,32 @@ class ProjectSession:
             pending = [path for path in files if path not in cached]
             order = {path: number for number, path in enumerate(files)}
 
-            def in_order() -> None:
+            def finish() -> None:
+                """The report's last touches, however it ends: its rows in the project's
+                order, and how to give files that timed out longer."""
                 report["results"].sort(key=lambda entry: order.get(entry["file"], len(order)))
+                if not report["timed_out"]:
+                    return
+                spent = file_timeout or 60
+                if spent >= MAX_FILE_TIMEOUT_SECONDS:
+                    report["hint"] = (
+                        f"{report['timed_out']} file(s) used all {spent} seconds of Lean's work, "
+                        "the most a file can have, so no longer time is possible"
+                    )
+                    return
+                draft = "" if strict else " --draft"
+                report["hint"] = (
+                    f"{report['timed_out']} file(s) used all {spent} seconds of Lean's work "
+                    f"they had: check one with `leanwarp check-files FILE{draft} --file-timeout "
+                    f"{MAX_FILE_TIMEOUT_SECONDS}`, or all again with `leanwarp check --all{draft} "
+                    f"--file-timeout {MAX_FILE_TIMEOUT_SECONDS}`"
+                )
+
+            def told() -> None:
+                """The counts so far, to whoever watches; it changes nothing here."""
+                if progress is not None:
+                    with suppress(Exception):
+                        progress({name: report[name] for name in ("files", *_COUNTS)})
 
             total = len(files) + len(cannot_check)
             report: dict[str, Any] = {
@@ -2161,8 +2204,11 @@ class ProjectSession:
                 entries = result.get("results")
                 counts = [result.get(name) for name in _COUNTS]
                 valid = [count for count in counts if type(count) is int and count >= 0]
+                completed = outcome.operation.get("state") == "completed"
                 if not (
-                    outcome.operation.get("state") == "completed"
+                    # A batch the money ran out on keeps the rows it finished, the
+                    # rest `not_checked`, as a completed one has them all.
+                    (completed or financially_stopped(operation))
                     # Another command may reconnect meanwhile: a batch counts only if it
                     # ran where the report says.
                     and outcome.operation.get("workspace_id") == workspace
@@ -2195,7 +2241,7 @@ class ProjectSession:
                     return None
                 # Only a batch whose worker named the identity the keys were made
                 # with: one that ran on another build vouches for nothing here.
-                if keys and outcome.operation.get("check_identity") == identity:
+                if completed and keys and outcome.operation.get("check_identity") == identity:
                     record.record_passes(keys, entries, operation["operation_id"])
                 return entries
 
@@ -2214,29 +2260,40 @@ class ProjectSession:
                     report.update(running=operation["operation_id"])
                     report["not_checked"] += len(pending) - start
                     report["operations"].append(summary(reported(operation)))
-                    in_order()
+                    finish()
                     return report
                 entries = counted(operation, chunk)
                 if entries is None:
                     # A failed or cancelled operation, or one whose counts do not
                     # cover its files, checked nothing it can vouch for.
                     report["not_checked"] += len(chunk)
-                    continue
-                if len(chunk) > 1:
-                    shared.update(entry["file"] for entry in entries)
-                report["results"].extend(entries)
-                for name, statuses in BATCH_COUNTERS.items():
-                    report[name] += sum(entry["status"] in statuses for entry in entries)
+                else:
+                    if len(chunk) > 1:
+                        shared.update(entry["file"] for entry in entries)
+                    report["results"].extend(entries)
+                    for name, statuses in BATCH_COUNTERS.items():
+                        report[name] += sum(entry["status"] in statuses for entry in entries)
+                told()
+                if financially_stopped(operation):
+                    # The spending cap or the credit that stopped it would refuse the
+                    # rest too, and their second looks.
+                    report["stopped"] = _stopped_by(operation)
+                    report["not_checked"] += len(pending) - start - len(chunk)
+                    break
             else:
-                # A file that ran out of its own time among the batch's other files may only
-                # have been slowed by the others: checked again alone, once, it is a
-                # `timeout` only if it times out there too.
-                timed_out = [
+                # Checked again alone, once: a file that ran out of its own time beside
+                # the batch's other files, which may only have been slowed by them (a
+                # `timeout` only if it times out there too), and any whose own failure
+                # says running it again can succeed, such as a worker's memory limit. A
+                # file the batch's time limit cut off or never reached is `not_checked`
+                # (`time_limit`): the batch's failure, not the file's, so it stays.
+                again = [
                     index
                     for index, entry in enumerate(report["results"])
-                    if entry.get("status") == "timeout" and entry["file"] in shared
+                    if (entry.get("status") == "timeout" and entry["file"] in shared)
+                    or (entry.get("status") != "not_checked" and _retryable(entry.get("failure")))
                 ]
-                for index in timed_out:
+                for index in again:
                     before = report["results"][index]
                     try:
                         operation = run([before["file"]])
@@ -2246,19 +2303,26 @@ class ProjectSession:
                     if not OperationOutcome(operation).terminal:
                         report.update(running=operation["operation_id"])
                         report["operations"].append(summary(reported(operation)))
-                        in_order()
+                        finish()
                         return report
                     entries = counted(operation, [before["file"]])
-                    if entries is None or entries[0]["status"] in _NO_VERDICT:
-                        # No answer alone: the batch's `timeout` stands.
-                        continue
-                    (after,) = entries
-                    report["results"][index] = {**after, "rechecked": True}
-                    for name, statuses in BATCH_COUNTERS.items():
-                        report[name] += (after["status"] in statuses) - (
-                            before["status"] in statuses
-                        )
-            in_order()
+                    if financially_stopped(operation):
+                        report["stopped"] = _stopped_by(operation)
+                    # A timeout stands unless the file had a verdict alone; any other row
+                    # is the second try's, which says whether to try once more.
+                    if entries is not None and (
+                        before["status"] != "timeout" or entries[0]["status"] not in _NO_VERDICT
+                    ):
+                        (after,) = entries
+                        report["results"][index] = {**after, "rechecked": True}
+                        for name, statuses in BATCH_COUNTERS.items():
+                            report[name] += (after["status"] in statuses) - (
+                                before["status"] in statuses
+                            )
+                    told()
+                    if "stopped" in report:
+                        break
+            finish()
             status = (
                 "ok"
                 if report["passed"] == total
@@ -2625,6 +2689,20 @@ def _environment_report(environment: Mapping[str, Any]) -> dict[str, Any]:
 # A batch's counts, which partition its files.
 _COUNTS = tuple(BATCH_COUNTERS)
 _NO_VERDICT = BATCH_COUNTERS["not_checked"] | BATCH_COUNTERS["infrastructure_failures"]
+
+
+def _stopped_by(operation: Mapping[str, Any]) -> str:
+    """Why the batches stopped, in the service's words where it gave them."""
+    message = operation.get("error_message")
+    code = operation["error_code"]
+    return f"{code}: {message}" if isinstance(message, str) and message else code
+
+
+def _retryable(failure: object) -> bool:
+    """Whether an entry's ``failure`` says running it again can succeed."""
+    return isinstance(failure, dict) and failure.get("retryable") is True
+
+
 # What a cached pass is worth, said in every report that holds one.
 _CACHED_NOTE = (
     "Files marked cached were not checked again: .leanwarp/check-cache.json, a local "

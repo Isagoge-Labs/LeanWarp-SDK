@@ -40,9 +40,10 @@ from .errors import (
     SessionError,
     UsageError,
 )
-from .outcome import Judgement, OperationOutcome, reported
+from .outcome import BATCH_COUNTERS, Judgement, OperationOutcome, reported
 from .resources import published_worker_resources
 from .session import (
+    MAX_FILE_TIMEOUT_SECONDS,
     MAX_INLINE_WAIT_SECONDS,
     ProjectSession,
     block_seconds,
@@ -107,34 +108,60 @@ exit codes:
 
 in CI:
   leanwarp connect --ephemeral     a workspace for this job alone
-  leanwarp check --all             every file; waits for the result
+  leanwarp check --all --no-cache  every file again; waits for the result
   leanwarp stop --delete           always, last: leaves nothing behind
 
 AI agents: run `leanwarp skill` for the full workflow."""
 
 
 def _build_progress() -> Callable[[Mapping[str, Any]], None]:
-    """One line on stderr per change in the build connect waits on, and every few
-    minutes while it lasts, with the time waited; stdout keeps the one JSON result."""
+    """One line on stderr as the project's files start to upload, then one per change
+    in the build connect waits on, and every few minutes while it lasts, with the
+    environment's ID and the time waited; stdout keeps the one JSON result."""
     began = time.monotonic()
 
     def report(environment: Mapping[str, Any]) -> None:
         phase = environment.get("phase") or "queued"
-        # The paths the configuration reads, in the project or outside it.
-        asked = len(environment.get("input_requests") or ())
-        reads = (
-            f"; sending {asked} path(s) its configuration reads from this machine" if asked else ""
-        )
-        waited = int(time.monotonic() - began) // 60
+        if phase == "uploading":
+            line = (
+                f"checking this project's {environment.get('files')} files "
+                f"({int(environment.get('bytes') or 0) / 1e6:.1f} MB) and uploading those "
+                "LeanWarp lacks"
+            )
+        else:
+            # The paths the configuration reads, in the project or outside it.
+            asked = [str(path) for path in environment.get("input_requests") or ()]
+            reads = (
+                f"; sending what its configuration reads from this machine: {', '.join(asked)}"
+                if asked
+                else ""
+            )
+            waited = int(time.monotonic() - began) // 60
+            line = (
+                f"building this project's environment {environment.get('environment_id')} "
+                f"({phase}, {waited} min waited){reads}"
+            )
         # A note for whoever watches: a stream that cannot take it changes nothing.
         with contextlib.suppress(OSError, ValueError):
-            sys.stderr.write(
-                f"leanwarp: building this project's environment ({phase}, {waited} min "
-                f"waited){reads}\n"
-            )
+            sys.stderr.write(f"leanwarp: {line}\n")
             sys.stderr.flush()
 
     return report
+
+
+def _check_progress(counts: Mapping[str, Any]) -> None:
+    """One line on stderr after each operation of `check --all`; stdout keeps the one
+    JSON result."""
+    done = sum(counts[name] for name in BATCH_COUNTERS)
+    unsettled = done - counts["passed"] - counts["failed"]
+    line = (
+        f"leanwarp: {done} of {counts['files']} files done: {counts['passed']} passed, "
+        f"{counts['failed']} failed, {unsettled} without a verdict\n"
+    )
+    # A note for whoever watches: a stream that cannot take it changes nothing.
+    with contextlib.suppress(OSError, ValueError):
+        sys.stderr.write(line)
+        sys.stderr.flush()
 
 
 _BLOCK_HELP = (
@@ -152,6 +179,19 @@ def _wait_seconds(value: str) -> float:
         raise argparse.ArgumentTypeError(
             f"must be between 0 and {MAX_INLINE_WAIT_SECONDS} seconds; "
             "run `leanwarp wait` to wait longer"
+        )
+    return seconds
+
+
+def _entry_seconds(value: str) -> int:
+    """A file's or proof's own time, refused here at the service's bound."""
+    try:
+        seconds = int(value)
+    except ValueError:
+        seconds = 0
+    if not 1 <= seconds <= MAX_FILE_TIMEOUT_SECONDS:
+        raise argparse.ArgumentTypeError(
+            f"must be a whole number of seconds from 1 to {MAX_FILE_TIMEOUT_SECONDS}"
         )
     return seconds
 
@@ -281,7 +321,9 @@ def parser() -> argparse.ArgumentParser:
     check.add_argument(
         "--all",
         action="store_true",
-        help="check every Lean file of the project, as one result; waits until it is done",
+        help="check every Lean file the project uploads, as one result, with a line on stderr "
+        "after each batch of up to 64; waits until it is done. To check fewer, list "
+        "folders to leave out in .leanwarpignore (git's syntax)",
     )
     check.add_argument(
         "--draft",
@@ -293,7 +335,7 @@ def parser() -> argparse.ArgumentParser:
     )
     check.add_argument(
         "--file-timeout",
-        type=int,
+        type=_entry_seconds,
         metavar="SECONDS",
         help=(
             "with --all: seconds of Lean's own work per file, not LeanWarp's re-check, "
@@ -490,7 +532,7 @@ def parser() -> argparse.ArgumentParser:
     )
     batch.add_argument(
         "--file-timeout",
-        type=int,
+        type=_entry_seconds,
         metavar="SECONDS",
         help="seconds of Lean's own work per file, not LeanWarp's re-check, 1 to 300 (default 60)",
     )
@@ -511,7 +553,7 @@ def parser() -> argparse.ArgumentParser:
     )
     proofs.add_argument(
         "--proof-timeout",
-        type=int,
+        type=_entry_seconds,
         metavar="SECONDS",
         help="seconds of Lean's own work per proof, not LeanWarp's re-check, 1 to 300 (default 60)",
     )
@@ -982,7 +1024,9 @@ def main(argv: list[str] | None = None) -> int:
                 _emit(cloud.versions())
                 return 0
             if args.command == "environments":
-                _emit(cloud.environments())
+                listed = cloud.environments()
+                # Newest first: the build in progress leads.
+                _emit({**listed, "environments": listed["environments"][::-1]})
                 return 0
             if args.command in {"account", "resources"}:
                 _emit(
@@ -1044,6 +1088,7 @@ def main(argv: list[str] | None = None) -> int:
                     timeout_seconds=args.execution_timeout,
                     file_timeout=args.file_timeout,
                     cache=not args.no_cache,
+                    progress=_check_progress,
                 )
                 _emit(report)
                 return Judgement(success=report["success"], decided=report["decided"]).exit_code

@@ -7,9 +7,11 @@ import json
 import os
 import re
 import threading
+import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -61,6 +63,24 @@ class Service:
         self.deleted_operations: list[str] = []
         # The base a workspace's operations ran on, if it has one.
         self.base: str | None = None
+        # The next chunk fails with this financial code after its first two entries,
+        # keeping their rows only when `kept`, as the API does.
+        self.financial: str | None = None
+        self.kept = True
+        # Only the chunk holding this item is stopped, when set.
+        self.financial_item: str | None = None
+        # A read of the operation holding `gated` waits for `gate`.
+        self.gated: str | None = None
+        self.gate = threading.Event()
+        self.holding: dict[str, list[str]] = {}
+        # Reads wait until this many chunks have been charged.
+        self.charged_before_reads = 0
+        # The first send of a chunk of exactly these items announces itself on
+        # `sending`, waits for `gate`, then never connects.
+        self.unconnected: list[str] | None = None
+        self.sending = threading.Event()
+        # A read of the operation holding this item waits for `sending`.
+        self.after_sending: str | None = None
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path.removeprefix("/v1/leanwarp/")
@@ -111,6 +131,11 @@ class Service:
             if existing is None:
                 body = json.loads(request.content)
                 codes = body["payload"]["codes"]
+                if [code["custom_id"] for code in codes] == self.unconnected:
+                    self.unconnected = None
+                    self.sending.set()
+                    assert self.gate.wait(5)
+                    raise httpx.ConnectError("refused", request=request)
                 self.charged.append([code["custom_id"] for code in codes])
                 existing = self.keys[(match[1], key)] = f"op{len(self.operations)}"
                 results = []
@@ -128,6 +153,22 @@ class Service:
                     "result": self.answer({"result": {"status": "ok", "results": results}}),
                     **({"base_sha256": self.base} if self.base else {}),
                 }
+                self.holding[existing] = [code["custom_id"] for code in codes]
+                if self.financial is not None and (
+                    self.financial_item is None or self.financial_item in self.holding[existing]
+                ):
+                    for entry in results[2:]:
+                        entry["status"] = "not_checked"
+                    self.operations[existing].update(
+                        state="failed",
+                        error_code=self.financial,
+                        error_message="This workspace has reached its spending cap.",
+                        retryable=False,
+                        result={"result": {"status": "incomplete", "results": results}}
+                        if self.kept
+                        else None,
+                    )
+                    self.financial = None
             return httpx.Response(202, json={**self.operations[existing], "state": "queued"})
         if match := re.fullmatch(r"operations/(op\d+)", path):
             if request.method == "DELETE":
@@ -138,6 +179,14 @@ class Service:
                 return httpx.Response(204)
             if match[1] in self.removed:
                 return httpx.Response(404, json={"error": {"code": "not_found"}})
+            deadline = time.monotonic() + 5
+            while len(self.charged) < self.charged_before_reads:
+                assert time.monotonic() < deadline
+                time.sleep(0.005)
+            if self.gated in self.holding.get(match[1], ()):
+                assert self.gate.wait(5)
+            if self.after_sending in self.holding.get(match[1], ()):
+                assert self.sending.wait(5)
             self.reads += 1
             if self.reads in self.kill_on_read:
                 raise Killed
@@ -774,3 +823,72 @@ def test_a_journal_from_before_environments_is_named_not_resumed(tmp_path: Path)
         earlier(given)
         with pytest.raises(UsageError, match=r"earlier SDK.*new output$"):
             api.verify_many(items(2), output=given, workspace_ids=["w7"])
+
+
+@pytest.mark.parametrize("kept", [True, False])
+def test_a_chunk_the_spending_cap_stopped_writes_its_kept_rows_and_resumes_the_rest(
+    tmp_path: Path, kept: bool
+) -> None:
+    service = Service()
+    service.financial, service.kept = "leanwarp_budget_exceeded", kept
+    output = tmp_path / "verdicts.jsonl"
+    with LeanWarpCloud(
+        "secret", base_url="https://cloud.example", transport=httpx.MockTransport(service.handle)
+    ) as api:
+        # Not sent again at once: the cap would refuse it too.
+        with pytest.raises(LeanWarpCloudError, match="spending cap") as stopped:
+            api.verify_many(items(3), output=output, environment_id="b", workspaces=1)
+        assert stopped.value.code == "leanwarp_budget_exceeded"
+        assert service.charged == [["p0", "p1", "p2"]]
+        written = output.read_text().splitlines() if output.exists() else []
+        assert [json.loads(line)["id"] for line in written] == (["p0", "p1"] if kept else [])
+        # Once the cap is raised, the same output sends only what has no verdict.
+        summary = api.verify_many(items(3), output=output, environment_id="b", workspaces=1)
+    assert service.charged[1:] == ([["p2"]] if kept else [["p0", "p1", "p2"]])
+    assert summary["skipped"] == (2 if kept else 0)
+    lines = {json.loads(line)["id"]: json.loads(line) for line in output.read_text().splitlines()}
+    assert sorted(lines) == ["p0", "p1", "p2"]
+    assert (lines["p0"]["passed"], lines["p1"]["passed"]) == (False, True)
+
+
+@pytest.mark.parametrize("sending", [False, True])
+def test_a_financial_stop_in_one_lane_sends_nothing_more_in_another(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sending: bool
+) -> None:
+    from leanwarp_cloud import bulk
+
+    service = Service()
+    service.financial, service.financial_item = "leanwarp_budget_exceeded", "p0"
+    service.unchecked_once = {"p65"}
+    # Both lanes have sent their chunk before either is read.
+    service.charged_before_reads = 2
+    if sending:
+        # The other lane is sending its follow-up for p65 when the stop is read:
+        # its first attempt never connects, and the client's retry is not sent.
+        service.unconnected, service.after_sending = ["p65"], "p0"
+    else:
+        # The other lane's chunk is read only once the stopped lane has journaled its
+        # own rest: its follow-up for p65 would be the next send.
+        service.gated = "p64"
+    record = bulk._Run.record
+
+    def recorded(run: Any, line: dict[str, Any]) -> None:
+        record(run, line)
+        if line.get("type") == "chunk" and "p2" in line["ids"] and line["attempt"] == 1:
+            service.gate.set()
+
+    monkeypatch.setattr(bulk._Run, "record", recorded)
+    output = tmp_path / "verdicts.jsonl"
+    with LeanWarpCloud(
+        "secret", base_url="https://cloud.example", transport=httpx.MockTransport(service.handle)
+    ) as api:
+        with pytest.raises(LeanWarpCloudError, match="spending cap"):
+            api.verify_many(items(70), output=output, environment_id="b", workspaces=2)
+        assert sorted(map(len, service.charged)) == [6, 64]
+        service.charged_before_reads = 0
+        written = {json.loads(line)["id"] for line in output.read_text().splitlines()}
+        # The other lane wrote what it had; its unchecked item waits for the resume.
+        assert {"p0", "p1", "p64", "p66"} <= written and "p65" not in written
+        api.verify_many(items(70), output=output, environment_id="b", workspaces=2)
+    resent = sorted(identifier for chunk in service.charged[2:] for identifier in chunk)
+    assert resent == sorted(["p65", *(f"p{index}" for index in range(2, 64))])

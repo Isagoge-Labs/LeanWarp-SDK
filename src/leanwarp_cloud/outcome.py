@@ -102,6 +102,19 @@ class Judgement:
         return 1 if self.decided else 4
 
 
+# What an operation fails with when the workspace's spending cap or the account's
+# credit stops it. A batch keeps the entries it finished, the rest `not_checked`;
+# another attempt is refused too until the cap or the credit changes.
+FINANCIAL_STOP_CODES = frozenset({"leanwarp_budget_exceeded", "leanwarp_insufficient_credit"})
+
+
+def financially_stopped(operation: Mapping[str, Any]) -> bool:
+    """Whether the workspace's spending cap or the account's credit failed ``operation``."""
+    return (
+        operation.get("state") == "failed" and operation.get("error_code") in FINANCIAL_STOP_CODES
+    )
+
+
 RUNNING = Judgement(success=None, decided=None)
 UNDECIDED = Judgement(success=False, decided=False)
 

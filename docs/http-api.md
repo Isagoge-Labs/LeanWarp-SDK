@@ -164,6 +164,12 @@ returns each key's `operations` submitted and the `worker_seconds` they held a
 worker over the last `N` hours. Per-key use is kept for 90 days, even after the
 operations themselves are deleted.
 
+The environment list is paged, oldest first. It takes `limit` (1 to 100,
+default 50) and returns `{"environments": […]}`. To read the next page, pass the
+last environment's `created_at` as `after_created_at` and its `environment_id`
+as `after_id`; send both or neither. A page with fewer than `limit` environments
+is the last.
+
 The operation list takes `limit` (1 to 25, default 25) and `cursor`. It returns
 `{"operations": […], "next_cursor": …}`. To read the next, older page, pass
 `next_cursor` back unchanged. It is `null` after the last page. A page can hold
@@ -260,6 +266,10 @@ finished entries are read once more (up to 5 seconds, after the 4-second
 settlement): recovered entries are published as above and the worker is
 retired (the next operation starts a new one); if that read fails too, the
 operation fails with `operation_timeout`.
+A batch that a spending cap or a lack of credit stops while it runs keeps the
+entries it finished too: `state` is `failed`, `error_code` is
+`leanwarp_budget_exceeded` or `leanwarp_insufficient_credit`, and `result` holds
+them, if it finished any.
 Where it is known, `execution.stopped_by` says what stopped the batch: `caller` (a
 request to cancel it) or `time_limit`. Every entry the time limit cut off or
 never reached is `not_checked` with `failure.kind` `time_limit` and `retryable:
@@ -598,7 +608,7 @@ read `result.result.status`. Every verification result (a `check`, each
 | `ok` | yes | Accepted. Strict: by the checker, which re-checks every declaration with Lean's kernel. Draft: Lean elaborated it. |
 | `error` | yes | Lean reported errors; `diagnostics` are Lean's. |
 | `rejected` | yes | Elaborated but refused; `failure.kind` says why. |
-| `timeout` | no | It had its whole requested time and did not finish. |
+| `timeout` | no | It had its whole requested time and did not finish. `diagnostics` keep what Lean printed before then, when Lean returned it. |
 | `infrastructure_failure` | no | LeanWarp could not complete the check, or Lean stopped reading the source before its end (`incomplete_reading`). |
 | `not_checked` | no | Never started, or started with less than its requested time and did not finish. |
 
@@ -618,6 +628,13 @@ answer: exceeding `maxHeartbeats` or `maxRecDepth` is `error` for a proof and
 `rejected` with `target_elaboration` for a target. Only wall-clock time, memory,
 native stack depth, a lost process and a source Lean did not read to its end are
 non-verdicts.
+
+A strict check audits the axioms of every declaration, each `example` included.
+An `axioms` rejection's `failure.message` ends with LeanWarp's reason
+(`LeanWarp reported: …`), cut to 2,000 characters. A file whose expected error
+leaves a `sorry` in an `example`, such as a `#guard_msgs` test of an elaboration
+error, cannot pass a strict check. It passes a draft check (`"strict": false`),
+as it passes `lake build`.
 
 A batch's `status` is `ok` when every entry is, `failed` when at least one was
 refused (`error` or `rejected`), and otherwise `incomplete`. `passed`, `failed`
@@ -664,7 +681,10 @@ time (`worker_start_timeout`) keeps how far it got: `port_ms` (part of `ready_ms
 until the worker first answered, once it had unpacked its libraries and set its
 limits; absent if it never did), and `isolation_ms` and `library_ms` once it
 reported them. Parts of `run_ms` appear when they were timed: `local_imports_ms`
-(building the project's own imported files), `elaboration_ms` (checks: importing
+(building the project's own imported files; it counts against the operation's
+`timeout_seconds`), with `local_imports_modules` (how many of the project's own
+modules that covered) and `local_imports_rebuilt` (how many of them Lean built
+rather than reuse), `elaboration_ms` (checks: importing
 and checking the file), with `imports_ms` (loading the imports, such as Mathlib)
 inside it for draft and strict checks when measured (zero is a measurement),
 `export_ms` and `checker_ms` (LeanWarp's independent re-check of a strict check:

@@ -104,7 +104,10 @@ Upload the listing and the files it names the way `upload_required` asks, at mos
 The environment names its `base` (`name`, `sha256`, `project`). Its `project` counts
 the project's modules (`modules`), those built and kept for reuse (`built`), those
 that compiled but are built again in each workspace because they read other files or
-code the build made (`excluded`), and names the first that did not compile (`failed`). `GET /environments/{environment_id}/base` returns the
+code the build made (`excluded`), and names the first that did not compile (`failed`).
+`module_files` says which of the listing's files those modules are: one bit for each
+path in sorted order, the first the highest bit of the first byte, in base64 (null
+from an older build). `GET /environments/{environment_id}/base` returns the
 listing: check its digest before you use it. A workspace's `files` then lists only
 its differences, with `null` for a deleted file, beside `base_sha256`, and each
 operation carries the `base_sha256` it ran on.
@@ -194,7 +197,7 @@ start at 1, and columns count characters (Unicode code points).
 | `proof_states` | `file`, `cursor` (default 0: the page's first tactic), `max_bytes` (4096 to 524288, default 262144). One page of every tactic Lean ran in the file, from the revision's checked elaboration. |
 | `suggest` | `file`, `line`, `column`. Optional `tactics` (1 to 32) to use instead of LeanWarp's portfolio, and `timeout_ms` per tactic (learned budgets by default; up to 30 seconds for `exact?`, `apply?` and `rw?`). Near the operation's limit, tactics tried together share the time left. |
 | `extract_decls` | `file`. |
-| `sorry2lemma` | `file`, `max_extractions` (1 to 256, default 64), optional `name_prefix`, `strict_final_check` (default `false`). In the result `operation_timed_out` says whether the operation's time ran out, perhaps only in the last check. Targets not tried are `skipped`; a target that time stopped says what ran out in `timed_out` (`file` or `operation`). In this and the three kinds below, a result too large to return leaves out skipped entries of `targets`, counted in `targets_omitted`; `skipped` still counts all. Except for `repair_proofs`, `timed_out` on the result itself is `file` when one check of the whole file took too long: no targets were found and `status` is `failed`. For `sorry2lemma`, `status` is `extracted` only if `final_check` and, if requested, `strict_final_check` each ended `ok`, `error` or `rejected`; if one did not and at least one target was extracted, it is `partial`. |
+| `sorry2lemma` | `file`, `max_extractions` (1 to 256, default 64), optional `name_prefix`, `strict_final_check` (default `false`). In the result `operation_timed_out` says whether the operation's time ran out, perhaps only in the last check. Targets not tried are `skipped`; one skipped because it cannot be lifted says why in `skip_reason`, as does a `have2lemma` target; a target that time stopped says what ran out in `timed_out` (`file` or `operation`). In this and the three kinds below, a result too large to return leaves out skipped entries of `targets`, counted in `targets_omitted`; `skipped` still counts all. Except for `repair_proofs`, `timed_out` on the result itself is `file` when one check of the whole file took too long: no targets were found and `status` is `failed`. For `sorry2lemma`, `status` is `extracted` only if `final_check` and, if requested, `strict_final_check` each ended `ok`, `error` or `rejected`; if one did not and at least one target was extracted, it is `partial`. |
 | `have2lemma` | `file`, `max_extractions` (1 to 256, default 64), optional `name_prefix`. Its result reports time as that of `sorry2lemma` does, and time that ran out during the audit as `repair_proofs` does. |
 | `simplify_proofs` | `file`. Optional `tactics` (1 to 32, without `sorry` or `admit`) instead of LeanWarp's default list, `timeout_ms` per attempt (1 to 60000; without it each tactic has its own budget, from 50 ms for `rfl` to 2 seconds for `aesop`, `grind` and `nlinarith`), which counts only while Lean is on the theorem the attempt changes, plus time for the rest of that theorem, `max_simplifications` (1 to 256, default 16), `min_reduction_bytes` (default 1). |
 | `repair_proofs` | `file`. Optional `tactics` (1 to 32, without `sorry` or `admit`) instead of LeanWarp's default list, `timeout_ms` per attempt (1 to 60000; without it each tactic has its own budget, as for `simplify_proofs`), `max_repairs` (1 to 256, default 16). The operation attempts repairs within its time budget and repair limit; remaining holes can be `skipped`. Each theorem it edits must end complete. An edit that fails LeanWarp's audit is left out: its target is `rejected` with `reason` and, if one decided it, `blocked_by`; the rest is audited again before it is returned. If the whole result is `rejected`, every target that had an edit is `rejected` too, and the `reason` is on the result. The results of both list each target's `attempts` with the `timeout_ms` each had and, when time ran out, what did (`timed_out`: `declaration`, `file` or `operation`); `operation_timed_out` says whether the operation's time ran out. If that was during the attempts, edits found by then are returned only if a check of the whole file passes; during the audit, `status` is `rejected` with reason `recheck_incomplete`, the targets say what was tried, and no file is returned. |
@@ -205,9 +208,11 @@ Any `payload` may also carry `lean_options`, an object of Lean options applied a
 a lakefile's `leanOptions` would be, such as `{"maxSynthPendingDepth": 3}`. Options
 that could weaken checking are refused.
 
-An operation's `timeout_seconds` limits execution to 1–600 seconds, or up to the
-account's own operation time limit when that is raised (at most 1,800; email
-contact@isagoge.in). A longer limit is refused with `operation_time_limit_exceeded`.
+An operation's `timeout_seconds` limits execution to 1–1,800 seconds, every
+account's operation time limit; a longer one is refused. A strict check's re-check
+counts against it, so the SDK's CLI, MCP server and `ProjectSession` ask for 1,800
+for every strict check whose caller names no limit (see its
+[time limits](../src/leanwarp_cloud/skills/leanwarp/references/usage.md#time-limits)).
 Lean works for all of it but the last second (a tenth of a limit under ten
 seconds). Settling the result is allowed 4 seconds beyond the limit. When a
 `check_files` or `verify_batch` reply has not arrived by then, one more read of

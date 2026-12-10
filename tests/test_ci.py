@@ -118,14 +118,61 @@ def test_block_gives_up_at_the_execution_timeout_and_reports_it_running(
     assert body["timeout_seconds"] == 1
 
 
-def test_wait_block_waits_for_the_latest_operation(project, capsys):
+def waits(monkeypatch) -> list[float]:
+    """How long each wait for an operation was allowed."""
+    allowed: list[float] = []
+    real = LeanWarpCloud.wait
+
+    def wait(self, operation_id: str, *, timeout: float = 300, **options: Any):
+        allowed.append(timeout)
+        return real(self, operation_id, timeout=timeout, **options)
+
+    monkeypatch.setattr(LeanWarpCloud, "wait", wait)
+    return allowed
+
+
+def test_wait_block_waits_for_the_latest_operation(project, capsys, monkeypatch):
     root, service = project
     run(root, capsys, "connect")
     service.pending_polls = 1_000_000
     assert run(root, capsys, "check", "Main.lean", "--wait", "0")[0] == 3
     service.pending_polls = 3
+    allowed = waits(monkeypatch)
     code, result = run(root, capsys, "wait", "--block")
     assert code == 0 and result["state"] == "completed"
+    # As long as a strict check may take, the longest limit, unless told less.
+    assert allowed == [1800 + 300]
+
+
+@pytest.mark.parametrize(
+    ("arguments", "limit"),
+    [
+        (("check", "Main.lean", "--block"), 1800),
+        (("check", "Main.lean", "--block", "--execution-timeout", "60"), 60),
+        (("check", "Main.lean", "--block", "--draft"), None),
+        (("check-files", "Main.lean", "--block"), 1800),
+        (("check-files", "Main.lean", "--block", "--draft"), None),
+        (("verify-batch", "codes.jsonl", "--block"), 1800),
+        (("verify-batch", "codes.jsonl", "--block", "--draft"), None),
+        (("check", "--all"), 1800),
+        (("check", "--all", "--draft"), None),
+        (("holes", "Main.lean", "--block"), None),
+    ],
+)
+def test_a_strict_check_asks_for_the_longest_limit_and_waits_for_it(
+    project, capsys, monkeypatch, arguments, limit
+):
+    root, service = project
+    (root / "codes.jsonl").write_text('{"custom_id": "a", "proof": "example : True := ⟨⟩"}\n')
+    monkeypatch.chdir(root)
+    run(root, capsys, "connect")
+    service.pending_polls = 1
+    allowed = waits(monkeypatch)
+    run(root, capsys, *arguments)
+    body = json.loads(next(r.content for r in reversed(service.requests) if r.method == "POST"))
+    assert body.get("timeout_seconds") == limit
+    # Without one, the service's default for the kind, at most 600 seconds.
+    assert allowed == [(limit or 600) + 300]
 
 
 @pytest.mark.parametrize(

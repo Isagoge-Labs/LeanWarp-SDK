@@ -6,6 +6,7 @@ import argparse
 import contextlib
 import getpass
 import json
+import os
 import sys
 import time
 from collections.abc import Callable, Mapping
@@ -45,9 +46,12 @@ from .resources import published_worker_resources
 from .session import (
     MAX_FILE_TIMEOUT_SECONDS,
     MAX_INLINE_WAIT_SECONDS,
+    MAX_OPERATION_LIMIT_SECONDS,
+    STRICT_CHECK_SECONDS,
     ProjectSession,
     block_seconds,
     check_project,
+    execution_timeout,
     project_upload_plan,
 )
 from .updates import noted, update
@@ -108,16 +112,17 @@ exit codes:
 
 in CI:
   leanwarp connect --ephemeral     a workspace for this job alone
-  leanwarp check --all --no-cache  every file again; waits for the result
+  leanwarp check --all --no-cache  the project, reusing no pass; waits for the result
   leanwarp stop --delete           always, last: leaves nothing behind
 
 AI agents: run `leanwarp skill` for the full workflow."""
 
 
-def _build_progress() -> Callable[[Mapping[str, Any]], None]:
+def _build_progress(root: Path) -> Callable[[Mapping[str, Any]], None]:
     """One line on stderr as the project's files start to upload, then one per change
     in the build connect waits on, and every few minutes while it lasts, with the
-    environment's ID and the time waited; stdout keeps the one JSON result."""
+    environment's ID, the time waited and the files of the project at ``root`` it
+    reads; stdout keeps the one JSON result."""
     began = time.monotonic()
 
     def report(environment: Mapping[str, Any]) -> None:
@@ -129,8 +134,14 @@ def _build_progress() -> Callable[[Mapping[str, Any]], None]:
                 "LeanWarp lacks"
             )
         else:
-            # The paths the configuration reads, in the project or outside it.
-            asked = [str(path) for path in environment.get("input_requests") or ()]
+            # The paths the configuration reads that are here, in the project or outside
+            # it: Lake also asks after paths that are not, such as `lakefile.lean` beside
+            # a `lakefile.toml`, which send nothing.
+            asked = [
+                str(path)
+                for path in environment.get("input_requests") or ()
+                if os.path.exists(root / str(path))
+            ]
             reads = (
                 f"; sending what its configuration reads from this machine: {', '.join(asked)}"
                 if asked
@@ -163,6 +174,38 @@ def _check_progress(counts: Mapping[str, Any]) -> None:
         sys.stderr.write(line)
         sys.stderr.flush()
 
+
+def _warn_workspaces_left(cloud: LeanWarpCloud, connected: Mapping[str, Any]) -> None:
+    """One line on stderr when the account can hold fewer than five more workspaces;
+    nothing when its usage cannot be read."""
+    workspace = connected.get("workspace_id")
+    if not isinstance(workspace, str):
+        return
+    try:
+        usage = cloud.workspace_usage(workspace).get("account_workspaces")
+    except (LeanWarpCloudError, LeanWarpTransportError):
+        return
+    if not isinstance(usage, Mapping):
+        return
+    used, limit = usage.get("used"), usage.get("limit")
+    if type(used) is not int or type(limit) is not int or not 0 <= limit - used < 5:
+        return
+    line = (
+        f"leanwarp: this account can hold {limit - used} more workspace(s); "
+        "`leanwarp workspaces` lists them and `leanwarp delete --confirm ID` deletes one "
+        "no longer needed\n"
+    )
+    # A note for whoever watches: a stream that cannot take it changes nothing.
+    with contextlib.suppress(OSError, ValueError):
+        sys.stderr.write(line)
+        sys.stderr.flush()
+
+
+_MULTILINE_TACTIC = (
+    "Write a tactic of several lines as if its first line began at column 1, each later "
+    "line indented only relative to the first: LeanWarp adds the hole's indentation to "
+    "every later line"
+)
 
 _BLOCK_HELP = (
     "wait until the operation finishes, at most its execution timeout plus five "
@@ -321,9 +364,17 @@ def parser() -> argparse.ArgumentParser:
     check.add_argument(
         "--all",
         action="store_true",
-        help="check every Lean file the project uploads, as one result, with a line on stderr "
-        "after each batch of up to 64; waits until it is done. To check fewer, list "
-        "folders to leave out in .leanwarpignore (git's syntax)",
+        help="check the project's files, as one result, with a line on stderr after each "
+        "batch of up to 64; waits until it is done. Over a base: the files of the modules "
+        "its build built (its libraries, as `lake build` builds them) and those changed or "
+        "added since, the rest counted in outside_build; otherwise every Lean file the "
+        "project uploads. To check fewer, list folders to leave out in .leanwarpignore "
+        "(git's syntax)",
+    )
+    check.add_argument(
+        "--every-file",
+        action="store_true",
+        help="with --all: check every Lean file the project uploads, not only its libraries'",
     )
     check.add_argument(
         "--draft",
@@ -346,7 +397,7 @@ def parser() -> argparse.ArgumentParser:
         "--no-cache",
         action="store_true",
         help=(
-            "with --all: check every file again, rather than reuse a strict pass whose "
+            "with --all: reuse no strict pass whose "
             "file and imports are unchanged; its own passes are still recorded for the "
             "next run. The reuse is a local speed-up only, from a "
             "record anyone who can write this folder can change: gate CI on the project "
@@ -380,7 +431,7 @@ def parser() -> argparse.ArgumentParser:
         action="append",
         required=True,
         metavar="TACTIC",
-        help="a tactic to try; repeat for several",
+        help="a tactic to try; repeat for several. " + _MULTILINE_TACTIC,
     )
 
     verify = commands.add_parser(
@@ -420,7 +471,8 @@ def parser() -> argparse.ArgumentParser:
         "--tactic",
         action="append",
         metavar="TACTIC",
-        help="a tactic to try instead of LeanWarp's ranked portfolio; repeat for several",
+        help="a tactic to try instead of LeanWarp's ranked portfolio; repeat for several. "
+        + _MULTILINE_TACTIC,
     )
     suggest.add_argument(
         "--tactic-timeout",
@@ -596,8 +648,9 @@ def parser() -> argparse.ArgumentParser:
             type=int,
             metavar="SECONDS",
             help=(
-                "stop the operation on the server after this long, 1 to 600 "
-                "(or up to your account's own limit)"
+                "stop the operation on the server after this long, 1 to "
+                f"{MAX_OPERATION_LIMIT_SECONDS} (default: {STRICT_CHECK_SECONDS} for a strict "
+                "check, otherwise the operation's own; see the reference)"
             ),
         )
 
@@ -623,7 +676,10 @@ def parser() -> argparse.ArgumentParser:
         "--execution-timeout",
         type=int,
         metavar="SECONDS",
-        help="with --block, the operation's execution timeout, if it was given one",
+        help=(
+            "with --block, the operation's execution timeout, if it was given one "
+            f"(default: {STRICT_CHECK_SECONDS}, the longest)"
+        ),
     )
     commands.add_parser("status", help="show the workspace and the latest operation")
     commands.add_parser("sync", help="upload changed files (operations also sync automatically)")
@@ -836,16 +892,18 @@ def _codes(source: str) -> list[dict[str, Any]]:
 def _operation(project: ProjectSession, args: argparse.Namespace) -> dict[str, Any]:
     """Submit the command's operation and wait as it asks: briefly, or with --block, to the end."""
     inline = DEFAULT_WAIT_SECONDS if args.wait is None else args.wait
+    kind, payload = _request(args)
+    # The limit it asks for, which a blocking wait outlasts.
+    limit = execution_timeout(kind, payload, args.execution_timeout)
     operation = project.submit_and_wait(
-        *_request(args),
+        kind,
+        payload,
         wait_seconds=0 if args.block else inline,
-        timeout_seconds=args.execution_timeout,
+        timeout_seconds=limit,
         retention=getattr(args, "retention", None),
     )
     if args.block and not OperationOutcome(operation).terminal:
-        return project.wait(
-            timeout=block_seconds(args.execution_timeout), operation_id=operation["operation_id"]
-        )
+        return project.wait(timeout=block_seconds(limit), operation_id=operation["operation_id"])
     return operation
 
 
@@ -947,6 +1005,8 @@ def main(argv: list[str] | None = None) -> int:
         root.error("--retention applies to one file's check; drop it with --all")
     if args.command == "check" and not args.all and args.file_timeout is not None:
         root.error("check --file-timeout applies with --all; use check-files for some files")
+    if args.command == "check" and not args.all and args.every_file:
+        root.error("check --every-file applies with --all")
     if args.command == "check" and not args.all and args.no_cache:
         root.error("check --no-cache applies with --all; one file's check never reuses a result")
     if args.command == "wait" and args.execution_timeout is not None and not args.block:
@@ -1037,22 +1097,22 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             project = ProjectSession(cloud, args.project)
             if args.command == "connect":
-                _emit(
-                    project.connect(
-                        max_spend_microusd=args.max_spend,
-                        workspace_id=args.workspace,
-                        ephemeral=args.ephemeral,
-                        timeout=args.timeout,
-                        retry=args.retry,
-                        mathlib=args.mathlib,
-                        libraries=args.libraries,
-                        base=args.base,
-                        new_base=args.new_base,
-                        build=args.build,
-                        # A build can take hours: say where it is, to an agent's shell too.
-                        progress=_build_progress(),
-                    )
+                connected = project.connect(
+                    max_spend_microusd=args.max_spend,
+                    workspace_id=args.workspace,
+                    ephemeral=args.ephemeral,
+                    timeout=args.timeout,
+                    retry=args.retry,
+                    mathlib=args.mathlib,
+                    libraries=args.libraries,
+                    base=args.base,
+                    new_base=args.new_base,
+                    build=args.build,
+                    # A build can take hours: say where it is, to an agent's shell too.
+                    progress=_build_progress(project.root),
                 )
+                _warn_workspaces_left(cloud, connected)
+                _emit(connected)
                 return 0
             if args.command == "workspaces":
                 _emit(project.workspaces())
@@ -1088,6 +1148,7 @@ def main(argv: list[str] | None = None) -> int:
                     timeout_seconds=args.execution_timeout,
                     file_timeout=args.file_timeout,
                     cache=not args.no_cache,
+                    every_file=args.every_file,
                     progress=_check_progress,
                 )
                 _emit(report)
@@ -1107,9 +1168,16 @@ def main(argv: list[str] | None = None) -> int:
                     return _exit_code(result)
                 _emit(result)
                 return 0
+            # Without a named limit, blocking outlasts the longest one: a strict check's.
             result = (
                 project.wait(
-                    timeout=block_seconds(args.execution_timeout) if args.block else args.timeout
+                    timeout=block_seconds(
+                        STRICT_CHECK_SECONDS
+                        if args.execution_timeout is None
+                        else args.execution_timeout
+                    )
+                    if args.block
+                    else args.timeout
                 )
                 if args.command == "wait"
                 else _operation(project, args)

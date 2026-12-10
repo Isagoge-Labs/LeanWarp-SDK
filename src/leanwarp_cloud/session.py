@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import errno
 import hashlib
 import hmac
@@ -104,10 +105,14 @@ _LOCK_POLL_SECONDS = 0.05
 # `disconnect` right after `stop` waits this long for the worker to finish stopping.
 _STOPPING_WAIT_SECONDS = 120.0
 _STOPPING_POLL_SECONDS = 2.0
-#: Every account's operation time limit, and so the default execution timeout.
+#: The longest limit the service gives an operation whose caller names none.
 MAX_EXECUTION_SECONDS = 600
-#: The longest limit an account may be given; the service holds each to its own.
+#: Every account's operation time limit, the longest an operation may have.
 MAX_OPERATION_LIMIT_SECONDS = 1800
+#: What a strict check asks for when its caller names no limit: all of it, so that
+#: LeanWarp's re-check of a large file can finish. A check that ends sooner is no slower.
+STRICT_CHECK_SECONDS = MAX_OPERATION_LIMIT_SECONDS
+_CHECK_KINDS = frozenset({"check", "check_files", "verify_batch"})
 # The service's limit on the time a check_files file's own Lean work may take.
 MAX_FILE_TIMEOUT_SECONDS = 300
 # Starting a worker and queueing come before the execution timeout starts.
@@ -1159,6 +1164,7 @@ class ProjectSession:
         if retention is not None and retention not in RETENTIONS:
             raise UsageError('retention must be "standard" or "short"')
         _check_timeout(timeout_seconds)
+        timeout_seconds = execution_timeout(kind, payload, timeout_seconds)
         named = payload.get("files") if kind == "check_files" else [payload.get("file")]
         for file in named if isinstance(named, list | tuple) else ():
             if isinstance(file, str) and (problem := module_path_problem(file)) is not None:
@@ -1183,6 +1189,12 @@ class ProjectSession:
                 update, hashes = self._source_update(state)
             if _pinned is not None and (update is not None or _pin(state) != _pinned):
                 raise _Superseded
+            if (
+                kind == "check_files"
+                and isinstance(named, list | tuple)
+                and all(isinstance(path, str) for path in named)
+            ):
+                self._refuse_unheld(state, named, hashes, update)
             # The options are read from the very lakefile the environment was judged by.
             with _superseding(_pinned):
                 options = self._environment(state).lean_options.applied
@@ -2012,19 +2024,24 @@ class ProjectSession:
         timeout_seconds: int | None = None,
         file_timeout: int | None = None,
         cache: bool = True,
+        every_file: bool = False,
         progress: Callable[[Mapping[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
-        """Check every Lean file of this project, as one result.
+        """Check this project's Lean files, as one result.
 
-        Its files are those the project uploads: its top-level ``.gitignore`` and
-        ``.leanwarpignore`` leave others out.
+        Over a base, they are the files of the modules its build built or tried (its
+        libraries, as `lake build` builds them), and every file changed or added since:
+        the others the workspace holds are not checked, and ``outside_build`` counts
+        them. Otherwise, or with ``every_file``, they are every file the project
+        uploads; its top-level ``.gitignore`` and ``.leanwarpignore`` leave others out.
 
         Files go in sorted order, up to 64 to a ``check_files`` operation, each run
         to completion before the next, since a workspace runs one operation at a
         time. ``file_timeout`` bounds each file's own Lean work, in seconds (the
         operations' default, 60, when None); ``timeout_seconds`` bounds each
-        operation. The counts (`passed`, `failed`, `timed_out`,
-        `infrastructure_failures`, `not_checked`) count every file once: a file
+        operation (a strict one's default is `STRICT_CHECK_SECONDS`). The counts
+        (`passed`, `failed`, `timed_out`, `infrastructure_failures`,
+        `not_checked`) count every file once: a file
         an operation did not report on, because it failed or was cancelled, is
         `not_checked`. A batch the workspace's spending cap or the account's
         credit stopped counts the rows it kept, and the batches stop there, with
@@ -2057,6 +2074,7 @@ class ProjectSession:
         # Before the sync below: a refused batch must not have published edits first.
         _check_timeout(timeout_seconds)
         _check_file_timeout(file_timeout, timeout_seconds)
+        timeout_seconds = execution_timeout("check_files", {"strict": strict}, timeout_seconds)
         state = self._read()
         if not state.get("workspace_id"):
             if not read_sources(self.root).files:
@@ -2075,6 +2093,7 @@ class ProjectSession:
                 workspace, revision = self._workspace(state), state["revision"]
                 pinned = _pin(state)
                 held = self._held(state)
+                built = None if every_file else self._built_files(state)
                 # Every batch is of this folder, never a checkout put at its path since.
                 folder = self._command.folder
                 # Its record too: made while the lock holds this folder, and confirmed so.
@@ -2082,9 +2101,14 @@ class ProjectSession:
                 folder.check()
                 files: list[str] = []
                 cannot_check: list[str] = []
+                outside: list[str] = []
                 for path in held:
-                    (files if module_path_problem(path) is None else cannot_check).append(path)
-                if not files and not cannot_check:
+                    if built is not None and path not in built and not state["files"].get(path):
+                        outside.append(path)
+                    else:
+                        (files if module_path_problem(path) is None else cannot_check).append(path)
+                # A build that compiles no file of the project checks none, as `lake build`.
+                if not (files or cannot_check or outside):
                     raise UsageError("this project has no .lean files to check")
                 # A run without the cache still records its passes for the next.
                 identity = self._check_identity(workspace) if strict else None
@@ -2131,6 +2155,7 @@ class ProjectSession:
                 **dict.fromkeys(_COUNTS, 0),
                 "not_checked": len(cannot_check),
                 **({"cannot_check": cannot_check} if cannot_check else {}),
+                **({} if built is None else {"outside_build": len(outside)}),
                 "base_sha256": (_base(state) or {}).get("sha256"),
                 "cached": len(cached),
                 **({"note": _CACHED_NOTE} if cached else {}),
@@ -2335,6 +2360,68 @@ class ProjectSession:
             )
             report.update(status=status, success=judgement.success, decided=judgement.decided)
             return report
+
+    def _refuse_unheld(
+        self,
+        state: dict[str, Any],
+        named: Collection[str],
+        changes: Mapping[str, str | None],
+        update: Mapping[str, Any] | None,
+    ) -> None:
+        """Refuse, naming each, the files of ``named`` the workspace will not hold once
+        ``changes`` are synced: not the service's `source_file_not_found`, which names
+        none. A file only the workspace has, such as a teammate's, is held too."""
+        held = set(self._held({**state, "files": changes}))
+        missing = [path for path in dict.fromkeys(named) if path not in held]
+        if missing:
+            _, listed = self._manifest(state, self._workspace(state))
+            there = {path for path, digest in listed.items() if digest is not None}
+            # A deleted or restored change is not held after the sync, unless the base
+            # holds it, which ``held`` says.
+            gone = {
+                *(update or {}).get("delete_paths", ()),
+                *(update or {}).get("restore_paths", ()),
+            }
+            missing = [path for path in missing if path not in there - gone]
+        if missing:
+            raise ProjectError(
+                f"not a file of this project: {', '.join(missing)}. Name each by "
+                "its path from the project's folder; a file .gitignore or .leanwarpignore "
+                "leaves out is not uploaded"
+            )
+
+    def _built_files(self, state: Mapping[str, Any]) -> frozenset[str] | None:
+        """The base's files its build's modules are, as its environment names them;
+        None without a base, or from a build that did not name them."""
+        base = _base(state)
+        if base is None:
+            return None
+        try:
+            environment = self.cloud.environment(str(state["environment"][0]))
+        except LeanWarpCloudError as error:
+            # A key limited to its workspace may not read the environment: it checks
+            # every file.
+            if error.status == 403 and error.code == "leanwarp_key_scope_denied":
+                return None
+            raise
+        project, named = environment.get("project"), environment.get("base")
+        encoded = project.get("module_files") if isinstance(project, Mapping) else None
+        if not (
+            isinstance(encoded, str)
+            and isinstance(named, Mapping)
+            and named.get("sha256") == base["sha256"]
+        ):
+            return None
+        paths = sorted(self._listing(state).files)
+        try:
+            bits = base64.b64decode(encoded, validate=True)
+        except ValueError:
+            return None
+        if len(bits) != (len(paths) + 7) // 8:
+            return None
+        return frozenset(
+            path for index, path in enumerate(paths) if bits[index // 8] & 0x80 >> index % 8
+        )
 
     def _file_keys(
         self, state: dict[str, Any], identity: str, files: Collection[str]
@@ -2672,7 +2759,7 @@ def _directories(value: object) -> bool:
 
 
 def _environment_report(environment: Mapping[str, Any]) -> dict[str, Any]:
-    return {
+    report = {
         key: environment.get(key)
         for key in (
             "environment_id",
@@ -2684,6 +2771,10 @@ def _environment_report(environment: Mapping[str, Any]) -> dict[str, Any]:
             "error",
         )
     }
+    # Which files its modules are is for `check --all`, not for reading.
+    if isinstance(project := report["project"], Mapping):
+        report["project"] = {key: value for key, value in project.items() if key != "module_files"}
+    return report
 
 
 # A batch's counts, which partition its files.
@@ -2778,6 +2869,16 @@ def _check_file_timeout(file_timeout: int | None, timeout_seconds: int | None) -
             f"a file timeout of {file_timeout} s does not fit a {timeout_seconds} s "
             f"execution timeout: {lower}raise the execution timeout"
         )
+
+
+def execution_timeout(
+    kind: str, payload: Mapping[str, Any], timeout_seconds: int | None
+) -> int | None:
+    """The limit an operation asks for: the caller's, else `STRICT_CHECK_SECONDS` for a
+    strict check, else None, which leaves the service's default for its kind."""
+    if timeout_seconds is None and kind in _CHECK_KINDS and payload.get("strict", True) is True:
+        return STRICT_CHECK_SECONDS
+    return timeout_seconds
 
 
 def block_seconds(timeout_seconds: int | None) -> float:

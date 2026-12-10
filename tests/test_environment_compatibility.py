@@ -600,22 +600,41 @@ def test_cli_reports_a_long_build_on_stderr_without_a_terminal(tmp_path, monkeyp
                 service.environment = ready
 
         monkeypatch.setattr(time, "sleep", poll)
+        used = {"account_workspaces": {"used": 97, "limit": 100}}
+        monkeypatch.setattr(cloud, "workspace_usage", lambda _: used)
         assert cli.main(["--project", str(project), "connect"]) == 0
         output = capsys.readouterr()
+        # Five more workspaces are no news.
+        used["account_workspaces"]["used"] = 95
+        cli._warn_workspaces_left(cloud, {"workspace_id": "w"})
+        assert capsys.readouterr().err == ""
     # An agent's shell is no terminal: it is told too, once per phase and again every
-    # five minutes the phase lasts, while stdout keeps the one JSON result.
+    # five minutes the phase lasts, and of an account near its workspaces' limit, while
+    # stdout keeps the one JSON result.
     assert output.err.splitlines() == [
         "leanwarp: checking this project's 6 files (0.0 MB) and uploading those LeanWarp lacks",
         "leanwarp: building this project's environment e (compiling, 0 min waited)",
         "leanwarp: building this project's environment e (compiling, 8 min waited)",
+        "leanwarp: this account can hold 3 more workspace(s); `leanwarp workspaces` lists "
+        "them and `leanwarp delete --confirm ID` deletes one no longer needed",
     ]
     assert json.loads(output.out)["environment"]["environment_id"] == ready["environment_id"]
-    # A configuration's reads are each named wherever they are, in the project or not.
-    asked = ["lakefile.lean", *(f"../{index}" for index in range(11))]
-    cli._build_progress()({"environment_id": "e", "phase": "loading", "input_requests": asked})
+    # A configuration's reads are each named wherever they are, in the project or not,
+    # but only those here: Lake asks after paths that are not too.
+    beside = [f"../{index}" for index in range(11)]
+    for name in beside:
+        (project / name).mkdir()
+    sent = ["lakefile.toml", *beside]
+    asked = ["lakefile.lean", sent[0], "https:", *beside, "../absent"]
+    progress = cli._build_progress(project)
+    progress({"environment_id": "e", "phase": "loading", "input_requests": asked})
     assert capsys.readouterr().err == (
         "leanwarp: building this project's environment e (loading, 0 min waited); "
-        f"sending what its configuration reads from this machine: {', '.join(asked)}\n"
+        f"sending what its configuration reads from this machine: {', '.join(sent)}\n"
+    )
+    progress({"environment_id": "e", "phase": "loading", "input_requests": ["https:"]})
+    assert capsys.readouterr().err == (
+        "leanwarp: building this project's environment e (loading, 0 min waited)\n"
     )
 
 

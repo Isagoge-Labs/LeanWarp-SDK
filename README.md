@@ -143,7 +143,8 @@ wait ended: run `connect` again, not `wait`.
 
 In CI, `leanwarp connect --ephemeral`, which uses the base you already built,
 `leanwarp check --all --no-cache` and, always last,
-`leanwarp stop --delete` check every file and leave nothing behind; see the
+`leanwarp stop --delete` check the project's libraries and every file changed
+since its base, and leave nothing behind; see the
 [GitHub Actions recipe](https://isagoge.in/leanwarp/docs/getting-started#6-check-a-project-in-ci).
 
 ## Use with an agent

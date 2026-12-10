@@ -109,7 +109,7 @@ Skip any step that is already done.
 | Shorten proofs, or fill `sorry`s with standard tactics | `simplify-proofs FILE` or `repair-proofs FILE`, then `apply` | `simplify_proofs`, `repair_proofs`, `apply` |
 | List a file's declarations and their dependencies | `declarations FILE` | `extract_decls` |
 | Check up to 64 files in one operation, strictly unless `--draft` | `check-files A.lean B.lean` | `check_files` |
-| Check every file of the project | `check --all` | none |
+| Check the project: its libraries, as `lake build` builds them, and every file changed since its base | `check --all` (`--every-file` for every file it uploads) | none |
 | Check up to 64 inline proofs, each optionally against a statement | `verify-batch proofs.jsonl` | `verify_batch` |
 | Verify a dataset larger than one batch | Python `verify_many` | none |
 
@@ -239,7 +239,8 @@ a batch):
   `declaration_missing`, `target_elaboration` or `candidate_elaboration`.
 - No verdict: `timeout` (Lean's own work used its whole time: 60 seconds a
   file or batch proof unless `--file-timeout` or `--proof-timeout` sets it, and
-  300 seconds for `verify`), `infrastructure_failure`
+  300 seconds for `verify`; the reference's "Time limits" lists every limit),
+  `infrastructure_failure`
   (LeanWarp could not complete it) or `not_checked` (it never started, or started
   with less than its time). Retry the same command when `failure.retryable` is
   true, and do not change the proof because of it. `failure.kind` `time_limit`
@@ -345,7 +346,7 @@ a batch):
 | `environment_reconnect_required` | The environment was built for an earlier LeanWarp release; files and results are kept. Tell the user it needs one new build, charged from prepaid credit; then `leanwarp stop`, `leanwarp disconnect` and `leanwarp connect` with the same options (`--library`, `--no-mathlib`) |
 | `connect_timeout` (exit `3` from `connect`) | Only the wait ended: run the same `leanwarp connect` again, with the project unchanged, to rejoin the build; never `leanwarp wait` for it. If your shell stops long commands, pass `--timeout SECONDS`. If the build then fails with `input_unanswered`, run `leanwarp connect --retry` |
 | A file of `check --all` is `timeout` or `not_checked` | `timeout`: if its row has `rechecked`, `check --all` already checked it again alone, as it does any file whose own failure was retryable (a run that `stopped` first did not), so raise `--file-timeout`, up to 300, with `leanwarp check-files FILE` (adding the `--draft` the run had); if it is `timeout` even then, the proof most likely never ends: change it. For many such files, run `check --all` again with a longer `--file-timeout`. `not_checked`: no verdict yet (with `failure.kind` `time_limit`, its batch's time limit cut it off, and `check --all` did not send it again alone). A file in `cannot_check` has a path LeanWarp cannot check as a module, so every rerun skips it. If `running` names a batch, it is still going: `leanwarp wait` for it first. If `stopped` names a change to the project's configuration, put it back before running again, or, to keep it, follow the `base.changed` row. If it names `leanwarp_budget_exceeded` or `leanwarp_insufficient_credit`, the rows it kept stand: tell the user, who raises the cap or adds credit, before running again. Otherwise read the file's `diagnostics` or `failure`, where present, and run `leanwarp check --all` again. Never change the proof because of either |
-| A file of `check --all` is `ok` with `cached: true` | This run skipped it: the folder's local record reports a strict pass for it, with it and every project file it imports unchanged since. A file that could read another while checked (`include_str`, IO, `#eval`, its own macros or elaborators; in a comment too), or imports one that could, is never cached, but a library's macro that reads project files goes unseen. That is all it says, and the cache is a local speed-up only: anyone who can write the folder can change its record. To gate CI on the whole project, run `check --all --no-cache`, which checks every file again; to certify a proof of a fixed statement, run `verify` (with `--block` in CI) |
+| A file of `check --all` is `ok` with `cached: true` | This run skipped it: the folder's local record reports a strict pass for it, with it and every project file it imports unchanged since. A file that could read another while checked (`include_str`, IO, `#eval`, its own macros or elaborators; in a comment too), or imports one that could, is never cached, but a library's macro that reads project files goes unseen. That is all it says, and the cache is a local speed-up only: anyone who can write the folder can change its record. To gate CI on the whole project, run `check --all --no-cache`, which reuses no recorded pass; to certify a proof of a fixed statement, run `verify` (with `--block` in CI) |
 | `project_busy` | Another LeanWarp command is using the project; run yours again once it finishes |
 | `operation_running` | The project's previous operation hasn't finished: `leanwarp wait` for it (or `leanwarp cancel`, then `wait`), then run yours |
 | `worker_start_timeout` | No worker started in time, so nothing ran; starting isn't charged. Submit the operation again with its own command (`wait` only reads the same failure). If it happens again, tell the user |

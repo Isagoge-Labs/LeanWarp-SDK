@@ -2,6 +2,45 @@
 
 Update an installed SDK with `leanwarp update`.
 
+## 0.2.17
+
+- `check --all` checks what `lake build` would: over a base, the files of the
+  modules its build built or tried, and every file changed or added since the
+  base. The other files are not checked, and are no failures: `outside_build`
+  counts them. `--every-file` (`check_all(every_file=True)`) checks every file
+  the project uploads, as before. So does a project of plain files, or a base
+  whose build did not name its modules' files (built before this release).
+  The environment's `project` now names those files in `module_files`.
+- An existing base gets this scope after `connect --new-base` builds it again;
+  until then `check --all` checks every file, as before.
+- A strict check (`check`, `check --all`, `check-files` and `verify-batch`
+  without `--draft`, from `ProjectSession` and MCP too) asks for 1,800 seconds
+  when given no `--execution-timeout`, every account's limit, so that LeanWarp's
+  re-check of a large file can finish. A check that ends sooner takes no longer. `--block`
+  and `check --all` wait as long, and `wait --block` without
+  `--execution-timeout` waits as for 1,800 seconds. Earlier SDKs keep their limits
+  and waits.
+- The reference gathers every time limit in one table, "Time limits".
+- `check-files` refuses, before any request, a file the workspace will not hold,
+  naming each such file, rather than the service's `source_file_not_found`.
+- `connect`'s progress line names only the paths its configuration reads that
+  are on this machine, not those Lake only asks after, such as `lakefile.lean`
+  beside a `lakefile.toml`.
+- `connect` says on stderr when the account can hold fewer than five more
+  workspaces.
+- The `--tactic` help of `try-tactics` and `suggest`, and the reference, say how
+  to indent a tactic of several lines: each later line relative to the first.
+- The reference says, under `verify`, that a candidate may repeat the context's
+  definitions, and that a name the context declares always means its
+  declaration there.
+- A strict check's export may be 256 MiB, up from 64 MiB. It counts the
+  project's own files the checked file imports; dependencies such as Mathlib do
+  not count. The reference's limits table says so.
+- `sorry2lemma` and `have2lemma` give `skip_reason` on a target they skipped
+  because it cannot be lifted. `extract_decls` names a `private` declaration as
+  the source writes it and marks it `is_private`; `holes` gives
+  `declaration_is_private` beside `declaration`.
+
 ## 0.2.16
 
 - `connect` attaches to a finished build when what changed while it ran did not

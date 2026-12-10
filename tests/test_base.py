@@ -157,6 +157,83 @@ def test_each_change_to_the_project_is_exactly_one_change_to_the_base(lake):
         session.wait()
 
 
+def test_check_all_checks_the_base_modules_and_what_changed_since(lake, monkeypatch):
+    root, service, _, session = lake
+    # Of the base's files in sorted order, its build's modules are the first three.
+    service.environment["project"] = {"modules": 3, "built": 3, "module_files": "4A=="}
+    connected = session.connect()
+    assert connected["environment"]["project"] == {"modules": 3, "built": 3}
+
+    def passed(body: dict[str, Any]) -> dict[str, Any]:
+        files = body["payload"]["files"]
+        return {
+            "status": "ok",
+            **dict.fromkeys(("failed", "timed_out", "infrastructure_failures", "not_checked"), 0),
+            "passed": len(files),
+            "results": [{"file": name, "status": "ok"} for name in files],
+        }
+
+    service.result_for = passed
+    report = session.check_all()
+    assert (report["status"], report["files"], report["passed"]) == ("ok", 3, 3)
+    assert report["outside_build"] == 1 and "cannot_check" not in report
+    # A file added, or one outside the build changed, since the base is checked too.
+    (root / "P/New.lean").write_text("def n := 5\n")
+    (root / "scripts/run-it.lean").write_text("def main := 4\n")
+    report = session.check_all()
+    assert (report["files"], report["passed"], report["outside_build"]) == (5, 4, 0)
+    assert report["cannot_check"] == ["scripts/run-it.lean"]
+    (root / "scripts/run-it.lean").write_text(FILES["scripts/run-it.lean"])
+    # Every file, as asked, or where the environment does not say which are its modules.
+    report = session.check_all(every_file=True)
+    assert (report["files"], report["passed"], "outside_build" in report) == (5, 4, False)
+    for named in ("4A", "4AA=", None):
+        service.environment["project"]["module_files"] = named
+        report = session.check_all()
+        assert (report["files"], "outside_build" in report) == (5, False)
+    # Or where the key, limited to its workspace, may not read the environment.
+    service.environment["project"]["module_files"] = "4A=="
+
+    def denied(environment_id: str) -> dict[str, Any]:
+        raise LeanWarpCloudError(403, "leanwarp_key_scope_denied", "denied")
+
+    monkeypatch.setattr(session.cloud, "environment", denied)
+    report = session.check_all()
+    assert (report["files"], "outside_build" in report) == (5, False)
+    monkeypatch.undo()
+    # A build that compiled no file of the project checks none, and that succeeds.
+    (root / "P/New.lean").unlink()
+    service.environment["project"]["module_files"] = "AA=="
+    report = session.check_all()
+    assert (report["status"], report["success"], report["files"]) == ("ok", True, 0)
+    assert report["outside_build"] == 4 and report["operations"] == []
+
+
+def test_check_files_names_each_file_the_workspace_will_not_hold(lake):
+    root, service, _, session = lake
+    session.connect()
+    (root / ".leanwarpignore").write_text("P/Ignored.lean\n")
+    (root / "P/Ignored.lean").write_text("def i := 1\n")
+    (root / "P/A.lean").unlink()
+    # A file only the workspace has, such as a teammate's, is one of its files.
+    service.sources["P/Theirs.lean"] = "def t := 1\n"
+    files = ["P/B.lean", "P/A.lean", "P/Nope.lean", "P/Ignored.lean", "P/Theirs.lean"]
+    sent = len(service.requests)
+    with pytest.raises(ProjectError) as refused:
+        session.submit("check_files", {"files": files})
+    assert str(refused.value).startswith(
+        "not a file of this project: P/A.lean, P/Nope.lean, P/Ignored.lean."
+    )
+    assert not any(request.method != "GET" for request in service.requests[sent:])
+    session.submit("check_files", {"files": ["P/B.lean", "P/Theirs.lean"]})
+    # A file added since the base and synced, then removed here: the sync takes it away.
+    (root / "P/Added.lean").write_text("def a2 := 1\n")
+    session.submit("check_files", {"files": ["P/Added.lean"]})
+    (root / "P/Added.lean").unlink()
+    with pytest.raises(ProjectError, match=r"^not a file of this project: P/Added\.lean\."):
+        session.submit("check_files", {"files": ["P/Added.lean"]})
+
+
 def test_check_all_vouches_only_for_batches_run_on_its_base(lake, monkeypatch):
     root, service, _, session = lake
     session.connect()

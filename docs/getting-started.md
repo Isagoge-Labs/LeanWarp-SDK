@@ -316,15 +316,17 @@ command starts a new worker.
 
 ## 6. Check a project in CI
 
-Three commands check every file in a fresh checkout and leave nothing behind:
+Three commands check a project in a fresh checkout and leave nothing behind:
 
 - `leanwarp connect --ephemeral` creates a workspace for this run alone. It builds
   nothing: run `leanwarp connect` yourself first and, when it answers `base.changed`,
   choose `--base NAME` or `--new-base` as above, repeating every original `--library`
   flag. To let a run build a base of its own, such as for a
   pull request that changes dependencies, name one: `--ephemeral --base NAME`.
-- `leanwarp check --all --no-cache` checks every file of the project, strictly, in
-  as many batches of 64 as it needs, and prints one result. `--no-cache` keeps a
+- `leanwarp check --all --no-cache` checks the project strictly, as `lake build`
+  would: its libraries' modules and every file changed since its base (with
+  `--every-file`, every file it uploads), in as many batches of 64 as it needs,
+  and prints one result; `outside_build` counts the files it left out. `--no-cache` keeps a
   pass recorded in `.leanwarp/check-cache.json`, a local speed-up that anyone who
   can write the checkout can change, from standing in for a check. A file whose path is no module
   LeanWarp can check is `not_checked` (`cannot_check` lists it): leave it out in
@@ -358,10 +360,11 @@ jobs:
 
 Any other operation takes `--block` to wait until it finishes in the same way,
 for example `leanwarp verify Main.lean --declaration NAME --target '…' --block`,
-and so does `leanwarp wait --block`. A blocking wait ends at the operation's
-`--execution-timeout`, or 600 seconds if you set none, plus five minutes to start
-a worker. The operation's own limit without `--execution-timeout` is shorter for
-most commands: 120 seconds for `check`, for example (see the reference).
+and so does `leanwarp wait --block`. A blocking wait ends when the operation does,
+or at the latest after the client's wait budget: the limit it asked for (or a
+default) plus five minutes to start a worker. The reference's
+[time limits](../src/leanwarp_cloud/skills/leanwarp/references/usage.md#time-limits)
+give each limit and its default.
 
 Next: [set up an agent](agents.md), or read the
 [reference](../src/leanwarp_cloud/skills/leanwarp/references/usage.md) for every

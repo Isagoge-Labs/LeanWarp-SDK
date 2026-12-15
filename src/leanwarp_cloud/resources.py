@@ -10,7 +10,7 @@ from .errors import LeanWarpCloudError
 
 def published_worker_resources(catalog: Mapping[str, Any]) -> dict[str, Any]:
     """Project one default; retain the raw catalog in LeanWarpCloud.resources()."""
-    name = catalog.get("default_resource_profile", "standard")
+    name = catalog.get("default_resource_profile")
     resources = catalog.get("resources")
     if not isinstance(name, str) or not isinstance(resources, list):
         raise _unavailable()
@@ -23,10 +23,7 @@ def published_worker_resources(catalog: Mapping[str, Any]) -> dict[str, Any]:
         field: row[field]
         for field in (
             "cpu_request_cores",
-            "cpu_limit_cores",
             "memory_request_mib",
-            "maximum_memory_request_mib",
-            "memory_limit_mib",
             "customer_cpu_cores",
             "customer_memory_mib",
             "hold_microusd",

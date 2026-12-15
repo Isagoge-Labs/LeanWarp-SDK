@@ -66,6 +66,120 @@ def test_an_edit_checks_again_only_the_file_and_what_imports_it(chain, capsys, e
     assert (report["passed"], report["cached"]) == (3, 3 - len(again))
 
 
+@pytest.mark.parametrize("exact", [False, True])
+def test_a_root_edit_and_restore_agree_with_no_cache(project, capsys, exact):  # noqa: F811
+    root, service = project
+    (root / "lakefile.toml").write_text('name = "FLT"\n[leanOptions]\nwarningAsError = true\n')
+    (root / "lake-manifest.json").write_text('{"version":"1.1.0","name":"FLT","packages":[]}')
+    (root / "FLT").mkdir()
+    child = "FLT/Child.lean"
+    (root / child).write_text("import Mathlib.Init\ntheorem fine : True := trivial\n")
+    (root / "Main.lean").write_text("import FLT.Child\n")
+    header = root / "FLT.lean"
+    header.write_text("")
+    service.environment["project"] = {
+        "modules": 3,
+        "built": 3,
+        "readers": 1,
+        "module_files": "4A==",
+    }
+    if exact:
+        service.source_reads = {child: ["FLT.lean"]}
+    service.check_identity = "same"
+    assert run(root, capsys, "connect")[0] == 0
+    passed = service.result_for
+
+    def lint(body):
+        result = passed(body)
+        # The header linter reads the root. A warning can fail the child and its importer.
+        if service.sources.get("FLT.lean"):
+            for row in result["results"]:
+                if row["file"] in (child, "Main.lean"):
+                    row.update(status="error", diagnostics=["header warning"])
+                    result["passed"] -= 1
+                    result["failed"] += 1
+                    result["status"] = "failed"
+        return result
+
+    service.result_for = lint
+    assert run(root, capsys, "check", "--all")[1]["passed"] == 3
+    checked(service)
+    assert run(root, capsys, "check", "--all")[1]["cached"] == (3 if exact else 0)
+    if exact:
+        # check_all gets all its inputs in one read. The CLI's note reads, which
+        # it never waits for, may or may not have been sent.
+        reads = [
+            request
+            for request in service.requests
+            if "capacity_note" not in request.url.params
+            and not request.url.path.endswith("/budget")
+        ]
+        assert len(reads) == 1 and not checked(service)
+        for incomplete in ({}, {"Unknown.lean": []}, {child: None}):
+            service.source_reads = incomplete
+            assert run(root, capsys, "check", "--all")[1]["cached"] == 0
+            checked(service)
+        service.source_reads = {child: ["FLT.lean"]}
+        # A file unrelated to the reader changes. Only that file goes back.
+        (root / "Main.lean").write_text("import FLT.Child\n-- proof edit\n")
+        assert run(root, capsys, "check", "--all")[1]["cached"] == 2
+        assert checked(service) == [["Main.lean"]]
+        (root / "Main.lean").write_text("import FLT.Child\n")
+    for text, failed in (("import FLT.Child\n", 2), ("", 0)):
+        header.write_text(text)
+        for flags in ((), ("--every-file",)):
+            code, cached = run(root, capsys, "check", "--all", *flags)
+            fresh_code, fresh = run(root, capsys, "check", "--all", "--no-cache", *flags)
+            assert (
+                (code, cached["failed"])
+                == (fresh_code, fresh["failed"])
+                == (int(bool(failed)), failed)
+            )
+            expected = 0 if not exact else (3 if not text else int(bool(flags)))
+            assert cached["cached"] == expected
+            assert [
+                {key: value for key, value in row.items() if key not in ("cached", "operation_id")}
+                for row in cached["results"]
+            ] == [
+                {key: value for key, value in row.items() if key != "operation_id"}
+                for row in fresh["results"]
+            ]
+
+
+def test_a_read_is_a_digest_or_an_absence_and_never_imports_the_file():
+    texts = {**CHAIN, "Other.lean": "import Leaf\n"}
+    tree = {path: hashlib.sha256(text.encode()).hexdigest() for path, text in texts.items()}
+
+    def keys(built=CHAIN, **changes):
+        return file_keys(
+            "same",
+            {},
+            CHAIN,
+            {**tree, **changes},
+            lambda p: texts[p].encode(),
+            reads={"Middle.lean": ["Other.lean", "Missing.lean"]},
+            base=tree,
+            built=frozenset(built),
+        )
+
+    first = keys()
+    assert first.keys() == CHAIN.keys()
+    # --every-file may include a file Lake never tried. The build cannot
+    # account for that file's own reads, even when its imports were built.
+    built = {"Root.lean", "Middle.lean"}
+    outside = keys(built)
+    changed = keys(built, **{"Unrelated.lean": "a" * 64})
+    assert {p for p in outside if changed[p] != outside[p]} == {"Leaf.lean"}
+    assert keys(**{"Unrelated.lean": "a" * 64}) == first
+    for path in ("Other.lean", "Missing.lean", "Missing.lean/Sub.lean"):
+        after = keys(**{path: "a" * 64})
+        assert {p for p in first if after[p] != first[p]} == {"Middle.lean", "Leaf.lean"}
+        # After its inputs change a reader may look at new paths. That pass
+        # only covers this tree until the original inputs return.
+        later = keys(**{path: "a" * 64, "New.lean": "b" * 64})
+        assert later["Middle.lean"] != after["Middle.lean"]
+
+
 def test_a_file_a_source_reads_while_checked_keeps_it_checked_again(chain, capsys):
     root, service = chain
     (root / "data.txt").write_text("first\n")
@@ -107,6 +221,28 @@ def test_a_batch_whose_worker_named_another_identity_is_not_recorded(chain, caps
     service.worker_identity = "identity-0"
     assert run(root, capsys, "check", "--all")[1]["passed"] == 3
     assert CheckCache(root / ".leanwarp").read() == {}
+
+
+def test_a_check_over_unchecked_packages_is_never_recorded_as_a_pass(chain, capsys):
+    root, service = chain
+    run(root, capsys, "connect")
+
+    def over_unchecked(body):
+        result = service._results(body)
+        for row in result.get("results", []):
+            if row["file"] == "Leaf.lean":
+                row.update(status="unchecked_packages", unchecked_packages={"packages": ["dep"]})
+                result.update(status="unchecked_packages", passed=result["passed"] - 1)
+                result["unchecked_packages"] = 1
+        return result
+
+    service.result_for = over_unchecked
+    code, report = run(root, capsys, "check", "--all")
+    assert (code, report["status"], report["unchecked_packages"]) == (1, "unchecked_packages", 1)
+    assert checked(service) == [sorted(CHAIN)]
+    # The others were passes; it is checked again.
+    code, report = run(root, capsys, "check", "--all")
+    assert (code, report["cached"], checked(service)) == (1, 2, [["Leaf.lean"]])
 
 
 @pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="lists open files on Linux")
@@ -175,6 +311,24 @@ def test_verify_and_one_files_check_never_read_the_record(chain, capsys):
         if request.method == "POST" and request.url.path.endswith(("/run", "/operations"))
     ]
     assert kinds == ["check", "verify_target"]
+
+
+def test_writer_opens_lock_created_by_a_concurrent_first_writer(tmp_path, monkeypatch):
+    from leanwarp_cloud.check_cache import LOCK_NAME
+
+    original = os.open
+
+    def racing_open(path, flags, *args, **kwargs):
+        if path == LOCK_NAME and flags & os.O_CREAT:
+            (tmp_path / LOCK_NAME).touch()
+            raise FileNotFoundError
+        return original(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", racing_open)
+    with CheckCache(tmp_path) as cache:
+        row = {"file": "A.lean", "status": "ok", "operation_id": "o"}
+        cache.record({"a": row})
+        assert cache.read() == {"a": row}
 
 
 def test_writers_at_once_keep_every_entry(tmp_path: Path):
@@ -262,3 +416,77 @@ def test_a_record_reads_only_printable_json_and_only_its_own_directory(tmp_path:
     record.record({"other": row})
     assert not (directory / CACHE_NAME).exists()
     assert set(record.read()) == {"k", "other"}
+
+
+def test_files_cut_off_go_again_in_smaller_batches_until_alone():
+    from leanwarp_cloud.check_run import requeued
+
+    files = [f"F{n}.lean" for n in range(5)]
+    # Cut off after deciding some, the rest go as one batch, then in halves of the
+    # batch; deciding none, in halves; alone, never again.
+    assert requeued(files, files[1:], True, False) == [files[1:]]
+    assert requeued(files[1:], files[2:], True, True) == [files[2:4], files[4:]]
+    assert requeued(files[:3], files[:3], False, True) == [files[:2], files[2:3]]
+    assert requeued(files[:1], files[:1], False, True) == []
+    # A file's own timeout beside them is no verdict: the batch decided none.
+    assert requeued(files, files[1:], False, False) == [files[1:3], files[3:]]
+    # One file cut off beside others' own timeouts goes again alone, never with an
+    # empty batch beside it.
+    assert requeued(files[:3], files[2:3], False, False) == [files[2:3]]
+    assert requeued(files[:3], files[2:3], False, True) == [files[2:3]]
+
+
+def test_a_qualified_row_cannot_be_saved_or_read_as_an_independent_pass(tmp_path):
+    keys = {"A.lean": "a" * 64}
+    with CheckCache(tmp_path) as cache:
+        row = {"file": "A.lean", "status": "ok", "unchecked_packages": {"packages": ["dep"]}}
+        cache.record_passes(keys, [row], "earlier")
+        assert cache.answers(keys) == {}
+        cache.record({keys["A.lean"]: {**row, "operation_id": "earlier"}})
+        assert cache.answers(keys) == {}
+
+
+def test_a_new_package_command_can_read_files_even_when_the_base_had_no_readers():
+    texts = {"Main.lean": b"import Helper\n#validateFlag\n", "Helper.lean": b"import Dep\n"}
+    tree = {p: hashlib.sha256(text).hexdigest() for p, text in texts.items()}
+    base = {**tree, "Helper.lean": "0" * 64, "Flag.lean": "1" * 64}
+
+    def key(flag, *, built=frozenset(base)):
+        return file_keys(
+            "same",
+            {},
+            ["Main.lean"],
+            {**tree, "Flag.lean": flag},
+            texts.get,
+            reads={},
+            base=base,
+            built=built,
+        )["Main.lean"]
+
+    assert key("1" * 64) != key("2" * 64)
+    assert key("1" * 64, built=None) != key("2" * 64, built=None)
+    base.update(tree)
+    # A complete build observed the original closure and no reads.
+    assert key("1" * 64) == key("2" * 64)
+
+
+def test_a_lake_check_with_no_previous_readers_rechecks_after_a_flag_edit(project, capsys):  # noqa: F811
+    root, service = project
+    (root / "lakefile.toml").write_text('name = "Trial"\n')
+    (root / "lake-manifest.json").write_text('{"version":"1.1.0","name":"Trial","packages":[]}')
+    (root / "Flag.lean").write_text("-- ready\n")
+    service.environment["project"] = {
+        "modules": 2,
+        "built": 2,
+        "readers": 0,
+        "module_files": "wA==",
+    }
+    service.check_identity = "same"
+    assert run(root, capsys, "connect")[0] == 0
+    (root / "Main.lean").write_text("import Dep\n#validateFlag\n")
+    assert run(root, capsys, "check", "--all")[1]["passed"] == 2
+    assert run(root, capsys, "check", "--all")[1]["cached"] == 2
+    checked(service)
+    (root / "Flag.lean").write_text("-- changed\n")
+    assert run(root, capsys, "check", "--all")[1]["cached"] == 0
+    assert checked(service) == [["Flag.lean", "Main.lean"]]

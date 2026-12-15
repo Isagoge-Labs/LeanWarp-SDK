@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import inspect
 import threading
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from functools import partial, wraps
 from importlib.resources import files
 from typing import Annotated, Any, Literal, ParamSpec, TypeVar, cast, get_args
@@ -12,6 +12,7 @@ from typing import Annotated, Any, Literal, ParamSpec, TypeVar, cast, get_args
 from pydantic import Field
 
 from . import agents
+from .budget import money_stop
 from .client import (
     FEEDBACK_KINDS,
     FEEDBACK_SEVERITIES,
@@ -45,6 +46,7 @@ P = ParamSpec("P")
 T = TypeVar("T")
 #: How much of an operation a tool returns: the verdict and a shortened result, or all.
 Detail = Literal["compact", "full"]
+SpendingLimit = Annotated[int, Field(strict=True, ge=0, le=10**12)] | None
 
 
 async def _in_thread(function: Callable[[], T]) -> T:  # noqa: UP047 - as _safe_tool
@@ -63,8 +65,13 @@ async def _in_thread(function: Callable[[], T]) -> T:  # noqa: UP047 - as _safe_
         await anyio.lowlevel.checkpoint_if_cancelled()
 
 
+# Adds to a money stop what its limit has available now (`ProjectSession.priced`).
+Pricer = Callable[[dict[str, Any]], "dict[str, Any] | None"]
+
+
 def _safe_tool(  # noqa: UP047 - PEP 695 needs Python 3.12; the SDK supports 3.10
     function: Callable[P, dict[str, Any]] | Callable[P, Awaitable[dict[str, Any]]],
+    priced: Pricer | None = None,
 ) -> Callable[P, Awaitable[dict[str, Any]]]:
     @wraps(function)
     async def call(*args: P.args, **kwargs: P.kwargs) -> dict[str, Any]:
@@ -76,14 +83,15 @@ def _safe_tool(  # noqa: UP047 - PEP 695 needs Python 3.12; the SDK supports 3.1
             # HTTP polling must not block the MCP connection's event loop.
             blocking = cast(Callable[P, dict[str, Any]], function)
             return noted(await _in_thread(partial(blocking, *args, **kwargs)))
+        except ToolError:
+            raise
         except OperationTimeout as error:
             raise ToolError(
                 f"still_running: operation {error.operation_id} is still running; call wait again"
             ) from None
-        except (LeanWarpCloudError, LeanWarpTransportError) as error:
-            raise ToolError(_described(error)) from None
         except LeanWarpError as error:
-            raise ToolError(str(error)) from None
+            # A money stop's budget read runs off the connection's event loop.
+            raise ToolError(await _in_thread(partial(_message, error, priced))) from None
         except OSError as error:
             raise ToolError(f"{error.strerror or 'cannot read'}: {error.filename}") from None
         except ValueError:
@@ -98,8 +106,31 @@ def _safe_tool(  # noqa: UP047 - PEP 695 needs Python 3.12; the SDK supports 3.1
     return call
 
 
-def _described(error: LeanWarpError) -> str:
-    """The error's code and message, and how to act on it when calling again can help."""
+def _message(error: LeanWarpError, priced: Pricer | None = None) -> str:
+    """What a tool says of the error: a service's, or a money stop's such as a
+    build's, with its code and how to act on it; ``priced`` as for `_described`."""
+    details = getattr(error, "details", None) or {}
+    if isinstance(error, (LeanWarpCloudError, LeanWarpTransportError)) or (
+        money_stop(error.code, details.get("scope")) is not None
+    ):
+        return _described(error, priced)
+    return str(error)
+
+
+def _described(error: LeanWarpError, priced: Pricer | None = None) -> str:
+    """The error's code and message, and how to act on it when calling again can help.
+    A money stop says which limit stopped it, who changes it, what next and, through
+    ``priced``, what that limit has available now."""
+    details = getattr(error, "details", None) or {}
+    stop = money_stop(error.code, details.get("scope"))
+    if stop is not None:
+        # Never retried as it is: which limit stopped it, who changes it, what next.
+        scope = f" (scope {details['scope']})" if "scope" in details else ""
+        now: Any = ((priced(stop) if priced is not None else None) or stop).get("now")
+        tail = now["summary"] if now else "The budget tool shows what is available now."
+        return f"{error.code}{scope}: {error} {stop['next']} {tail}"
+    if error.code == "limit_below_committed" and "minimum_microusd" in details:
+        return f"{error.code}: {error} (minimum_microusd={details['minimum_microusd']})"
     if not error.retryable:
         return f"{error.code}: {error}"
     wait = f"after {error.retry_after:g} seconds" if error.retry_after else "shortly"
@@ -166,6 +197,12 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
                 sessions.append(ProjectSession(client(), root))
             return sessions[0]
 
+    # Every tool: a money stop it raises says what its limit has available now.
+    def priced(stop: dict[str, Any]) -> dict[str, Any] | None:
+        return session().priced(stop)
+
+    safe_tool = partial(_safe_tool, priced=priced)
+
     # The project's one connect in progress: it keeps answering its build's reads
     # for as long as this server lives, on its own thread and under the session's
     # lock, and keeps its outcome until one connect call claims it.
@@ -179,6 +216,7 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
             "environment_id": environment.get("environment_id"),
             "phase": environment.get("phase"),
             "input_requests": list(environment.get("input_requests") or ()),
+            **({"notes": list(job["notes"])} if job.get("notes") else {}),
             "message": "LeanWarp is building this project's environment and this server "
             "answers what the build asks; call connect again to keep waiting",
         }
@@ -206,12 +244,14 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
             }
             job: dict[str, Any] = {"arguments": effective}
 
+            def progress(environment: Mapping[str, Any]) -> None:
+                # Only the upload's progress carries notes; they outlast it.
+                job.update(progress=environment, notes=environment.get("notes") or job.get("notes"))
+
             def run() -> None:
                 try:
                     agents.refresh_skills()
-                    job["result"] = session().connect(
-                        **effective, progress=lambda environment: job.update(progress=environment)
-                    )
+                    job["result"] = session().connect(**effective, progress=progress)
                 except BaseException as error:  # reported by the call that claims it
                     job["error"] = error
 
@@ -227,8 +267,14 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
             jobs.append(job)
             return job
 
-    def shown(operation: dict[str, Any], detail: Detail) -> dict[str, Any]:
+    def shown(operation: dict[str, Any], detail: Detail, *, priced: bool = True) -> dict[str, Any]:
         result = reported(operation)
+        # A history page reads no budget per row: `budget` shows what is available now.
+        if priced and isinstance(result.get("money_stop"), dict):
+            # What its limit has available now, read once.
+            result["money_stop"] = session().priced(
+                result["money_stop"], operation.get("workspace_id")
+            )
         return result if detail == "full" else compact(result)
 
     def operate(
@@ -264,7 +310,7 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
         )
 
     @server.tool(annotations=read)
-    @_safe_tool
+    @safe_tool
     def doctor() -> dict[str, Any]:
         """Show the project's toolchain and environment and whether it runs, and any
         connect in progress. compatible is true or false; message says why not. Does
@@ -284,7 +330,7 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
         return report
 
     @server.tool(name="files", annotations=read)
-    @_safe_tool
+    @safe_tool
     def upload_files(dependencies: bool = False) -> dict[str, Any]:
         """List the Lean files that would upload, their sizes and any problems; once
         connected, those that differ from the project's base, and the deleted ones.
@@ -299,33 +345,56 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
         return report
 
     @server.tool(annotations=read)
-    @_safe_tool
+    @safe_tool
     def versions() -> dict[str, Any]:
         """List the Lean toolchains LeanWarp supports."""
         return client().versions()
 
     @server.tool(annotations=read)
-    @_safe_tool
+    @safe_tool
     def environments() -> dict[str, Any]:
         """List this account's environments: each project's build status and dependencies."""
         return client().environments()
 
     @server.tool(annotations=read)
-    @_safe_tool
+    @safe_tool
     def account() -> dict[str, Any]:
         """Show credit: balance, reserved and available, as microdollar strings ($1 = 1000000)."""
         return client().account()
 
     @server.tool(annotations=read)
-    @_safe_tool
+    @safe_tool
+    def budget(workspace_id: str | None = None) -> dict[str, Any]:
+        """Show what new work can spend now, in microdollar strings ($1 = 1000000): under
+        the account's shared limit (null when Unlimited), this project's workspace limit
+        (or workspace_id's) and prepaid credit, with who can change each limit. Call it
+        before long or parallel work; builds and idle workers count too. A snapshot:
+        it reserves nothing. Works before connecting and while a build runs."""
+        return session().budget(workspace_id=workspace_id)
+
+    @server.tool(annotations=write)
+    @safe_tool
+    def set_budget(
+        limit_microusd: SpendingLimit,
+        workspace_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Set a task limit on this project's workspace (or workspace_id's): its total in
+        microdollars, what it has charged included; null clears it. Only a limit an agent
+        set can be changed: one the account owner set is refused (limit_protected), and
+        the shared limit is the owner's alone. Ask whoever gave you your budget before
+        going beyond it."""
+        return session().set_budget(limit_microusd, workspace_id=workspace_id)
+
+    @server.tool(annotations=read)
+    @safe_tool
     def resources() -> dict[str, Any]:
         """Show the published worker's resources and pricing. Does not start compute."""
         return published_worker_resources(client().resources())
 
     @server.tool(annotations=write)
-    @_safe_tool
+    @safe_tool
     async def connect(
-        max_spend_microusd: Annotated[int, Field(strict=True, ge=0, le=10**12)] | None = None,
+        max_spend_microusd: SpendingLimit = None,
         workspace_id: str | None = None,
         retry: bool | None = None,
         mathlib: bool | None = None,
@@ -353,11 +422,17 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
         Plain files run with Mathlib; pass mathlib false for core Lean alone, which
         starts faster and builds nothing. Changing it later means stop, disconnect
         and connect again.
-        Optionally cap workspace spending in microdollars ($1 = 1000000), excluding the build.
-        Omit the cap to keep an existing connection's cap. A different supplied
-        cap, or one for a workspace created without a cap, is rejected; change an
-        existing cap in the account dashboard. A cap below the worker's hold
-        (hold_microusd in resources) is refused before anything is built.
+        The shared account limit and prepaid credit apply to every workspace; read them
+        with budget, and use set_budget for an optional task total. Pass
+        max_spend_microusd ($1 = 1000000, excluding the build) only for a limit the
+        user gave: it protects the new
+        workspace, and only the account owner changes it, in the dashboard. On an
+        existing connection omit it to keep the current limit; one supplied must match a
+        limit the owner set. A cap below the worker's hold (hold_microusd in resources)
+        is refused before anything is built. The result's budget says what new work can
+        spend; spending_note warns when that is less than the worker's next hold.
+        capacity_note, when present, says that the project's large libraries leave less
+        room than usual for several checks at once: pass it on to the user.
         Pass workspace_id only when the user chose an existing workspace from
         workspaces; the result lists the files the next sync uploads over it.
         While the environment builds this returns state building; call connect again
@@ -402,18 +477,26 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
             WORK.leave()
             if jobs and jobs[0] is job:
                 jobs.clear()
+        # What its upload warned of, which its outcome keeps.
+        notes = list(job.get("notes") or ())
         if "error" in job:
+            if notes and isinstance(job["error"], LeanWarpError):
+                from mcp.server.fastmcp.exceptions import ToolError
+
+                said = await _in_thread(partial(_message, job["error"], priced))
+                raise ToolError(f"{said}; {'; '.join(notes)}") from None
             raise job["error"]
-        return cast(dict[str, Any], job["result"])
+        result = cast(dict[str, Any], job["result"])
+        return {**result, "notes": notes} if notes else result
 
     @server.tool(annotations=read)
-    @_safe_tool
+    @safe_tool
     def workspaces() -> dict[str, Any]:
         """List the account's workspaces; this_project marks the one this project uses."""
         return session().workspaces()
 
     @server.tool(annotations=read)
-    @_safe_tool
+    @safe_tool
     def history(
         cursor: str | None = None, workspace_id: str | None = None, detail: Detail = "compact"
     ) -> dict[str, Any]:
@@ -423,10 +506,11 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
         history is kept for a window only.
         """
         page = session().history_page(workspace_id=workspace_id, cursor=cursor)
-        return {**page, "operations": [shown(item, detail) for item in page["operations"]]}
+        rows = [shown(item, detail, priced=False) for item in page["operations"]]
+        return {**page, "operations": rows}
 
     @server.tool(annotations=read)
-    @_safe_tool
+    @safe_tool
     def status(operation_id: str | None = None) -> dict[str, Any]:
         """Show the workspace and an operation's state: the latest, or operation_id.
 
@@ -435,7 +519,7 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
         return _summarized(session().status(operation_id=operation_id))
 
     @server.tool(annotations=write)
-    @_safe_tool
+    @safe_tool
     def check(
         file: str,
         draft: bool = False,
@@ -448,13 +532,18 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
         draft defaults to false: a strict check that fails on errors, sorry and extra
         axioms. draft=true is faster while editing: Lean reuses its work on the
         unchanged part of the file, and `sorry` is only a warning, so finish with a
-        strict check or verify_target. status is ok, error or rejected (failure.kind
-        says why), or, with no verdict, timeout, infrastructure_failure or
-        not_checked: then retry, when failure.retryable, rather than change the
-        proof, unless failure.kind is incomplete_reading (remove the #exit or the
-        import after the header that stopped Lean reading). retention="short" lets
-        LeanWarp remove the finished result about a minute later, so a search loop
-        need not delete each one. May start a worker, which uses credit.
+        strict check or verify_target. status is ok, error, rejected (failure.kind
+        says why) or unchecked_packages. On Lean 4.32 and later, strict checks can
+        independently check imports your environment built and can reuse checked imports
+        on later edits. On earlier versions, or without confirmed coverage, an otherwise
+        accepted strict check whose imports reach those packages gets
+        unchecked_packages, which names them and does not count as a pass. With no
+        verdict, expect timeout, infrastructure_failure or not_checked: then retry, when
+        failure.retryable, rather than change the proof, unless failure.kind is
+        incomplete_reading (remove the #exit or the import after the header that stopped
+        Lean reading). retention="short" lets LeanWarp remove the finished result about
+        a minute later, so a search loop need not delete each one. May start a worker,
+        which uses credit.
         """
         return operate(
             "check",
@@ -465,7 +554,7 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
         )
 
     @server.tool(annotations=write)
-    @_safe_tool
+    @safe_tool
     def inspect(
         file: str,
         line: int,
@@ -490,7 +579,7 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
         )
 
     @server.tool(annotations=write)
-    @_safe_tool
+    @safe_tool
     def try_tactics(
         file: str,
         line: int,
@@ -517,7 +606,7 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
         )
 
     @server.tool(annotations=write)
-    @_safe_tool
+    @safe_tool
     def verify_target(
         file: str,
         candidate_declaration: str,
@@ -529,9 +618,11 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
     ) -> dict[str, Any]:
         """Check that a declaration proves exactly the user's statement. May use credit.
 
-        target_context holds the imports and definitions the statement needs, such as
-        `import Mathlib`; it may import only the environment's packages, never this
-        project's modules. Never weaken the statement or context to make a proof pass.
+        target_context holds the imports and definitions the statement needs: imports
+        LeanWarp serves, such as ready-built `import Mathlib`, and definitions you supply
+        directly, never this project's modules. If the proof or context reaches a
+        package built for your account, the result is rejected with failure.kind
+        unchecked_packages. Never weaken the statement or context to make a proof pass.
         fresh runs on a separate worker that stops afterwards. success needs status
         ok and a receipt; rejected is a verdict (failure.kind: target_mismatch,
         axioms, ...), while timeout, infrastructure_failure and not_checked decide
@@ -552,7 +643,7 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
         )
 
     @server.tool(annotations=write)
-    @_safe_tool
+    @safe_tool
     def suggest(
         file: str,
         line: int,
@@ -587,7 +678,7 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
         return operate("suggest", payload, wait_seconds=wait_seconds, detail=detail)
 
     @server.tool(annotations=write)
-    @_safe_tool
+    @safe_tool
     def holes(
         file: str,
         goals: bool = True,
@@ -610,7 +701,7 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
         )
 
     @server.tool(annotations=write)
-    @_safe_tool
+    @safe_tool
     def proof_states(
         file: str,
         cursor: int = 0,
@@ -636,7 +727,7 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
         )
 
     @server.tool(annotations=write)
-    @_safe_tool
+    @safe_tool
     def extract_decls(
         file: str, wait_seconds: float = DEFAULT_WAIT_SECONDS, detail: Detail = "compact"
     ) -> dict[str, Any]:
@@ -644,7 +735,7 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
         return operate("extract_decls", {"file": file}, wait_seconds=wait_seconds, detail=detail)
 
     @server.tool(annotations=write)
-    @_safe_tool
+    @safe_tool
     def sorry2lemma(
         file: str,
         max_extractions: int = 64,
@@ -679,7 +770,7 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
         return operate("sorry2lemma", payload, wait_seconds=wait_seconds, detail=detail)
 
     @server.tool(annotations=write)
-    @_safe_tool
+    @safe_tool
     def have2lemma(
         file: str,
         max_extractions: int = 64,
@@ -707,7 +798,7 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
         return operate("have2lemma", payload, wait_seconds=wait_seconds, detail=detail)
 
     @server.tool(annotations=write)
-    @_safe_tool
+    @safe_tool
     def simplify_proofs(
         file: str,
         tactics: list[str] | None = None,
@@ -749,7 +840,7 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
         return operate("simplify_proofs", payload, wait_seconds=wait_seconds, detail=detail)
 
     @server.tool(annotations=write)
-    @_safe_tool
+    @safe_tool
     def repair_proofs(
         file: str,
         tactics: list[str] | None = None,
@@ -787,7 +878,7 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
         return operate("repair_proofs", payload, wait_seconds=wait_seconds, detail=detail)
 
     @server.tool(annotations=write)
-    @_safe_tool
+    @safe_tool
     def check_files(
         files: list[str],
         draft: bool = False,
@@ -801,12 +892,13 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
         accepts files that compile; timeout bounds each file's own Lean work in seconds
         (default 60, at most 300, which needs the default operation deadline);
         LeanWarp's re-check counts only against the operation's. Each file's
-        status is ok, error or rejected (a verdict), or timeout,
-        infrastructure_failure or not_checked (no verdict: retry those whose
+        status is ok, error, rejected or unchecked_packages (a verdict; see check), or
+        timeout, infrastructure_failure or not_checked (no verdict: retry those whose
         failure.retryable is true, without changing the proof; a timeout that is not
         retryable is the proof's own; failure.kind incomplete_reading means remove
-        the #exit or late import). The batch is ok, failed (a file was refused) or
-        incomplete.
+        the #exit or late import). The batch is ok, failed (a file was refused),
+        incomplete, or unchecked_packages (every file checked, some over unchecked
+        packages).
         May use credit.
         """
         payload: dict[str, Any] = {"files": files, "strict": not draft}
@@ -815,7 +907,7 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
         return operate("check_files", payload, wait_seconds=wait_seconds, detail=detail)
 
     @server.tool(annotations=write)
-    @_safe_tool
+    @safe_tool
     def verify_batch(
         codes: list[dict[str, Any]],
         draft: bool = False,
@@ -827,7 +919,9 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
 
         Each code is {"custom_id": ..., "proof": ...} with a unique custom_id; no
         file is uploaded. Proofs may import the environment's packages, such as
-        Mathlib, but not this project's modules (use check_files for those).
+        Mathlib, but not this project's modules (use check_files for those). An entry
+        with a target whose proof or context reaches a package built for your account
+        is rejected with failure.kind unchecked_packages.
         Without a target, ok means the source compiles, its declarations pass the
         kernel and it uses no extra axioms, not that it proves what you meant: add
         "target": {"context": imports, "statement": the Prop, "declaration": the
@@ -835,7 +929,7 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
         Strict by default; draft accepts proofs that compile and takes no target.
         timeout bounds each proof's own Lean work in seconds (default 60, at most
         300); LeanWarp's re-check counts only against the operation's. Each entry's
-        status is ok, error or rejected (a verdict), or timeout,
+        status is ok, error, rejected or unchecked_packages (a verdict; see check), or timeout,
         infrastructure_failure or not_checked (no verdict: retry those whose
         failure.retryable is true, without changing the proof; a timeout that is
         not retryable is the proof's own; failure.kind incomplete_reading means
@@ -850,7 +944,7 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
     @server.tool(
         annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True)
     )
-    @_safe_tool
+    @safe_tool
     def apply() -> dict[str, Any]:
         """Write the latest successful suggest or file-rewrite result into its file, then upload it.
 
@@ -866,7 +960,7 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
     @server.tool(
         annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True)
     )
-    @_safe_tool
+    @safe_tool
     def wait(
         timeout: float = 30, operation_id: str | None = None, detail: Detail = "compact"
     ) -> dict[str, Any]:
@@ -889,7 +983,7 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
             return shown(running, detail)
 
     @server.tool(annotations=write)
-    @_safe_tool
+    @safe_tool
     def recover(detail: Detail = "compact") -> dict[str, Any]:
         """Resend the saved create, sync or submit request after a lost response.
 
@@ -902,13 +996,13 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
         return shown(result, detail) if "operation_id" in result else _summarized(result)
 
     @server.tool(annotations=write)
-    @_safe_tool
+    @safe_tool
     def cancel(operation_id: str | None = None, detail: Detail = "compact") -> dict[str, Any]:
         """Cancel an operation, the latest or operation_id; wait until it finishes."""
         return shown(session().cancel(operation_id=operation_id), detail)
 
     @server.tool(annotations=write)
-    @_safe_tool
+    @safe_tool
     def stop(generation: int | None = None) -> dict[str, Any]:
         """Stop the worker so it stops using credit. Saved files are kept."""
         return session().stop(generation=generation)
@@ -994,7 +1088,7 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
         server.tool(annotations=write)(feedback)
 
     @server.tool(annotations=write)
-    @_safe_tool
+    @safe_tool
     def reconcile() -> dict[str, Any]:
         """Adopt the workspace's revision after another client changed its files.
 
@@ -1007,7 +1101,7 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
     @server.tool(
         annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True)
     )
-    @_safe_tool
+    @safe_tool
     def prune(confirm: str | None = None) -> dict[str, Any]:
         """Delete files that only the workspace has, such as beyond a partial checkout.
 
@@ -1018,15 +1112,16 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
         return session().prune(confirm)
 
     @server.tool(annotations=write)
-    @_safe_tool
+    @safe_tool
     def disconnect() -> dict[str, Any]:
-        """Forget this project's stopped workspace so it can connect to another environment."""
+        """Forget this project's stopped workspace so it can connect to another environment,
+        or one LeanWarp no longer has (workspace_gone), as status and stop then say."""
         return session().disconnect()
 
     @server.tool(
         annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True)
     )
-    @_safe_tool
+    @safe_tool
     def delete(workspace_id: str) -> dict[str, Any]:
         """Permanently delete a workspace with its files and results; credit is kept.
 

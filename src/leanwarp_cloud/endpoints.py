@@ -52,13 +52,12 @@ def _test_origin(*, local: bool = False) -> str:
     value = os.environ.get(TEST_ORIGIN_VARIABLE, "")
     if not value and local:
         raise ConfigurationError(
-            f"this is a key of a LeanWarp service on this machine; set {TEST_ORIGIN_VARIABLE} "
-            "to its origin, such as http://127.0.0.1:8011"
+            "this is a key of a LeanWarp service on this machine, and no origin is "
+            "configured for it"
         )
     if not value:
         raise ConfigurationError(
-            f"this is a LeanWarp test key; set {TEST_ORIGIN_VARIABLE} to the test service's "
-            "origin, or use a live key (lw_live_) from the LeanWarp dashboard"
+            "use a live LeanWarp API key from the dashboard; it starts with lw_live_"
         )
     try:
         parsed = urlparse(value)

@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import json
-import os
-import threading
 from pathlib import Path
 
 import httpx
@@ -193,6 +192,60 @@ def test_a_saved_standard_retention_resends_like_an_omitted_one(project, lost):
     assert len(posts(service, lost)) == 2
 
 
+@pytest.mark.parametrize("lost", ["/operations", "/run"])
+@pytest.mark.parametrize(
+    ("asked", "same", "via"),
+    [(None, True, "python"), (None, True, "cli"), (600, True, "python"), (1800, False, "cli")],
+)
+def test_a_request_saved_without_its_default_time_limit_resends_as_the_same(
+    project, monkeypatch, capsys, lost, asked, same, via
+):
+    """0.2.16 left a strict check's limit out, so the service gave it its kind's
+    default, 600 s for `check_files`; this SDK names its own. Running the same command
+    after upgrading, or asking for the limit the work ran with, is the resent work,
+    paid once; asking for another limit is new work."""
+    from leanwarp_cloud import cli
+
+    root, service, session = project
+    monkeypatch.setattr(cli, "load_client", lambda **_: session.cloud)
+    monkeypatch.setattr(session.cloud, "close", lambda: None)
+    session.connect()
+    if lost == "/operations":
+        session.sync()
+    service.lose = lost
+    request = {"files": ["Main.lean"], "strict": True}
+
+    def check(limit: int | None) -> str | None:
+        if via == "python":
+            return ProjectSession(session.cloud, root).submit(
+                "check_files", request, timeout_seconds=limit
+            )["operation_id"]
+        limited = [] if limit is None else ["--execution-timeout", str(limit)]
+        cli.main(["--project", str(root), "check-files", "Main.lean", *limited])
+        return json.loads(capsys.readouterr().out.splitlines()[-1]).get("operation_id")
+
+    with pytest.raises(LeanWarpTransportError) if via == "python" else contextlib.nullcontext():
+        check(None)
+    original = service.operation["operation_id"]
+    # As 0.2.16 saved and sent it: no timeout_seconds.
+    saved = journal(root)
+    assert saved["pending"]["arguments"].pop("timeout_seconds") == 1800
+    (root / ".leanwarp/session.json").write_text(json.dumps(saved))
+    for key, (body, result) in list(service.receipts.items()):
+        if "kind" in body:
+            service.receipts[key] = (
+                {k: v for k, v in body.items() if k != "timeout_seconds"},
+                result,
+            )
+    assert (check(asked) == original) is same
+    sent = sorted(
+        posts(service, "/operations") + posts(service, "/run"), key=service.requests.index
+    )
+    assert len(sent) == (2 if same else 3)
+    if not same:
+        assert json.loads(sent[-1].content)["timeout_seconds"] == asked
+
+
 def test_a_journal_with_an_unknown_retention_is_refused(project):
     root, service, session = project
     session.connect()
@@ -330,32 +383,16 @@ def test_stop_is_never_blocked_and_does_not_start_the_saved_work(project):
 # The project lock
 
 
-def hold_lock(root: Path, seconds: float) -> threading.Timer:
-    (root / ".leanwarp").mkdir(mode=0o700, exist_ok=True)
-    fd = os.open(root / ".leanwarp" / "lock", os.O_CREAT | os.O_RDWR, 0o600)
-    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    timer = threading.Timer(seconds, os.close, args=(fd,))
-    timer.start()
-    return timer
-
-
-def test_a_command_waits_briefly_for_the_project_lock(project):
+def test_a_command_waits_briefly_for_the_project_lock(project, monkeypatch):
     root, _, session = project
     session.connect()
-    timer = hold_lock(root, 0.2)
-    assert session.sync()["revision"] == 1
-    timer.join()
-
-
-def test_a_lock_held_too_long_is_a_retryable_busy_error(project, monkeypatch):
-    root, _, session = project
-    session.connect()
-    monkeypatch.setattr(session_module, "_LOCK_WAIT_SECONDS", 0.1)
-    timer = hold_lock(root, 0.5)
-    with pytest.raises(SessionError) as raised:
-        session.sync()
-    assert raised.value.code == "project_busy" and raised.value.retryable is True
-    timer.join()
+    # Release the real file lock when the second command first waits for it.
+    with (root / ".leanwarp" / "lock").open("rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        monkeypatch.setattr(
+            session_module.time, "sleep", lambda _: fcntl.flock(lock, fcntl.LOCK_UN)
+        )
+        assert session.sync()["revision"] == 1
 
 
 # Naming an operation

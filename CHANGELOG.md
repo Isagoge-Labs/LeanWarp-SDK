@@ -2,6 +2,179 @@
 
 Update an installed SDK with `leanwarp update`.
 
+## 0.2.18
+
+- `resources` (CLI and MCP) shows the worker's starting allocation, starting
+  price, billing mode, startup hold and idle timeout, and no longer lists
+  resource limits. The HTTP `resources` response omits them too, and gives a
+  usage-based worker only its starting price. An operation's `build`, and its receipt's, name the
+  environment (`environment_id`) and an opaque `build_id`; `versions` lists each
+  Lean version and its public Mathlib revisions.
+- LeanWarp requires 0.2.17: older SDKs are refused new work with
+  `sdk_upgrade_required`; run `leanwarp update`.
+- `connect` lets go of the project before it reads its budget and capacity
+  notes, and reads each once, briefly: a slow or failing read no longer keeps
+  another command in the same project waiting, or refused with `project_busy`.
+  `check --all` and strict checks no longer wait for a note still being read
+  once their result is ready.
+- `connect` (and the MCP `connect` answer) says in `capacity_note` when the
+  project's libraries are so large that they leave less room than usual for
+  several checks at once: they still run together, but some may take longer or
+  be retried. `check --all` repeats it on stderr; Python reads it with
+  `ProjectSession.capacity_note()`. A workspace's read gives it with
+  `?capacity_note=true`.
+- A file below a library's source directory (its `srcDir`), such as
+  `vendor/arm-64`, is checked: `check --all`, `check-files` and `check`
+  name it by its module path from there, as the project's build reported the
+  directory. Such a file was skipped as `module_path` before, although it was built.
+  A workspace's read names these directories (`source_dirs`) for every key.
+- `connect` says before it uploads when a path dependency, such as a nested
+  project's parent, pins another Lean version or other dependency revisions than
+  the project, and which; the MCP `connect` answer keeps this as `notes`. A
+  dependency's failed build names the first of its files that failed, when the
+  build says which.
+- The docs say that two base names on identical files share one build, and each
+  connect gets its own workspace.
+- `leanwarp budget` (Python `ProjectSession.budget()`, MCP `budget`) shows what
+  new work can spend under the account's shared LeanWarp limit, the workspace's
+  limit and credit, and who can change each. It works outside a project and
+  while a build runs. `leanwarp budget set USD` and `budget clear` (MCP
+  `set_budget`) edit a task limit an agent set; `--workspace ID` names another
+  workspace. A limit the account owner set, with `--max-spend` or in the
+  dashboard, is refused (`limit_protected`), and `--max-spend` on a reconnect
+  must match one. A money stop says which limit stopped it (`scope`,
+  `money_stop`), who changes it, what to do next and, read right after the stop,
+  what that limit has available now against what a worker's start needs
+  (`money_stop.now`; an MCP tool's error ends with its summary).
+- `check --all`'s progress line counts the files it cannot check as `skipped`
+  and those without a verdict as `incomplete`, says its counts are through the
+  last completed batch, and, before it sends files again, names them and why
+  (`retrying FILES (reason)`). A row that replaces an earlier attempt's keeps
+  each earlier attempt's operation ID, status and reason in `previous_attempts`. A file it cannot check
+  for its path (`module_path`) now has its own `not_checked` row, beside
+  `cannot_check`, and the rows are in path order.
+- When an operation waited for the worker `connect` asked for to start, the CLI
+  says on stderr that its queue time includes that startup.
+- A `simplify-proofs` file left `unchanged` says why: no shorter proof found,
+  the time limit ended the search, or some targets were skipped. The CLI says it
+  on stderr; MCP's summary gives it as `hint`.
+- The CLI's and MCP's `declarations` results, MCP `history` included, list a
+  file's declarations in source order; the CLI's `export` keeps the operation
+  as LeanWarp stored it.
+- MCP's shortened results leave out a target's failed tactic attempts, which
+  could crowd out the one that worked or ran out of time; when every attempt
+  failed, one is kept with its diagnostic.
+- `connect --new-base` uses a build of the same files under LeanWarp's current
+  build recipe when there is one, ready or under way; any new build is charged
+  from prepaid credit, and the same files built under an older recipe are built
+  again, once. Its help says so.
+- The skill says how to install it in an agent `leanwarp setup` does not know
+  (`leanwarp skill` and `leanwarp skill --reference`), to keep a worker warm
+  between adjacent edits, that idle workers stop on their own after 10 minutes,
+  and that a parent agent can set a task limit with `leanwarp budget set`. The
+  HTTP API reference describes `execution.elapsed_ms`.
+
+- `check --all` can reuse local passes on newly built bases that record every
+  source read and have no exclusions. Editing the root file rechecks modules
+  that read it and their importers. Unrelated proof edits can reuse those
+  passes. Older bases with readers still check every selected file.
+
+- `check --all` sends the files a batch's time limit cut off again, after the
+  project's batches: the rest of a batch that gave some a verdict as one batch,
+  in batches half its size when cut off again, and in halves when a batch gave
+  none a verdict, until a file is cut off alone. Each file is counted once. It sent none
+  again before, so a project with slow files could never finish.
+- A `check --all` batch that outlives the run's wait shows its state as last
+  read (`unknown` if no read succeeded), not the `queued` it was submitted in,
+  with `waited_seconds`, and `stopped` says how long it waited and what to run.
+  While a batch runs, stderr gets a line every five minutes with its state and,
+  where the service gives them, its `restarts` and the execution time it has
+  used (`elapsed_ms`). `wait`'s `poll_timeout` also gives the last state read
+  and those.
+- Each command's own `--help` says what it does: `apply --help` was empty.
+- Running the same command after upgrading from 0.2.16, while a request it saved
+  waits to be resent, no longer pays for the work twice: a strict check saved
+  without a time limit is the same request as this SDK's, which names its own
+  default. The resent work keeps the limit it was sent with.
+- The docs explain when a separate base helps a branch, that MCP's `history`
+  is the CLI's `export`, what `simplify-proofs`'s `failed` targets mean, and
+  that `declarations` lists a structure's constructor and fields.
+- The agent skill is rewritten and shorter: it explains workspaces, workers and
+  one operation at a time first, groups the calls by the work they suit, shows
+  typical workloads as examples instead of forbidding parallel work, and leaves
+  details to the reference.
+- `doctor` shows the LeanWarp service URL (`base_url`) only with `--show-url`,
+  and MCP's `doctor` no longer reports it.
+- The base can reuse modules that read the root file during Mathlib's header
+  check. `connect` counts these modules among `readers` even when it keeps them.
+- The docs explain that a separate base whose files differ is a new, charged
+  environment, while `connect --no-build` keeps the base there is; that the
+  upload line's count includes the lakefile; that `lean_options_ignored` names the
+  lakefile's options checks do not apply; and that `check --all`'s `not_checked`
+  already counts the files `cannot_check` lists.
+- A strict check whose certification the engine could not complete is
+  `infrastructure_failure` with `failure.kind` `certification_incomplete`, not
+  retryable: the same file gives the same answer, so report the operation ID.
+  It was `internal` and retryable.
+- On served Lean 4.32 and later, strict checks can independently check
+  declarations imported from packages your environment built, including Git
+  and path dependencies. A passing file gets `ok`. On earlier versions, or
+  whenever that coverage is unconfirmed, an otherwise accepted file that imports
+  from those packages gets `unchecked_packages`, exits `1` and stays out of the local pass cache. Only
+  `ok` passes. A warm worker can reuse checked imports across edits. Batches
+  and `check --all` count these results separately. The SDK needs the API that
+  sends the `unchecked_packages` count. Fixed-target verification rejects
+  imports from packages your environment built on every version.
+- `wait()`, and so `--block` and `check --all`, treats a refusal without
+  LeanWarp's error envelope, such as a proxy's `403`, as a missed poll and keeps
+  waiting until its timeout; a `401`, `403` or `404` from LeanWarp is still
+  final.
+- `check --all` keeps its report when it can no longer read a batch it
+  submitted: `running` names the batch, for `wait` to collect, and `stopped`
+  says why. When a project file changes during the run, `stopped` says so, with
+  how many files were not checked and which still wait to be checked again
+  alone.
+- `connect` says on stderr how many of the project's modules its base left out,
+  and why. Each workspace rebuilds modules with dependencies the base could
+  not track (`excluded`). For modules that failed to build, it lists their names
+  and suggests `check-files` to see the errors. It still
+  exits `0`. It no longer repeats a progress line unchanged, as it did while
+  the build asked for paths that are not on this machine.
+  While it waits on a build, it says where the build is every minute instead
+  of every five, and a command refused with `project_busy` meanwhile says that
+  `connect` holds the project.
+- A single `check` that used all its time has a `hint`: check the file with
+  `check-files --file-timeout`, as `check --all` already says.
+- A folder connected to a workspace LeanWarp no longer has (deleted in the
+  dashboard, say) is no longer stuck: `status` and `stop` fail with
+  `workspace_gone`, naming `disconnect`; `disconnect` forgets it with any request
+  saved for it, sending LeanWarp nothing but a read, so `connect` works again; and `doctor` reports
+  `connected: false` with `workspace_gone: true`. Only LeanWarp's `not_found`
+  for that workspace counts: any other failure to read it keeps the connection.
+- `connect` warns in `spending_note` when what new work can spend now, under
+  the tightest of the account's shared limit, the workspace's limit and credit,
+  is less than the worker's startup hold, and names that limit. The CLI reads it
+  again beside each strict check (`check`, `check-files`, `verify-batch`) and
+  each `check --all`, and repeats it on stderr when that read finishes before the
+  result. Python reads it with `ProjectSession.spending_note()`.
+- A `check-files` or `verify-batch` stopped by the spending cap or the credit
+  says in `stopped` which entries finished and which were not checked, or that
+  none had finished. `check --all`'s `stopped` adds how many files finished and
+  how many were not checked.
+- A single `check` (and `verify`) clips each diagnostic's `message` to 4 KiB,
+  as `check-files` does, and marks it `message_truncated`, as the docs say. A
+  longer message was kept whole and then left out of the result to fit its size
+  limit.
+- A strict check's `axioms` rejection says "An example depends on an axiom …"
+  when LeanWarp's reason names an `example` first, such as a `#guard_msgs`
+  negative control whose expected error leaves a `sorry`. Any other `axioms`
+  rejection says "Strict checking found nonstandard axioms in the file or its
+  imports." rather than "A declaration …", since a declaration LeanWarp names
+  may be an import's or an axiom itself. LeanWarp's reason, with its names,
+  follows as before. What a strict check accepts is unchanged; the docs say to
+  keep negative controls in their own files and check those with
+  `check --draft`.
+
 ## 0.2.17
 
 - `check --all` checks what `lake build` would: over a base, the files of the

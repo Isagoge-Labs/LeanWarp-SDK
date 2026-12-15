@@ -73,6 +73,8 @@ CHUNK_ATTEMPTS = 3
 # A verdict left undecided by the batch's own deadline: the item is sent again.
 _UNFINISHED = frozenset({"not_checked"})
 _STATUSES = frozenset().union(*BATCH_COUNTERS.values())
+# Verdicts that are not a pass: refused, or over packages not independently checked.
+_DECIDED_FAILURES = BATCH_COUNTERS["failed"] | BATCH_COUNTERS["unchecked_packages"]
 
 
 def target_sha256(target: Mapping[str, str]) -> str:
@@ -343,7 +345,9 @@ def verify_many(
     Each line has ``id``, ``status``, ``passed``, ``decided``, ``environment_id``,
     ``target_sha256`` (the statement it was checked against), ``input_sha256`` (its
     proof, target and settings), ``operation_id`` and the batch entry under
-    ``result``. ``decided`` is false for ``timeout``, ``infrastructure_failure`` and
+    ``result``. ``passed`` is true only for ``ok``: an ``unchecked_packages`` entry
+    is decided but did not pass. ``decided`` is false for ``timeout``,
+    ``infrastructure_failure`` and
     ``not_checked``: no verdict was reached, and ``passed`` is false. Such a line
     is written, so a resumed run skips it; to try those items again, write them
     to a new output. Returns the counts: ``passed``, ``failed`` (decided failures),
@@ -633,7 +637,7 @@ def _verify(
         status = entry.get("status")
         passed = status in BATCH_COUNTERS["passed"]
         # A timeout, an infrastructure failure or a final not_checked: no verdict.
-        decided = passed or status in BATCH_COUNTERS["failed"]
+        decided = passed or status in _DECIDED_FAILURES
         with counting:
             counts["passed" if passed else "failed" if decided else "undecided"] += 1
         return {
@@ -714,10 +718,10 @@ def _verify(
             owned = [item for item in chunk.items if item.id in chunk.owned]
             last = chunk.attempt + 1 >= CHUNK_ATTEMPTS
             if financially_stopped(operation):
-                # The spending cap or the credit refuses another attempt too, in every
+                # The spending limit or the credit refuses another attempt too, in every
                 # lane: none sends again, though each writes what it already has. The
                 # rows the batch kept are written, the rest journaled as a new chunk
-                # for a run resumed once the cap or the credit is raised.
+                # for a run resumed once the limit or the credit is raised.
                 run.stopped.set()
                 kept = isinstance(operation.get("result"), dict)
                 left = _write(chunk, operation, owned, last=False) if kept else owned
@@ -730,6 +734,10 @@ def _verify(
                     f"{operation.get('error_message') or code} ({len(owned) - len(left)} of "
                     f"{len(owned)} items of operation {chunk.operation_id} written; run again "
                     "with the same output once it is raised to send the rest)",
+                    # Which limit: the account's shared one or the workspace's.
+                    details={"scope": operation["error_scope"]}
+                    if operation.get("error_scope") in {"account", "workspace"}
+                    else None,
                 )
             if operation["state"] != "completed":
                 if last:
@@ -758,7 +766,9 @@ def _verify(
         unchecked, unless this was their ``last`` attempt."""
         answer = operation.get("result")
         result = answer.get("result") if isinstance(answer, dict) else None
-        entries = result.get("results") if isinstance(result, dict) else None
+        if not isinstance(result, dict):
+            result = {}
+        entries = result.get("results")
         if not isinstance(entries, list):
             entries = []
         by_custom = {
@@ -783,6 +793,25 @@ def _verify(
                 f"operation {chunk.operation_id} did not answer one result per item of "
                 "its chunk, each with a known status; nothing of it was written",
             )
+        # A saved pre-upgrade response can say "ok" without reporting whether
+        # the proof relied on unchecked packages. Keep it for inspection rather
+        # than recording an unconfirmed pass or paying to submit it again.
+        if strict and any(
+            item.target is None and by_custom[item.id]["status"] == "ok" for item in owned
+        ):
+            unchecked = result.get("unchecked_packages")
+            if (
+                type(unchecked) is not int
+                or unchecked != sum(row["status"] == "unchecked_packages" for row in entries)
+                or any("unchecked_packages" in row for row in entries if row["status"] == "ok")
+            ):
+                raise LeanWarpCloudError(
+                    502,
+                    "invalid_response",
+                    f"operation {chunk.operation_id} did not confirm package coverage. "
+                    "No verdicts from this batch were written. To verify again, use a new "
+                    "output. This may incur another charge.",
+                )
         lines, left = [], []
         for item in owned:
             entry = by_custom[item.id]

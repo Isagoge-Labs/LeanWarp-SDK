@@ -97,7 +97,7 @@ _ANSWER_BATCH = 64
 _EXCHANGE_RESTARTS = 3
 # A build that stays in one phase is reported again this often, so a waiting caller
 # sees it is still going.
-_PROGRESS_REPEAT_SECONDS = 300.0
+_PROGRESS_REPEAT_SECONDS = 60.0
 # The most environments the service lists at once.
 _ENVIRONMENT_PAGE = 100
 # The most blobs one upload names.
@@ -161,6 +161,9 @@ MAX_FEEDBACK_SUMMARY = 200
 MAX_FEEDBACK_DETAILS = 4000
 # Time allowed for a held response to arrive after the server stops waiting.
 _RESPONSE_MARGIN = 2.0
+# The code of a refusal without the API's error envelope: something in front of the
+# API answered, not the API.
+_NO_ENVELOPE = "request_failed"
 # How long a transient failure keeps being retried when the caller set no deadline.
 # An MCP tool call must finish inside the client's own limit, about a minute.
 _RETRY_WINDOW_SECONDS = 60.0
@@ -360,7 +363,8 @@ class _Exchange:
     restarts: int = 0
     # Told each change in a waited-on build (its phase, or the reads it asks for), and
     # again every _PROGRESS_REPEAT_SECONDS it lasts; and, before any build, once as the
-    # project's files start to upload: phase "uploading", with their "files" and "bytes".
+    # project's files start to upload: phase "uploading", with their "files" and "bytes",
+    # and the inputs' "notes" (see `ProjectInputs.notes`) where there are any.
     progress: Callable[[Mapping[str, Any]], None] | None = None
     _seen: tuple[object, ...] | None = field(default=None, init=False)
     _reported_at: float = field(default=-math.inf, init=False)
@@ -480,7 +484,8 @@ class _Exchange:
         files = len(inputs.blobs) + (0 if inputs.base is None else len(inputs.base.listing.files))
         # Each upload is told, even one right after another.
         self._seen = None
-        self.report({"phase": "uploading", "files": files, "bytes": sum(sizes.values())})
+        notes = {"notes": inputs.notes} if inputs.notes else {}
+        self.report({"phase": "uploading", "files": files, "bytes": sum(sizes.values()), **notes})
 
     def report(self, environment: Mapping[str, Any]) -> None:
         """Tell the observer of a change, once, and of a build still unchanged, every
@@ -672,6 +677,41 @@ class LeanWarpCloud:
     def resources(self) -> dict[str, Any]:
         """Worker prices and billing terms, as the API returns them; starts no compute."""
         return self._request("GET", "resources")
+
+    def budget(
+        self,
+        workspace_id: str | None = None,
+        *,
+        deadline: float | None = None,
+        retry: bool | None = None,
+    ) -> dict[str, Any]:
+        """What work can still commit, in exact microdollars: under the account's shared
+        limit, the workspace's limit when one is named, and in prepaid credit, with who
+        can change each limit. A snapshot as of ``as_of``; it reserves nothing.
+        ``deadline`` and ``retry`` are as for every request (see ``_request``)."""
+        query = "" if workspace_id is None else f"?workspace_id={_segment(workspace_id)}"
+        return self._request("GET", f"budget{query}", deadline=deadline, retry=retry)
+
+    def set_workspace_budget(
+        self, workspace_id: str, *, expected_limit_microusd: int | None, limit_microusd: int | None
+    ) -> dict[str, Any]:
+        """Set, change or clear an agent's limit on a workspace, in exact microdollars:
+        one with no limit, or one an agent set. ``expected_limit_microusd`` is the limit
+        as read; a limit changed since is refused (`limit_conflict`), and so is one the
+        account owner set (`limit_protected`). Needs a general key that can write and
+        execute."""
+        validate_spending_cap(expected_limit_microusd)
+        validate_spending_cap(limit_microusd)
+        return self._request(
+            "PUT",
+            f"workspaces/{_segment(workspace_id)}/budget",
+            body={
+                "expected_limit_microusd": expected_limit_microusd,
+                "limit_microusd": limit_microusd,
+            },
+            # Compare-and-set: a resend after a lost response is refused as stale.
+            retry=True,
+        )
 
     def upload_project_inputs(
         self, inputs: ProjectInputs, *, before: Callable[[], None] = lambda: None
@@ -1453,8 +1493,7 @@ class LeanWarpCloud:
 
         The cap covers total spending plus reserved credit; None means no cap.
         """
-        # Omitted profiles use the service's reviewed default. Explicit names
-        # still select that profile, including clients that request standard.
+        # Omitted profiles use the service's reviewed default.
         # Explicit null prevents an older API's implicit zero-dollar cap from
         # creating a workspace that can never execute.
         validate_spending_cap(max_spend_microusd)
@@ -1476,8 +1515,23 @@ class LeanWarpCloud:
     def workspaces(self) -> dict[str, Any]:
         return self._request("GET", "workspaces")
 
-    def workspace(self, workspace_id: str) -> dict[str, Any]:
-        return self._request("GET", f"workspaces/{_segment(workspace_id)}")
+    def workspace(
+        self,
+        workspace_id: str,
+        *,
+        check_inputs: bool = False,
+        capacity_note: bool = False,
+        deadline: float | None = None,
+        retry: bool | None = None,
+    ) -> dict[str, Any]:
+        """The workspace; with ``check_inputs`` what a strict check here reads, and with
+        ``capacity_note`` a warning when its project's libraries leave less room than
+        usual for several checks at once. ``deadline`` and ``retry`` are as for every
+        request (see ``_request``)."""
+        asked = {"check_inputs": check_inputs, "capacity_note": capacity_note}
+        query = urlencode({name: "true" for name, wanted in asked.items() if wanted})
+        path = f"workspaces/{_segment(workspace_id)}" + (f"?{query}" if query else "")
+        return self._request("GET", path, deadline=deadline, retry=retry)
 
     def workspace_files(self, workspace_id: str) -> dict[str, Any]:
         """The workspace's committed revision and each file's SHA-256, without contents."""
@@ -2090,8 +2144,12 @@ class LeanWarpCloud:
 
         Returns only a terminal operation. Raises ``OperationTimeout`` only once
         ``timeout`` has passed, or a definitive error such as not found or
-        unauthorized. Anything transient is a missed poll: the operation keeps
+        unauthorized, whose ``operation`` is then the last read of it still
+        running, if any. Anything transient is a missed poll: the operation keeps
         running on the service whether or not this client can read it.
+
+        A refusal the API did not send, without its error envelope, is a missed
+        poll too, such as a proxy's 403; a 401, 403 or 404 the API sent is final.
 
         Each read asks the server to hold it until the operation ends, so a
         result arrives as soon as it exists. An API that answers at once is
@@ -2124,7 +2182,8 @@ class LeanWarpCloud:
                 missed += 1
                 delay = max(poll_interval, _retry_delay(None, missed - 1))
             except LeanWarpCloudError as error:
-                if not (error.retryable or error.status == 500):
+                if not (error.retryable or error.status == 500 or error.code == _NO_ENVELOPE):
+                    error.operation = operation
                     raise
                 # A gateway that cannot hold reads answers 502 or 504; a busy
                 # service answers 429 or 503 and polling faster would only add load.
@@ -2676,7 +2735,7 @@ def _refusal(response: httpx.Response, idempotency_key: str | None) -> LeanWarpC
         if isinstance(error.get(name), str) and len(error[name]) <= 512
     ]
     paths = error.get("paths")
-    code = str(error.get("code", "request_failed"))
+    code = str(error.get("code", _NO_ENVELOPE))
     details: dict[str, Any] = {}
     if code in _BASE_CODES:
         code = _BASE_CODES[code]
@@ -2685,6 +2744,13 @@ def _refusal(response: httpx.Response, idempotency_key: str | None) -> LeanWarpC
     if code == "upload_required" and isinstance(blobs, list) and all(map(_is_sha256, blobs)):
         # The stored copies the service asks for by name.
         details = {"blobs": list(blobs[:64])}
+    if error.get("scope") in {"account", "workspace"}:
+        # Which limit stopped the work: the account's shared one or the workspace's.
+        details["scope"] = error["scope"]
+    minimum = error.get("minimum_microusd")
+    if isinstance(minimum, str) and minimum.isdigit() and len(minimum) <= 19:
+        # The least a limit can be set to now: what it already counts.
+        details["minimum_microusd"] = minimum
     return LeanWarpCloudError(
         response.status_code,
         code,

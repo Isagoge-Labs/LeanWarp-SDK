@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import logging
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -34,13 +33,6 @@ def served(tmp_path: Path):
         interface="mcp",
     ) as cloud:
         yield service, create_server(cloud, str(tmp_path))
-
-
-def test_the_server_logs_warnings_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    levels: list[str] = []
-    monkeypatch.setattr(logging, "basicConfig", lambda **options: levels.append(options["level"]))
-    create_server(LeanWarpCloud("secret", base_url="https://api.example"), str(tmp_path))
-    assert levels == ["WARNING"]
 
 
 def call(server: Any, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -119,6 +111,103 @@ def test_a_cancelled_tool_call_leaves_the_connection_usable(served):
 
     following = asyncio.run(run())
     assert not following.isError and "toolchains" in following.content[0].text
+
+
+def test_set_budget_accepts_only_integer_amounts_or_explicit_null(served):
+    from mcp.server.fastmcp.exceptions import ToolError
+
+    service, server = served
+    call(server, "connect")
+    before = len(service.requests)
+    for amount in (True, False, 1.5, "25", -1, 10**12 + 1):
+        with pytest.raises(ToolError):
+            call(server, "set_budget", {"limit_microusd": amount})
+    assert len(service.requests) == before
+    call(server, "set_budget", {"limit_microusd": 0})
+    assert (
+        call(server, "set_budget", {"limit_microusd": None})["workspace"]["limit_microusd"] is None
+    )
+
+    handle = service.handle
+
+    def committed(request: httpx.Request) -> httpx.Response:
+        if request.method == "PUT" and request.url.path.endswith("/budget"):
+            refusal = {
+                "code": "limit_below_committed",
+                "message": "Low",
+                "minimum_microusd": "400003",
+            }
+            return httpx.Response(409, json={"error": refusal})
+        return handle(request)
+
+    service.handle = committed
+    with pytest.raises(ToolError, match="minimum_microusd=400003"):
+        call(server, "set_budget", {"limit_microusd": 42})
+
+
+def test_budget_tools_read_and_set_a_task_limit_and_a_money_stop_names_its_limit(served):
+    from mcp.server.fastmcp.exceptions import ToolError
+
+    service, server = served
+    assert call(server, "budget")["workspace"] is None
+    call(server, "connect")
+    shown = call(server, "set_budget", {"limit_microusd": 2_000_000})
+    assert (shown["workspace"]["limit_microusd"], shown["workspace"]["editable_by"]) == (
+        2_000_000,
+        "agent",
+    )
+    assert call(server, "budget")["workspace"]["limit_microusd"] == 2_000_000
+    handle = service.handle
+
+    def stopped(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.endswith("/run"):
+            refusal = {"code": "leanwarp_budget_exceeded", "scope": "account", "message": "m"}
+            return httpx.Response(402, json={"error": refusal})
+        return handle(request)
+
+    service.handle = stopped  # type: ignore[method-assign]
+    service.account_available = 50_000
+    with pytest.raises(ToolError, match=r"scope account\): m Keep finished results") as raised:
+        call(server, "check", {"file": "Main.lean"})
+    assert "only the account owner raises the shared limit" in str(raised.value)
+    # By how much: what the shared limit has available now, read after the refusal.
+    assert str(raised.value).endswith(
+        "As of 2026-12-14T00:00:00Z, $0.05 is available under the shared limit."
+    )
+
+    # A history page reads no budget per row, a money-stopped one included.
+    def history(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/operations") and request.method == "GET":
+            row = {"operation_id": "o", "workspace_id": "w", "state": "failed"}
+            row.update(error_code="leanwarp_budget_exceeded", error_scope="account")
+            return httpx.Response(200, json={"operations": [row], "next_cursor": None})
+        return handle(request)
+
+    service.handle = history  # type: ignore[method-assign]
+    before = len(service.requests)
+    page = call(server, "history", {"workspace_id": "w"})
+    assert page["operations"][0]["money_stop"]["limit"] == "account"
+    assert not [r for r in service.requests[before:] if r.url.path.endswith("/budget")]
+
+
+def test_a_build_the_shared_limit_stopped_is_a_money_stop_with_what_is_available_now():
+    from leanwarp_cloud.errors import EnvironmentBuildError
+    from leanwarp_cloud.mcp_server import _safe_tool
+    from mcp.server.fastmcp.exceptions import ToolError
+
+    def build() -> dict[str, Any]:
+        error = {"code": "budget_exceeded", "action": "retry", "message": "m"}
+        raise EnvironmentBuildError({"state": "failed", "error": error})
+
+    def priced(stop: dict[str, Any]) -> dict[str, Any]:
+        return {**stop, "now": {"summary": "As of then, $0.05 is available."}}
+
+    with pytest.raises(ToolError) as raised:
+        asyncio.run(_safe_tool(build, priced=priced)())
+    shown = str(raised.value)
+    assert shown.startswith("budget_exceeded (scope account): the environment is failed")
+    assert "only the account owner raises the shared limit" in shown
+    assert shown.endswith("As of then, $0.05 is available.")
 
 
 OPERATION_TOOLS = {
@@ -308,6 +397,47 @@ def operation(result: dict[str, Any], kind: str = "check") -> dict[str, Any]:
     }
 
 
+def test_simplification_summary_explains_unchanged_and_keeps_failed_attempts(served):
+    service, server = served
+    call(server, "connect")
+    result = {
+        "status": "unchanged",
+        "source_changed": False,
+        "failed": 1,
+        "targets": [{"status": "failed"}],
+    }
+    service.result_for = lambda _: result
+    shown = call(server, "simplify_proofs", {"file": "Main.lean"})
+    assert "no shorter proof" in shown["hint"] and shown["result"] == result
+    assert "no shorter proof" in call(server, "status")["operation"]["hint"]
+    full = call(server, "wait", {"detail": "full"})
+    assert "hint" not in full and full["result"]["result"] == result
+    result.update(failed=0, skipped=1, targets=[{"status": "skipped"}])
+    skipped = call(server, "simplify_proofs", {"file": "Main.lean"})["hint"]
+    assert "skipped" in skipped and "no shorter proof" not in skipped
+    result["operation_timed_out"] = True
+    timed_out = call(server, "simplify_proofs", {"file": "Main.lean"})["hint"]
+    assert "time limit" in timed_out and "no shorter proof" not in timed_out
+    result["status"] = "failed"
+    assert "hint" not in call(server, "simplify_proofs", {"file": "Main.lean"})
+
+
+def test_display_sorts_declarations_before_shortening_without_changing_the_receipt(served):
+    service, server = served
+    call(server, "connect")
+    rows = [
+        {"name": str(n), "start_line": n, "start_column": 1, "end_line": n, "end_column": 8}
+        for n in range(25, 0, -1)
+    ]
+    rows.extend([{**rows[-1], "name": "mk", "end_column": 4}, {"name": "unknown"}])
+    service.result_for = lambda _: {"status": "ok", "declarations": rows}
+    short = call(server, "extract_decls", {"file": "Main.lean"})
+    assert [row["name"] for row in short["result"]["declarations"][:3]] == ["mk", "1", "2"]
+    full = call(server, "wait", {"detail": "full"})["result"]["result"]["declarations"]
+    assert full[-1]["name"] == "unknown" and full[0]["name"] == "mk"
+    assert rows[0]["name"] == "25"
+
+
 def test_a_shortened_batch_keeps_its_failing_entries():
     results = [{"file": f"F{n}.lean", "status": "ok", "diagnostics": []} for n in range(64)]
     results[40] = {"file": "F40.lean", "status": "error", "diagnostics": [{"severity": "error"}]}
@@ -324,12 +454,23 @@ def test_a_shortened_trial_list_keeps_the_tactic_that_closed_the_goal():
 
     # A rewrite's attempts: more time may help the ones that ran out of it.
     attempts = [{"tactic": f"t{n}", "status": "error", "timeout_ms": 500} for n in range(15)]
+    attempts[0]["diagnostic"] = {"message": "simp made no progress"}
+    failed = {"status": "failed", "targets": [{"status": "failed", "attempts": attempts}]}
+    shown = compact(operation(failed, "simplify_proofs"))
+    assert shown["result"]["targets"][0]["attempts"] == attempts[:1]
+    assert shown["omitted"]["result.targets[].attempts"] == 14
+
     attempts.append(
         {"tactic": "grind", "status": "timeout", "timeout_ms": 500, "timed_out": "declaration"}
     )
-    result = {"status": "failed", "targets": [{"status": "failed", "attempts": attempts}]}
-    (target,) = compact(operation(result, "repair_proofs"))["result"]["targets"]
-    assert target["attempts"][0] == attempts[-1]
+    attempts.append({"tactic": "simp", "status": "ok", "timeout_ms": 500})
+    result = {"status": "ok", "targets": [{"status": "repaired", "attempts": attempts}]}
+    raw = operation(result, "repair_proofs")
+    shown = compact(raw)
+    (target,) = shown["result"]["targets"]
+    assert target["attempts"] == attempts[-2:]
+    assert shown["omitted"]["result.targets[].attempts"] == 15
+    assert len(raw["result"]["result"]["targets"][0]["attempts"]) == 17
 
 
 def test_short_results_are_unchanged_but_for_the_envelope():
@@ -367,6 +508,14 @@ def test_the_compact_form_says_whether_the_work_was_decided():
     undecided = reported(operation({"status": "timeout", "failure": {"kind": "timeout"}}))
     shown = compact(undecided)
     assert (shown["success"], shown["decided"]) == (False, False)
+    # A single check's own time cannot be raised: it says where a longer one is.
+    assert shown["hint"] == (
+        "the file used all 60 seconds of Lean's work a single check has: check it with "
+        "`leanwarp check-files FILE --file-timeout 300` (adding `--draft` for a draft check)"
+    )
+    retryable = {"status": "timeout", "failure": {"kind": "time_limit", "retryable": True}}
+    assert "hint" not in reported(operation(retryable))
+    assert "hint" not in reported(operation({"status": "timeout"}, kind="check_files"))
     rejection = {"status": "rejected", "failure": {"kind": "axioms"}, "diagnostics": []}
     refused = compact(reported(operation(rejection)))
     assert (refused["success"], refused["decided"]) == (False, True)

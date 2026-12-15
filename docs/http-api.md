@@ -103,8 +103,9 @@ Upload the listing and the files it names the way `upload_required` asks, at mos
 
 The environment names its `base` (`name`, `sha256`, `project`). Its `project` counts
 the project's modules (`modules`), those built and kept for reuse (`built`), those
-that compiled but are built again in each workspace because they read other files or
-code the build made (`excluded`), and names the first that did not compile (`failed`).
+that compiled with dependencies the base could not track (`excluded`), and those that
+looked at other project files during compilation (`readers`). The reader count
+includes modules kept for reuse. `failed` names the first 20 that did not compile.
 `module_files` says which of the listing's files those modules are: one bit for each
 path in sorted order, the first the highest bit of the first byte, in base64 (null
 from an older build). `GET /environments/{environment_id}/base` returns the
@@ -141,7 +142,7 @@ uploaded, so a check that needs one fails with a message saying so.
 | `GET` | `/account` | read | Balance, reserved and available credit, and credit returned after LeanWarp's own failures, in microdollars. |
 | `POST` | `/workspaces` | write | Create a workspace. |
 | `GET` | `/workspaces` | read | List the workspaces your key can see. |
-| `GET` | `/workspaces/{workspace_id}` | read | A workspace's state and current revision, and its `check_identity`: an opaque name for what a strict check there depends on besides the project's files, `null` while it cannot run. A finished operation's `check_identity` is the one its worker named; a client may reuse a strict result only while the two are the same. |
+| `GET` | `/workspaces/{workspace_id}` | read | A workspace's state and current revision, and its `check_identity`: an opaque name for what a strict check there depends on besides the project's files, `null` while it cannot run. Over a project base, `source_dirs` names the directories below the project that its libraries name modules from (Lake's `srcDir`), other than its own folder (`null` when there are none): an operation may also name a file below one by a Lean module path from there, such as `vendor/arm-64/Arm/Decode.lean` for module `Arm.Decode`. A finished operation's `check_identity` is the one its worker named; a client may reuse a strict result only while the two are the same. With `?check_inputs=true`, an account-wide key can also get `check_inputs` for a runnable project base. It contains the build report (`project`), `base_sha256`, the `files` changes as below at this revision and optional `source_reads`. This maps each reader's source path to the other source paths it probed, including absent files. A missing map with a positive reader count means the dependencies are unknown. With `?capacity_note=true`, `capacity_note` is a sentence for the user when the project's libraries leave its worker less room than usual for several checks at once, so that some may take longer or be retried; it is `null` otherwise, and until a worker has measured the libraries. |
 | `GET` | `/workspaces/{workspace_id}/files` | read | The current revision and each file's SHA-256, without contents. Over a base, only the differences, `null` for a deleted file, and `base_sha256`. |
 | `PUT` | `/workspaces/{workspace_id}/files` | write | Upload, delete or restore files. Returns the new revision. |
 | `POST` | `/workspaces/{workspace_id}/operations` | execute | Submit an operation. See [Operations](#operations). |
@@ -192,7 +193,7 @@ start at 1, and columns count characters (Unicode code points).
 | `check` | `file`, `strict` (default `true`; `false` is a draft check, in which `sorry` is only a warning). Lean has 60 seconds of its own work on the file, as a `check_files` entry has by default: a file that needs more is `timeout`, with `failure.retryable` false; use `check_files` with a longer `timeout`. |
 | `inspect` | `file`, `line`, `column`. Select a proof hole or a tactic in a proof. |
 | `try_tactics` | `file`, `line`, `column`, `tactics` (1 to 32), `timeout_ms` per tactic (default 30000). Near the operation's limit, tactics tried together share the time left, and those with no time left are listed in `skipped`. |
-| `verify_target` | `file`, `candidate_declaration`, `target_statement`, `target_context` (it may import only the environment's packages, never the workspace's modules), `execution_mode` (`reusable` or `fresh`), `timeout` seconds (1 to 300, default 300). |
+| `verify_target` | `file`, `candidate_declaration`, `target_statement`, `target_context` (imports LeanWarp serves, such as ready-built Mathlib, and definitions supplied directly, never the workspace's modules; a proof or context that reaches a package built for the account is `rejected` with `failure.kind` `unchecked_packages`), `execution_mode` (`reusable` or `fresh`), `timeout` seconds (1 to 300, default 300). |
 | `holes` | `file`, `goals` (default `true`: bounded goals for the first 16 unfinished or unknown placeholders). |
 | `proof_states` | `file`, `cursor` (default 0: the page's first tactic), `max_bytes` (4096 to 524288, default 262144). One page of every tactic Lean ran in the file, from the revision's checked elaboration. |
 | `suggest` | `file`, `line`, `column`. Optional `tactics` (1 to 32) to use instead of LeanWarp's portfolio, and `timeout_ms` per tactic (learned budgets by default; up to 30 seconds for `exact?`, `apply?` and `rw?`). Near the operation's limit, tactics tried together share the time left. |
@@ -271,10 +272,10 @@ finished entries are read once more (up to 5 seconds, after the 4-second
 settlement): recovered entries are published as above and the worker is
 retired (the next operation starts a new one); if that read fails too, the
 operation fails with `operation_timeout`.
-A batch that a spending cap or a lack of credit stops while it runs keeps the
+A batch that a spending limit or a lack of credit stops while it runs keeps the
 entries it finished too: `state` is `failed`, `error_code` is
-`leanwarp_budget_exceeded` or `leanwarp_insufficient_credit`, and `result` holds
-them, if it finished any.
+`leanwarp_budget_exceeded` (with `error_scope`) or `leanwarp_insufficient_credit`,
+and `result` holds them, if it finished any.
 Where it is known, `execution.stopped_by` says what stopped the batch: `caller` (a
 request to cancel it) or `time_limit`. Every entry the time limit cut off or
 never reached is `not_checked` with `failure.kind` `time_limit` and `retryable:
@@ -394,27 +395,52 @@ these checks.
 
 ## Worker resources and billing
 
-LeanWarp selects the published worker when you create a workspace. Set
-`max_spend_microusd` to limit its total spending, or change the cap in the
-dashboard. Existing workspaces, and identical retries of a creation request,
-keep their saved billing terms.
+LeanWarp selects the published worker when you create a workspace. Existing
+workspaces, and identical retries of a creation request, keep their saved billing
+terms.
 
-For example, `{"environment_id": "…", "max_spend_microusd": 2000000}` creates a
-workspace capped at $2, including reserved credit. The cap is an integer from
-zero to 1,000,000,000,000 microdollars, or `null` for no workspace cap.
+Every key, workspace and build of an account draws on one shared spending limit,
+which the account owner sets in the dashboard, or Unlimited. No key changes it.
+A workspace can have a limit of its own as well:
+
+- `max_spend_microusd` on creation sets the owner's limit, which only the owner
+  changes, in the dashboard. For example, `{"environment_id": "…",
+  "max_spend_microusd": 2000000}` creates a workspace limited to $2 in total,
+  reserved credit included.
+- `PUT /workspaces/{workspace_id}/budget` with `{"expected_limit_microusd": …,
+  "limit_microusd": …}` sets, changes or clears (`null`) a task limit: on a
+  workspace without a limit, or one a key set this way. It needs a general key
+  with the `write` and `execute` scopes. A limit the owner set is refused with
+  `403` `limit_protected`; one changed since `expected_limit_microusd` was read
+  with `409` `limit_conflict`; one below what the workspace has committed with
+  `409` `limit_below_committed`, whose `minimum_microusd` is the least it can be.
+
+Limits are integers from zero to 1,000,000,000,000 microdollars, or `null` for
+none.
+
+`GET /budget[?workspace_id=…]` (any key with `read`; a workspace key names only
+its own workspace) returns what new work can still commit, as of `as_of`, and
+reserves nothing: `account` (`chosen`, `limit_microusd` or null for Unlimited,
+`since`, `charged_microusd` since then, zero before a first total,
+`available_microusd` or null, and `editable_by` `owner`), `credit`
+(`available_microusd`), and the named `workspace` (`limit_microusd`, `charged_microusd`, `available_microusd`, `editable_by`
+`owner` or `agent`, and `startup_hold_microusd`, what its worker reserves to
+start), or null. Amounts are microdollar strings, limits integers. The
+`PUT` returns the same.
 
 `GET /resources` returns `resources`, one row per published worker, with its
-`billing`, CPU and memory values, `hold_microusd` and minute price
-(`minute_microusd`, or `minimum_minute_microusd` and `maximum_minute_microusd`
-for usage-based billing), plus `default_resource_profile` and `idle_seconds`.
-The CLI and MCP `resources` command reports the default one as `worker`: its
-`starting_minute_microusd`, `usage_based`, `hold_microusd` and resource limits,
-plus `idle_seconds`. CPU and memory values describe the worker’s allocated resources
-and limits. Charges are billed by the second. One dollar is 1,000,000 microdollars.
+`billing`, starting allocation of CPU and memory, `hold_microusd` and minute price
+(`minute_microusd`, or the starting price `minimum_minute_microusd` for
+usage-based billing), plus `default_resource_profile` and `idle_seconds`.
+CLI and MCP `resources` show the default worker as `worker`: its starting
+allocation, starting minute price (`starting_minute_microusd`), billing mode
+(`usage_based`) and startup hold (`hold_microusd`), plus its idle timeout
+(`idle_seconds`). Charges are billed by the second. One dollar is 1,000,000
+microdollars. For larger workers or custom capacity, email contact@isagoge.in.
 
-When `usage_based` is true, the worker's reserved memory is sized to your
-project's libraries, from `memory_request_mib` up to `maximum_memory_request_mib`,
-and CPU and RAM charges rise independently above their reserved baselines. The
+When `usage_based` is true, the service sizes the worker's reserved memory to
+your project's libraries, starting from `memory_request_mib`, and CPU and RAM
+charges rise independently above their reserved baselines. The
 starting rate is the smallest reservation's; your project's reservation remains a
 paid minimum while the worker runs, including idle time. When
 `usage_based` is false, the starting minute quote is the fixed rate for the time
@@ -567,13 +593,13 @@ connected client answered the files the build asked for), `insufficient_credit`,
 `build_interrupted` and `build_unavailable` (retry), and `build_timeout` and
 `build_resources_exhausted` (email contact@isagoge.in for a larger build).
 
-A build that LeanWarp interrupted is not charged: when LeanWarp restarted or its
-storage failed, a step of the build failed to start, or the build stopped before
-the project's own configuration or build began, the time every part of that build was charged is credited back
-automatically, once its billing settles, up to $20 per build. A build stopped
-before its first billing settlement, about a minute after it started, is usually
-not charged at all, so its credit is zero. Any other stop
-while the project's own build runs is charged, because it cannot be told
+When LeanWarp interrupts a build, because LeanWarp restarted or its storage
+failed, a step of the build failed to start, or the build stopped before the
+project's own configuration or build began, the time every part of that build
+was charged is credited back automatically once its billing settles, up to $20
+per build. A build stopped before its first billing settlement, about a minute
+after it started, is usually not charged at all, so its credit is zero. Any
+other stop while the project's own build runs is charged, because it cannot be told
 apart from one the build caused; contact LeanWarp to have one reviewed. These
 credits are part of `infrastructure_credit_microusd`.
 
@@ -586,8 +612,10 @@ submitted again (null for an operation that did not fail). For example:
 
 - `leanwarp_insufficient_credit` means there wasn't enough credit to start or
   renew a worker.
-- `leanwarp_budget_exceeded` means the workspace reached its spending cap, which
-  counts what it spent and the hold a starting or running worker reserves.
+- `leanwarp_budget_exceeded` means a spending limit stopped it: `error_scope`
+  says which, `account` for the shared limit or `workspace` for the workspace's.
+  A limit counts what was charged and what a starting or running worker
+  reserves. A refused request carries the same `scope` in its `error`.
 
 A credit hold that can't be renewed can stop an operation that is already running. The
 failure keeps the financial reason.
@@ -606,13 +634,14 @@ never charged; charging starts when it is ready.
 
 A `completed` operation can still report a failed check or a rejected proof, so
 read `result.result.status`. Every verification result (a `check`, each
-`check_files` and `verify_batch` entry, a `verify_target`) has one of six:
+`check_files` and `verify_batch` entry, a `verify_target`) has one of seven:
 
 | `status` | Verdict? | Meaning |
 | --- | --- | --- |
 | `ok` | yes | Accepted. Strict: by the checker, which re-checks every declaration with Lean's kernel. Draft: Lean elaborated it. |
 | `error` | yes | Lean reported errors; `diagnostics` are Lean's. |
 | `rejected` | yes | Elaborated but refused; `failure.kind` says why. |
+| `unchecked_packages` | yes | The file checked but independent coverage of its account-built imports was unconfirmed. The result names the packages. Only `ok` passes. |
 | `timeout` | no | It had its whole requested time and did not finish. `diagnostics` keep what Lean printed before then, when Lean returned it. |
 | `infrastructure_failure` | no | LeanWarp could not complete the check, or Lean stopped reading the source before its end (`incomplete_reading`). |
 | `not_checked` | no | Never started, or started with less than its requested time and did not finish. |
@@ -621,29 +650,54 @@ read `result.result.status`. Every verification result (a `check`, each
 retryable, message}`, and so does a `not_checked` result the operation's time
 limit cut off or never reached (`time_limit`, retryable). Rejection kinds:
 `axioms`, `kernel`, `policy`, `target_mismatch`, `declaration_missing`,
-`target_elaboration`, `candidate_elaboration`. Non-verdict kinds: `timeout`,
-`memory_limit`, `resource_limit`, `incomplete_reading`, `internal` and
-`time_limit`. A non-verdict says nothing
+`target_elaboration`, `candidate_elaboration`, and `unchecked_packages`, from a
+`verify_target` or a targeted `verify_batch` entry whose proof or target context
+imports a package the environment's own build compiled. Non-verdict kinds: `timeout`,
+`memory_limit`, `resource_limit`, `incomplete_reading`,
+`certification_incomplete`, `internal` and `time_limit`. A non-verdict says nothing
 about the proof: retry it when `retryable` is true; do not change the proof
 because of it. The exception is `incomplete_reading`: Lean stopped reading the
 source before its end (for example at `#exit`, or an `import` after the header),
-so the rest was never checked; not retryable: change the source.
+so the rest was never checked; not retryable: change the source. Nor is
+`certification_incomplete`: Lean elaborated the file, but strict certification
+could not verify all its evidence, and a retry gives the same answer; report the
+operation ID.
 Lean's own limits are verdicts, since the same source always gives the same
 answer: exceeding `maxHeartbeats` or `maxRecDepth` is `error` for a proof and
 `rejected` with `target_elaboration` for a target. Only wall-clock time, memory,
 native stack depth, a lost process and a source Lean did not read to its end are
 non-verdicts.
 
+On served Lean 4.32 and later, strict checks can independently check the
+declarations imported from packages the environment built, including Git, path,
+nested and rebuilt dependencies. A successful check with this coverage is `ok`.
+A warm worker may reuse checked imports across edits. The source still receives
+a fresh check when submitted.
+
+On earlier versions, or whenever that coverage is unconfirmed, an ordinary
+check that otherwise accepts a file importing from those packages returns
+`unchecked_packages`. Only `ok` passes. The `unchecked_packages` object contains `packages` and `message`.
+Fixed-target verification rejects, on every version, proofs or target contexts
+that reach account packages. Unknown imports count as reaching all account
+packages. Draft checks are unchanged. The receipt trusts Lean's kernel, the
+checker, the toolchain and the packages LeanWarp serves.
+
 A strict check audits the axioms of every declaration, each `example` included.
 An `axioms` rejection's `failure.message` ends with LeanWarp's reason
-(`LeanWarp reported: …`), cut to 2,000 characters. A file whose expected error
-leaves a `sorry` in an `example`, such as a `#guard_msgs` test of an elaboration
-error, cannot pass a strict check. It passes a draft check (`"strict": false`),
-as it passes `lake build`.
+(`LeanWarp reported: …`), cut to 2,000 characters, which names the
+declarations, in the file or its imports. It begins "An example depends on an
+axiom …" when that reason names an `example` first, and otherwise "Strict
+checking found nonstandard axioms in the file or its imports." A file
+whose expected error leaves a `sorry` in an `example`, such as a `#guard_msgs`
+negative control that tests an elaboration error, cannot pass a strict check.
+It passes a draft check (`"strict": false`), as it passes `lake build`. Keep
+negative controls in their own files, outside the files you check strictly, and
+check those files as drafts.
 
 A batch's `status` is `ok` when every entry is, `failed` when at least one was
-refused (`error` or `rejected`), and otherwise `incomplete`. `passed`, `failed`
-(`error` and `rejected` only), `timed_out`, `infrastructure_failures` and
+refused (`error` or `rejected`), `incomplete` when one has no verdict, and
+otherwise `unchecked_packages`. `passed`, `failed` (`error` and `rejected`
+only), `unchecked_packages`, `timed_out`, `infrastructure_failures` and
 `not_checked` count every entry exactly once. In `check_files`, if several
 files need the same local imports and building them fails, the file that tried
 the build reports its error. Files skipped because of that earlier error report
@@ -653,9 +707,10 @@ A verification passed only when its status is `ok` and its receipt's `policy`
 is `fixed_target_kernel_check_v3` or `fixed_target_kernel_check_v2`.
 
 `result` holds the receipt's `operation_id`, `revision` and `generation`, and
-`build`: the `bundle_id`, `engine_commit` and `environment_id` of the build that
-produced it. The operation's `build` field names the same build as soon as the
-operation is dispatched to a worker, while it runs, and is `null` until then. An
+`build`: the `environment_id` and an opaque `build_id` of the public build that
+checked it. Include the operation ID when you report a problem. The operation's
+`build` field names the same build as soon as the operation is dispatched to a
+worker, while it runs, and is `null` until then. An
 operation that was interrupted and rerun names the worker that reran it. A
 workspace's `environment_id` names its environment. After a build update, the next
 operation starts a new worker. LeanWarp never rebuilds the environment on its own;
@@ -666,7 +721,14 @@ lists them. Completed operations also have `execution`, which says which worker
 ran them and what was reused, and `timing`, with `queued_ms`, `worker_ms`,
 `upload_ms` and `run_ms`. On terminal operations, `timing.total_ms` measures
 elapsed service time from enqueue until completion, failure, or cancellation,
-including time spent in earlier attempts after recovery. `execution.worker` is
+including time spent in earlier attempts after recovery.
+
+`execution.elapsed_ms` reports the time used against the operation's limit
+(`timeout_seconds`) across all workers, in milliseconds. You can read it while
+the operation runs and after it ends. It can be absent when less than one
+millisecond of execution has elapsed and the operation has never restarted.
+
+`execution.worker` is
 `warm` when a worker that was already running ran it, `temporary` when a worker of
 its own ran it and stopped afterwards (`execution_mode` `fresh`), and `started`
 when a worker was started for the operation, or when it waited for the worker that

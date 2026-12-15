@@ -368,7 +368,11 @@ def test_a_read_after_an_edit_reads_only_that_file_and_finds_what_a_full_one_doe
         return read(relative, *rest)
 
     monkeypatch.setattr(sources_module, "_read", counted)
-    again = read_sources(tmp_path, lake=False, previous=first)
+    # Even a short first read must keep the complete changed text.
+    raw_read = os.read
+    with monkeypatch.context() as short:
+        short.setattr(os, "read", lambda fd, size: raw_read(fd, min(size, 3)))
+        again = read_sources(tmp_path, lake=False, previous=first)
     assert again is not first and set(reads) == {"Other.lean"}
     full = read_sources(tmp_path, lake=False)
     for name in ("files", "changes", "texts", "ignorable", "left_out", "problems"):

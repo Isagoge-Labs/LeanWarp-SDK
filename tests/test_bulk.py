@@ -146,11 +146,20 @@ class Service:
                         status = "not_checked"
                     status = self.statuses.get(code["custom_id"], status)
                     results.append({"custom_id": code["custom_id"], "status": status})
+                unchecked = sum(row["status"] == "unchecked_packages" for row in results)
                 self.operations[existing] = {
                     "operation_id": existing,
                     "kind": "verify_batch",
                     "state": "completed",
-                    "result": self.answer({"result": {"status": "ok", "results": results}}),
+                    "result": self.answer(
+                        {
+                            "result": {
+                                "status": "ok",
+                                "results": results,
+                                "unchecked_packages": unchecked,
+                            }
+                        }
+                    ),
                     **({"base_sha256": self.base} if self.base else {}),
                 }
                 self.holding[existing] = [code["custom_id"] for code in codes]
@@ -162,6 +171,7 @@ class Service:
                     self.operations[existing].update(
                         state="failed",
                         error_code=self.financial,
+                        error_scope="account",
                         error_message="This workspace has reached its spending cap.",
                         retryable=False,
                         result={"result": {"status": "incomplete", "results": results}}
@@ -242,6 +252,42 @@ def test_a_killed_run_resumes_sending_only_unfinished_items_and_never_charges_tw
     assert {json.loads(line)["base_sha256"] for line in based.read_text().splitlines()} == {
         "b" * 64
     }
+
+
+def test_strict_resume_requires_package_coverage_before_accepting_untargeted_items(tmp_path):
+    service = Service()
+    service.kill_on_read = {1}
+    dataset = [{"id": "a", "proof": "import LocalLibrary\ntheorem a : True := good"}]
+    output = tmp_path / "resume.jsonl"
+    options = {"output": output, "workspace_ids": ["w7"], "require_target": False}
+    with LeanWarpCloud(
+        "secret", base_url="https://cloud.example", transport=httpx.MockTransport(service.handle)
+    ) as api:
+        with pytest.raises(Killed):
+            api.verify_many(dataset, **options)
+        # A saved operation from before the API reported package coverage.
+        result = service.operations["op0"]["result"]["result"]
+        result.pop("unchecked_packages")
+        for count in (None, False, 1):
+            if count is not None:
+                result["unchecked_packages"] = count
+            with pytest.raises(LeanWarpCloudError, match="package coverage"):
+                api.verify_many(dataset, **options)
+            assert not output.exists()
+            assert service.deleted_operations == []
+        result["unchecked_packages"] = 0
+        assert api.verify_many(dataset, **options)["passed"] == 1
+        assert service.charged == [["a"]]
+
+        # In a mixed batch the checked entry still passes.
+        service.statuses["b"] = "unchecked_packages"
+        result = api.verify_many(
+            [*dataset, {"id": "b", "proof": "import Other\n-- good"}],
+            output=tmp_path / "mixed.jsonl",
+            workspace_ids=["w7"],
+            require_target=False,
+        )
+        assert (result["passed"], result["failed"]) == (1, 1)
 
 
 def test_dataset_runs_need_a_statement_unless_told_otherwise(tmp_path: Path) -> None:
@@ -579,23 +625,30 @@ def test_a_check_without_a_verdict_is_written_undecided_and_a_missing_one_stops_
 ) -> None:
     service = Service()
     output = tmp_path / "verdicts.jsonl"
-    # p0's proof is wrong; no check of the others reaches a verdict.
-    service.statuses = {"p1": "timeout", "p2": "infrastructure_failure", "p3": "not_checked"}
+    # p0's proof is wrong, and p4's rests on packages not independently checked: both
+    # verdicts, neither a pass. No check of the others reaches a verdict.
+    service.statuses = {
+        "p1": "timeout",
+        "p2": "infrastructure_failure",
+        "p3": "not_checked",
+        "p4": "unchecked_packages",
+    }
     with LeanWarpCloud(
         "secret", base_url="https://cloud.example", transport=httpx.MockTransport(service.handle)
     ) as api:
-        summary = api.verify_many(items(4), output=output, environment_id="b", workspaces=1)
-        assert (summary["passed"], summary["failed"], summary["undecided"]) == (0, 1, 3)
+        summary = api.verify_many(items(5), output=output, environment_id="b", workspaces=1)
+        assert (summary["passed"], summary["failed"], summary["undecided"]) == (0, 2, 3)
         lines = [json.loads(line) for line in output.read_text().splitlines()]
         assert {line["id"]: (line["passed"], line["decided"]) for line in lines} == {
             "p0": (False, True),
             "p1": (False, False),
             "p2": (False, False),
             "p3": (False, False),
+            "p4": (False, True),
         }
         # Written once its attempts are spent, and skipped on resume: nothing more is spent.
-        assert api.verify_many(items(4), output=output, environment_id="b")["skipped"] == 4
-    assert service.charged == [["p0", "p1", "p2", "p3"], ["p3"], ["p3"]]
+        assert api.verify_many(items(5), output=output, environment_id="b")["skipped"] == 5
+    assert service.charged == [["p0", "p1", "p2", "p3", "p4"], ["p3"], ["p3"]]
 
     # An answer that is not one result per item (one missing, repeated or unknown, or
     # none at all), or one with a result whose status is missing or not a batch
@@ -838,7 +891,11 @@ def test_a_chunk_the_spending_cap_stopped_writes_its_kept_rows_and_resumes_the_r
         # Not sent again at once: the cap would refuse it too.
         with pytest.raises(LeanWarpCloudError, match="spending cap") as stopped:
             api.verify_many(items(3), output=output, environment_id="b", workspaces=1)
-        assert stopped.value.code == "leanwarp_budget_exceeded"
+        # Which limit stopped it, as the CLI and MCP then say.
+        assert (stopped.value.code, stopped.value.details["scope"]) == (
+            "leanwarp_budget_exceeded",
+            "account",
+        )
         assert service.charged == [["p0", "p1", "p2"]]
         written = output.read_text().splitlines() if output.exists() else []
         assert [json.loads(line)["id"] for line in written] == (["p0", "p1"] if kept else [])

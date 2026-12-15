@@ -67,6 +67,9 @@ class ProjectInputs:
     base: ProjectBase | None = None
     # The Lake project's directory, as these inputs were read from it.
     root: Path | None = None
+    # What its build may fail on that only another project's files show: a path
+    # dependency pinned to other versions (see `_pinned_unlike`).
+    notes: tuple[str, ...] = ()
 
     @property
     def digest(self) -> str:
@@ -310,11 +313,66 @@ def project_inputs(
     if trees:
         request["path_trees"] = trees
     contents[_sha256(lakefile)] = lakefile
+    # Only a path dependency's own pins are compared with the project's lock.
+    locked = _effective(manifest, overrides) if snapshots else []
     return ProjectInputs(
         request=request,
         blobs=_upload_order(contents, listings),
         names=listings,
         root=project,
+        notes=tuple(
+            note
+            for dependency, (*_, captured) in snapshots
+            if (note := _pinned_unlike(dependency, captured, request["lean_toolchain"], locked))
+        ),
+    )
+
+
+# The most packages a note names whose locked revisions differ.
+_NAMED_PINS = 3
+
+
+def _pinned_unlike(
+    dependency: str,
+    captured: Mapping[str, bytes],
+    toolchain: str,
+    locked: Iterable[Mapping[str, Any]],
+) -> str | None:
+    """What a path dependency's own `lean-toolchain` and `lake-manifest.json` pin
+    otherwise than this project, which Lake builds it with: a nested project on another
+    Lean version needs modules its dependencies may not have there. None if nothing."""
+    differences = []
+    theirs = captured.get("lean-toolchain", b"").decode("utf-8", "replace").strip()
+    if theirs and theirs != toolchain:
+        differences.append(f"its lean-toolchain is {theirs}, not {toolchain}")
+    try:
+        document = json.loads(captured.get("lake-manifest.json", b"{}"))
+    except ValueError:
+        document = {}
+    packages = document.get("packages") if isinstance(document, dict) else None
+    revisions = {
+        package["name"]: package["rev"]
+        for package in (packages if isinstance(packages, list) else ())
+        if isinstance(package, dict)
+        and isinstance(package.get("name"), str)
+        and isinstance(package.get("rev"), str)
+    }
+    pins = [
+        f"{package['name']} at {revisions[package['name']][:12]}, not {package['rev'][:12]}"
+        for package in locked
+        if isinstance(package.get("rev"), str)
+        and revisions.get(package["name"], package["rev"]) != package["rev"]
+    ]
+    if pins:
+        more = len(pins) - _NAMED_PINS
+        named = "; ".join(pins[:_NAMED_PINS]) + (f"; and {more} more" if more > 0 else "")
+        differences.append(f"its lake-manifest.json locks {named}")
+    if not differences:
+        return None
+    return (
+        f"the path dependency at {dependency} pins other versions than this project: "
+        f"{'; '.join(differences)}. Lake builds it with this project's Lean and locks, "
+        "where it may fail to build: align the two projects' pins"
     )
 
 

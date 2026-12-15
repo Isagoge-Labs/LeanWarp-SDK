@@ -49,7 +49,18 @@ class Service:
         # Refuse the next combined request's submission after committing its update.
         self.reject_submission = False
         self.workspace_count = 0
+        # What a workspace read says, asked for, of the checks it holds at once.
+        self.capacity_note: str | None = None
         self.max_spend_microusd: int | None = None
+        # Whether an agent set the workspace's limit (`budget set`): the owner's otherwise.
+        self.agent_managed = False
+        # What the workspace has charged and its worker holds, and the account's credit.
+        self.charged = self.held = 0
+        self.credit = 10**9
+        # What the account's shared limit leaves, when the owner set a total.
+        self.account_available: int | None = None
+        # What the workspace's worker reserves when it starts, when the service says.
+        self.startup_hold: int | None = None
         # Operation reads before a submitted operation completes; zero completes on submit.
         self.pending_polls = 0
         self.fail_operation_reads = 0
@@ -73,7 +84,50 @@ class Service:
         # What a single workspace's read names as its check identity, and what an
         # operation's worker named, when not the same.
         self.check_identity: str | None = None
+        self.source_reads: dict[str, list[str]] | None = None
+        # The source directories a workspace's read names; none, as an older API.
+        self.source_dirs: list[str] | None = None
         self.worker_identity: str | None = None
+
+    def _budget(self, request: httpx.Request) -> httpx.Response:
+        """`GET /budget` and `PUT /workspaces/w/budget`, as the service answers them."""
+        if request.method == "PUT":
+            body = json.loads(request.content)
+            if self.max_spend_microusd is not None and not self.agent_managed:
+                return httpx.Response(403, json={"error": {"code": "limit_protected"}})
+            if body["expected_limit_microusd"] != self.max_spend_microusd:
+                return httpx.Response(409, json={"error": {"code": "limit_conflict"}})
+            self.max_spend_microusd = body["limit_microusd"]
+            self.agent_managed = self.max_spend_microusd is not None
+        cap, named = self.max_spend_microusd, request.url.params.get("workspace_id")
+        workspace = {
+            "workspace_id": "w",
+            "limit_microusd": cap,
+            "charged_microusd": str(self.charged),
+            "available_microusd": None
+            if cap is None
+            else str(max(cap - self.charged - self.held, 0)),
+            "editable_by": "agent" if self.agent_managed else "owner",
+            "startup_hold_microusd": None if self.startup_hold is None else str(self.startup_hold),
+        }
+        return httpx.Response(
+            200,
+            json={
+                "as_of": "2026-12-14T00:00:00Z",
+                "account": {
+                    "chosen": False,
+                    "limit_microusd": None,
+                    "since": None,
+                    "charged_microusd": str(self.charged),
+                    "available_microusd": None
+                    if self.account_available is None
+                    else str(self.account_available),
+                    "editable_by": "owner",
+                },
+                "credit": {"available_microusd": str(self.credit - self.held)},
+                "workspace": workspace if request.method == "PUT" or named else None,
+            },
+        )
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
@@ -81,7 +135,15 @@ class Service:
         if path.endswith("/account"):
             return httpx.Response(200, json={"owner_id": "owner-a"})
         if path.endswith("/resources"):
-            return httpx.Response(200, json={"resources": [{"name": "standard"}]})
+            return httpx.Response(
+                200,
+                json={
+                    "default_resource_profile": "elastic-v1",
+                    "resources": [{"name": "elastic-v1"}],
+                },
+            )
+        if path.endswith("/budget"):
+            return self._budget(request)
         if path.endswith("/versions"):
             return httpx.Response(
                 200,
@@ -175,7 +237,10 @@ class Service:
                 )
             # As asked for: the project's environment, under whatever ID was read.
             return httpx.Response(200, json={**self.environment, "environment_id": served})
-        if request.method == "GET" and path.endswith("/files"):
+        combined = (
+            request.url.params.get("check_inputs") == "true" and self.source_reads is not None
+        )
+        if request.method == "GET" and (path.endswith("/files") or combined):
             digests = {
                 name: None if text is None else hashlib.sha256(text.encode()).hexdigest()
                 for name, text in self.sources.items()
@@ -186,6 +251,23 @@ class Service:
                 "files": digests,
                 "base_sha256": self.base_sha256,
             }
+            if combined:
+                return httpx.Response(
+                    200,
+                    json={
+                        "workspace_id": "w",
+                        "environment_id": "e",
+                        "revision": self.revision,
+                        "check_identity": self.check_identity,
+                        "source_dirs": self.source_dirs,
+                        "check_inputs": {
+                            "project": self.environment["project"],
+                            "source_reads": self.source_reads,
+                            "base_sha256": self.base_sha256,
+                            "files": digests,
+                        },
+                    },
+                )
             return httpx.Response(200, json=manifest)
         if request.method == "GET":
             if "/operations/" in path and self.fail_operation_reads:
@@ -204,6 +286,12 @@ class Service:
                     "revision": self.revision,
                     "max_spend_microusd": self.max_spend_microusd,
                     "check_identity": self.check_identity,
+                    "source_dirs": self.source_dirs,
+                    "capacity_note": (
+                        self.capacity_note
+                        if request.url.params.get("capacity_note") == "true"
+                        else None
+                    ),
                 }
             )
             return httpx.Response(200, json=value)
@@ -219,8 +307,12 @@ class Service:
             return httpx.Response(409, json={"error": {"code": "revision_conflict"}})
         if path.endswith("/workspaces"):
             self.workspace_count += 1
-            self.max_spend_microusd = body.get("max_spend_microusd")
-            result = {"workspace_id": "w", "revision": 0}
+            self.max_spend_microusd, self.agent_managed = body.get("max_spend_microusd"), False
+            result = {
+                "workspace_id": "w",
+                "revision": 0,
+                "max_spend_microusd": self.max_spend_microusd,
+            }
         elif path.endswith("/files"):
             result = self._commit(body)
         elif path.endswith("/run"):
@@ -414,11 +506,13 @@ def test_plain_files_may_connect_with_retry(project):
     assert service.workspace_count == 1
 
 
-def test_lock_prevents_two_local_clients_from_mutating(project):
+def test_lock_prevents_two_local_clients_from_mutating(project, monkeypatch):
     root, service, cloud, session = project
     session.connect()
-    with session._locked(), pytest.raises(SessionError, match="another"):
+    monkeypatch.setattr(session_module, "_LOCK_WAIT_SECONDS", 0)
+    with session._locked(), pytest.raises(SessionError, match="another") as raised:
         ProjectSession(cloud, root).sync()
+    assert raised.value.code == "project_busy" and raised.value.retryable is True
     assert service.revision == 0
 
 
@@ -947,10 +1041,14 @@ def test_disconnect_requires_confirmed_stop_and_allows_new_dependencies(project,
         session.disconnect()
     # Right after a stop, disconnect waits for it; past its wait, waiting is the
     # instruction, not another stop.
-    states = iter(["stopping", "stopping", "stopped"])
+    # Each disconnect reads it first to see that it exists; the last connect reads its
+    # capacity note.
+    states = iter(["stopping", "stopping", "stopping", "stopping", "stopped", "stopped"])
     monkeypatch.setattr(session_module, "_STOPPING_POLL_SECONDS", 0)
     monkeypatch.setattr(
-        cloud, "workspace", lambda _: {"workspace_id": "w", "state": next(states), "generation": 1}
+        cloud,
+        "workspace",
+        lambda *_, **__: {"workspace_id": "w", "state": next(states), "generation": 1},
     )
     monkeypatch.setattr(session_module, "_STOPPING_WAIT_SECONDS", 0)
     with pytest.raises(SessionError, match="still stopping; wait until") as stopping:
@@ -1100,7 +1198,7 @@ def test_new_connection_explicitly_selects_prepaid_policy(project):
 def test_a_cap_below_the_workers_hold_is_refused_before_anything_is_built(project, monkeypatch):
     _, service, cloud, session = project
     catalog = {"default_resource_profile": "standard", "resources": [
-        {"name": "standard", "hold_microusd": 222_672}]}  # fmt: skip
+        {"name": "standard", "hold_microusd": 222_672, "minute_microusd": 11_898}]}  # fmt: skip
     monkeypatch.setattr(cloud, "resources", lambda: catalog)
     with pytest.raises(UsageError) as refused:
         session.connect(max_spend_microusd=50_000)
@@ -1109,8 +1207,174 @@ def test_a_cap_below_the_workers_hold_is_refused_before_anything_is_built(projec
     )
     assert "at least $0.23" in str(refused.value)
     assert not any(r.method == "POST" for r in service.requests)
-    session.connect(max_spend_microusd=222_672)
+    # A cap that fits one hold is allowed; with that hold taken, too little is left.
+    service.startup_hold = 222_672
+    connected = session.connect(max_spend_microusd=222_672)
     assert service.max_spend_microusd == 222_672
+    assert "spending_note" not in connected
+    assert connected["budget"].startswith("Shared limit: Unlimited")
+    service.held = 222_672
+    # As the dashboard may change it: what is left beyond the hold, never as minutes.
+    service.max_spend_microusd = 300_000
+    assert session.spending_note() == (
+        "only $0.077328 is available for new work, set by the workspace's limit, and "
+        "starting this workspace's worker needs $0.222672. A worker already running keeps "
+        "working until its next increment does not fit; a check stopped then keeps the files "
+        "it finished. Only the account owner changes this workspace's limit, in the dashboard."
+    )
+    # Credit is a limit as well.
+    service.max_spend_microusd, service.credit = None, 300_000
+    assert "set by prepaid credit" in str(session.spending_note())
+    service.credit = 10**9
+    for cap in (3 * 222_672, None):
+        service.max_spend_microusd = cap
+        assert session.spending_note() is None
+
+
+def test_a_connect_says_when_its_workspace_holds_fewer_checks_at_once_than_usual(
+    tmp_path: Path,
+):
+    import fcntl
+
+    (tmp_path / "lean-toolchain").write_text("leanprover/lean4:v4.26.0\n")
+    (tmp_path / "Main.lean").write_text("theorem candidate : True := by trivial\n")
+    service, failing, held = Service(), [], []
+
+    def note(request: httpx.Request) -> bool:
+        return "capacity_note" in request.url.params or request.url.path.endswith("/budget")
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if not note(request):
+            return service.handle(request)
+        # Each note is read once the connect has let the project go.
+        with (tmp_path / ".leanwarp/lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                held.append(request.url.path)
+        if not failing:
+            return service.handle(request)
+        service.requests.append(request)
+        return httpx.Response(
+            503, headers={"Retry-After": "11"}, json={"error": {"code": "unavailable"}}
+        )
+
+    with LeanWarpCloud(
+        "secret", base_url="https://api.example", retries=3, transport=httpx.MockTransport(handle)
+    ) as cloud:
+        session = ProjectSession(cloud, tmp_path)
+        assert session.connect().get("capacity_note") is None
+        assert session.capacity_note() is None
+        service.capacity_note = "fewer checks at once"
+        assert session.connect()["capacity_note"] == "fewer checks at once"
+        assert session.capacity_note() == "fewer checks at once"
+        # One attempt each, and no note when it fails.
+        failing.append(True)
+        before = len(service.requests)
+        connected = session.connect()
+        assert connected.get("capacity_note") is None
+        assert not {"budget", "spending_note"} & connected.keys()
+        reads = [r.url.path.rsplit("/", 1)[1] for r in service.requests[before:] if note(r)]
+        assert sorted(reads) == ["budget", "w"]
+    assert held == []
+
+
+def test_a_money_stops_budget_read_is_one_attempt_and_says_when_its_limit_was_cleared(
+    tmp_path: Path,
+):
+    from leanwarp_cloud.budget import money_stop
+
+    (tmp_path / "lean-toolchain").write_text("leanprover/lean4:v4.26.0\n")
+    service, failing = Service(), []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if failing and request.url.path.endswith("/budget"):
+            service.requests.append(request)
+            return httpx.Response(503, json={"error": {"code": "unavailable"}})
+        return service.handle(request)
+
+    stop = money_stop("leanwarp_budget_exceeded", "account")
+    assert stop is not None
+    with LeanWarpCloud(
+        "secret", base_url="https://api.example", retries=3, transport=httpx.MockTransport(handle)
+    ) as cloud:
+        session = ProjectSession(cloud, tmp_path)
+        # A result waits on this read: one attempt, and the stop as it is when it fails.
+        failing.append(True)
+        assert session.priced(stop, "w") == stop
+        assert len(service.requests) == 1
+        # A shared limit cleared since the stop is said as Unlimited, not left out.
+        failing.clear()
+        now = session.priced(stop, "w")["now"]
+    assert (now["available_microusd"], now["summary"]) == (
+        None,
+        "As of 2026-12-14T00:00:00Z, the shared limit is Unlimited.",
+    )
+
+
+def test_budget_reads_without_the_projects_lock_and_names_the_connected_workspace(
+    project, monkeypatch
+):
+    _, service, _, session = project
+    alone = session.budget()
+    assert "workspace_id" not in service.requests[-1].url.params
+    assert (alone["workspace"], alone["limited_by"]) == (None, "credit")
+    assert alone["summary"].startswith(
+        "Shared limit: Unlimited, until the account owner chooses a limit. Prepaid credit:"
+    )
+    session.connect()
+    # As while a build holds the project's lock: the budget reads the journal alone.
+    import fcntl
+
+    monkeypatch.setattr(session_module, "_LOCK_WAIT_SECONDS", 0)
+    with (session.directory / "lock").open("w") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        assert session.budget()["workspace"]["workspace_id"] == "w"
+    assert service.requests[-1].url.params["workspace_id"] == "w"
+
+
+def test_an_agent_edits_its_own_task_limit_and_never_the_owners(project):
+    _, service, _, session = project
+    session.connect()
+    # No limit: an agent may set one, then change or clear it.
+    assert session.set_budget(2_000_000)["workspace"]["editable_by"] == "agent"
+    assert session.set_budget(3_000_000)["workspace"]["limit_microusd"] == 3_000_000
+    # `--max-spend` protects a limit only the owner set; it never adopts an agent's.
+    with pytest.raises(SessionError, match="set by an agent"):
+        session.connect(max_spend_microusd=3_000_000)
+    assert session.set_budget(None)["workspace"]["limit_microusd"] is None
+    # An edit made on a stale read is refused, and the limit as it is now stands.
+    original = service._budget
+
+    def raced(request: httpx.Request) -> httpx.Response:
+        if request.method == "PUT":
+            service.max_spend_microusd, service.agent_managed = 5_000_000, True
+        return original(request)
+
+    service._budget = raced  # type: ignore[method-assign]
+    with pytest.raises(LeanWarpCloudError) as stale:
+        session.set_budget(1_000_000)
+    assert stale.value.code == "limit_conflict" and service.max_spend_microusd == 5_000_000
+    service._budget = original  # type: ignore[method-assign]
+    # The owner's limit: a reconnect may name it, and no key changes it.
+    service.max_spend_microusd, service.agent_managed = 4_000_000, False
+    assert session.connect(max_spend_microusd=4_000_000)["max_spend_microusd"] == 4_000_000
+    with pytest.raises(SessionError, match="different spending cap"):
+        session.connect(max_spend_microusd=5_000_000)
+    with pytest.raises(LeanWarpCloudError) as protected:
+        session.set_budget(9_000_000)
+    assert protected.value.code == "limit_protected" and service.max_spend_microusd == 4_000_000
+    # The amount and who set it come from one answer: here the owner changes the limit
+    # between the workspace's read and the budget's.
+    original = service._budget
+
+    def changed(request: httpx.Request) -> httpx.Response:
+        service.max_spend_microusd = 5_000_000
+        return original(request)
+
+    service._budget = changed  # type: ignore[method-assign]
+    with pytest.raises(SessionError, match="different spending cap"):
+        session.connect(max_spend_microusd=4_000_000)
 
 
 @pytest.mark.parametrize("cap", [0, 2_000_001, 10**12])
@@ -1460,9 +1724,16 @@ class AccountWorkspaces(SharedWorkspace):
         self.delete_error: tuple[int, str] | None = None
         self.usage_status: int | None = None
         self.usage_disconnect = False
+        # What any request about a workspace answers, by its ID, except its deletion.
+        self.unreadable: dict[str, tuple[int, str]] = {}
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
+        named = path.partition("/workspaces/")[2].split("/")[0]
+        if named in self.unreadable and request.method != "DELETE":
+            self.requests.append(request)
+            status, code = self.unreadable[named]
+            return httpx.Response(status, json={"error": {"code": code}})
         if path.endswith("/usage") and self.usage_disconnect:
             self.requests.append(request)
             raise httpx.ReadTimeout("usage response lost", request=request)
@@ -1714,6 +1985,71 @@ def test_delete_keeps_connection_on_unconfirmed_absence(account, workspace, erro
     with pytest.raises(LeanWarpCloudError) as rejected:
         session.delete(workspace)
     assert (rejected.value.status, rejected.value.code) == error
+    assert session.path.read_bytes() == before
+
+
+def test_a_connection_to_a_deleted_workspace_is_named_and_disconnect_forgets_it(account):
+    """Deleted elsewhere, as from the dashboard: status and stop say so and name
+    disconnect, doctor does not call it connected, and disconnect forgets it, asking
+    LeanWarp for nothing but reads, so that connect works again."""
+    _, service, session = account
+    session.connect(workspace_id="w")
+    service.unreadable["w"] = (404, "not_found")
+    for command in (session.status, session.stop):
+        with pytest.raises(SessionError, match=r"no longer exists.*`leanwarp disconnect`") as gone:
+            command()
+        assert gone.value.code == "workspace_gone"
+    report = session.doctor()
+    assert (report["connected"], report["workspace_gone"], report["compatible"]) == (
+        False,
+        True,
+        False,
+    )
+    assert "`leanwarp disconnect`" in report["message"]
+    sent = len(service.requests)
+    assert session.disconnect() == {
+        "status": "disconnected",
+        "workspace_id": "w",
+        "workspace_gone": True,
+    }
+    assert {request.method for request in service.requests[sent:]} == {"GET"}
+    assert "workspace_id" not in json.loads(session.path.read_text())
+    # A new workspace, which the fake names w too.
+    del service.unreadable["w"]
+    assert session.connect()["workspace_id"] == "w"
+
+
+@pytest.mark.parametrize("saved", ["submission", "creation"])
+def test_disconnect_forgets_a_deleted_workspace_with_a_saved_request(account, saved):
+    """Nothing is resent to it, even a request the project no longer allows to run;
+    and one whose creation it resends to learn its ID is forgotten too."""
+    root, service, session = account
+    if saved == "creation":
+        service.lose = "/workspaces"
+        with pytest.raises(LeanWarpTransportError):
+            session.connect()
+    else:
+        session.connect(workspace_id="w")
+        service.denied_submissions = 1
+        with pytest.raises(LeanWarpCloudError):
+            session.submit("check", {"file": "Main.lean"})
+        (root / "lean-toolchain").write_text("leanprover/lean4:v4.27.0\n")
+    service.unreadable["w"] = (404, "not_found")
+    assert session.disconnect()["workspace_gone"] is True
+    journal = json.loads(session.path.read_text())
+    assert "workspace_id" not in journal and journal["pending"] is None
+
+
+@pytest.mark.parametrize("error", [(404, "unavailable"), (503, "unavailable")])
+def test_a_connection_stays_while_its_absence_is_unconfirmed(account, error):
+    _, service, session = account
+    session.connect(workspace_id="w")
+    service.unreadable["w"] = error
+    before = session.path.read_bytes()
+    for command in (session.status, session.stop, session.disconnect, session.doctor):
+        with pytest.raises(LeanWarpCloudError) as unread:
+            command()
+        assert (unread.value.status, unread.value.code) == error
     assert session.path.read_bytes() == before
 
 
@@ -2645,11 +2981,12 @@ def test_each_connect_asks_once_for_the_worker_and_operations_never_do(early, wo
     # What connect reports is the workspace as the start left it.
     assert (connected["state"], connected["generation"]) == ("starting", 1)
     assert connected.get("connected_existing", False) is (workspace_id is not None)
-    # The worker is asked for last, once the connection is already made.
-    assert service.requests[-1].url.path.endswith("/start")
-    assert json.loads(service.requests[-1].content) == {
-        "expected_updated_at": "2026-12-04T00:00:00Z"
-    }
+    # The worker is asked for once the connection is already made, and only the
+    # budget's and capacity's words are read after it, so they never delay the start.
+    start, budget, capacity = service.requests[-3:]
+    assert (start.url.path.endswith("/start"), budget.url.path) == (True, "/v1/leanwarp/budget")
+    assert capacity.url.params["capacity_note"] == "true"
+    assert json.loads(start.content) == {"expected_updated_at": "2026-12-04T00:00:00Z"}
     session.connect()
     assert service.starts == 2
     session.submit("check", {"file": "Main.lean"})

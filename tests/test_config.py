@@ -94,12 +94,6 @@ def test_entry_points_name_their_interface(monkeypatch):
     assert loaded == ["cli", "mcp"]
 
 
-def test_environment_key_client_names_its_interface(monkeypatch):
-    monkeypatch.setenv("LEANWARP_API_KEY", TEST_KEY)
-    with config.load_client(interface="mcp") as client:
-        assert client._client.headers["User-Agent"] == f"leanwarp-sdk/{__version__} (mcp)"
-
-
 def test_released_keys_select_their_fixed_services():
     assert endpoints.api_origin(LIVE_KEY) == "https://api.isagoge.in"
     assert endpoints.api_origin(TEST_KEY) == TEST_ORIGIN
@@ -161,11 +155,14 @@ def test_test_keys_need_a_named_https_test_service(monkeypatch, origin):
     else:
         monkeypatch.setenv(endpoints.TEST_ORIGIN_VARIABLE, origin)
     monkeypatch.setattr(httpx, "Client", lambda **_: pytest.fail("must reject before HTTP"))
+    # Unset, it asks for a live key and names no test service's setting.
+    expected = endpoints.TEST_ORIGIN_VARIABLE if origin else "live LeanWarp API key"
     for key in (TEST_KEY, LEGACY_KEY):
-        with pytest.raises(ConfigurationError, match=endpoints.TEST_ORIGIN_VARIABLE) as error:
+        with pytest.raises(ConfigurationError, match=expected) as error:
             LeanWarpCloud(key)
         assert key not in str(error.value)
         assert "secret" not in str(error.value)
+        assert origin or endpoints.TEST_ORIGIN_VARIABLE not in str(error.value)
 
 
 @pytest.mark.parametrize(

@@ -8,12 +8,12 @@ from leanwarp_cloud import LeanWarpCloud, LeanWarpCloudError
 from leanwarp_cloud.resources import published_worker_resources
 
 
-def test_published_default_hides_retained_catalog_and_maximum_prices():
+def test_published_default_hides_ceilings_retained_catalog_and_maximum_prices():
     catalog = {
         "default_resource_profile": "elastic",
         "idle_seconds": 600,
         "resources": [
-            {"name": "standard", "minute_microusd": 33161},
+            {"name": "large", "minute_microusd": 33161},
             {
                 "name": "elastic",
                 "billing": "elastic_consumption_v1",
@@ -36,10 +36,7 @@ def test_published_default_hides_retained_catalog_and_maximum_prices():
         "idle_seconds": 600,
         "worker": {
             "cpu_request_cores": 2,
-            "cpu_limit_cores": 8,
             "memory_request_mib": 8192,
-            "maximum_memory_request_mib": 16384,
-            "memory_limit_mib": 65536,
             "customer_cpu_cores": "2",
             "customer_memory_mib": 8192,
             "hold_microusd": 222672,
@@ -56,23 +53,17 @@ def test_published_default_hides_retained_catalog_and_maximum_prices():
     assert catalog == original
 
 
-def test_older_api_only_falls_back_to_standard_and_does_not_invent_a_quote():
-    assert published_worker_resources(
-        {"resources": [{"name": "large"}, {"name": "standard", "minute_microusd": 33161}]}
-    ) == {"worker": {"usage_based": False, "starting_minute_microusd": 33161}}
-    assert published_worker_resources({"resources": [{"name": "standard"}]}) == {
-        "worker": {"usage_based": False}
-    }
-
-
 @pytest.mark.parametrize(
     "catalog",
     [
         {},
         {"resources": [{"name": "large"}]},
-        {"default_resource_profile": "missing", "resources": [{"name": "standard"}]},
-        {"default_resource_profile": None, "resources": [{"name": "standard"}]},
-        {"resources": [{"name": "standard"}, {"name": "standard"}]},
+        {"default_resource_profile": "missing", "resources": [{"name": "elastic"}]},
+        {"default_resource_profile": None, "resources": [{"name": "elastic"}]},
+        {
+            "default_resource_profile": "elastic",
+            "resources": [{"name": "elastic"}, {"name": "elastic"}],
+        },
     ],
 )
 def test_unpublished_or_ambiguous_defaults_fail_clearly(catalog):

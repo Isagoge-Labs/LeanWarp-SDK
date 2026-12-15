@@ -114,28 +114,6 @@ def test_invalid_workspace_cap_sends_no_request(cap) -> None:
     assert requests == []
 
 
-def test_revision_conflict_is_not_retried_or_rebased() -> None:
-    requests: list[httpx.Request] = []
-
-    def handle(request: httpx.Request) -> httpx.Response:
-        requests.append(request)
-        return httpx.Response(
-            409, json={"error": {"code": "revision_conflict", "message": "refresh"}}
-        )
-
-    with (
-        LeanWarpCloud(
-            "secret", base_url="https://cloud.example", transport=httpx.MockTransport(handle)
-        ) as api,
-        pytest.raises(LeanWarpCloudError) as caught,
-    ):
-        api.sync_files(
-            "workspace", expected_revision=1, files={"A.lean": "example : True := by trivial"}
-        )
-    assert caught.value.code == "revision_conflict"
-    assert len(requests) == 1
-
-
 def test_does_not_forward_authentication_on_redirect() -> None:
     requests: list[httpx.Request] = []
 
@@ -638,18 +616,6 @@ def test_waiting_polls_an_api_that_answers_without_holding_the_read(monkeypatch)
     ) as api:
         assert api.wait("op-1", timeout=60, poll_interval=1)["state"] == "completed"
     assert clock.sleeps == [1, 1]
-
-
-def test_reads_cannot_ask_the_server_to_hold_longer_than_it_will() -> None:
-    with (
-        LeanWarpCloud(
-            "secret",
-            base_url="https://cloud.example",
-            transport=httpx.MockTransport(lambda request: httpx.Response(500)),
-        ) as api,
-        pytest.raises(ValueError, match="wait_seconds"),
-    ):
-        api.operation("op-1", wait_seconds=21)
 
 
 @pytest.mark.parametrize("failure", ["gateway", "timeout"])

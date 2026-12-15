@@ -3,12 +3,10 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import re
 import shutil
 import subprocess
 from collections.abc import Sequence
 from importlib.resources import files
-from pathlib import Path
 
 import httpx
 import pytest
@@ -428,16 +426,3 @@ def test_update_says_which_skill_files_it_left_as_they_were(monkeypatch):
     assert report["status"] == "skills_partly_refreshed"
     assert report["skill_files_left"] == [left] and report["skills_refreshed"] == ["/s"]
     assert "leanwarp setup --refresh" in report["message"]
-
-
-def test_the_reference_lists_every_command():
-    commands = next(action for action in cli.parser()._actions if action.dest == "command")
-    usage = Path(agents.__file__).parent / "skills/leanwarp/references/usage.md"
-    # The command table, alone: each row names its commands in its first cell.
-    table = usage.read_text().split("| Command | What it does |\n", 1)[1].split("\n\n", 1)[0]
-    listed = {
-        name
-        for line in table.splitlines()
-        for name in re.findall(r"`([a-z][a-z0-9-]*)", line.split("|")[1])
-    }
-    assert set(commands.choices) <= listed

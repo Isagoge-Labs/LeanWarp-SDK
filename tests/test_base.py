@@ -25,7 +25,14 @@ from leanwarp_cloud import sources as sources_module
 from leanwarp_cloud.errors import LeanWarpTransportError, ProjectError, UsageError
 from leanwarp_cloud.project import project_lean_options
 from leanwarp_cloud.session import project_upload_plan
-from leanwarp_cloud.sources import Listing, _path_problem, plan_upload, project_base, read_sources
+from leanwarp_cloud.sources import (
+    Listing,
+    _path_problem,
+    module_path_problem,
+    plan_upload,
+    project_base,
+    read_sources,
+)
 
 from .test_session import TOOLCHAIN, Service
 
@@ -160,15 +167,24 @@ def test_each_change_to_the_project_is_exactly_one_change_to_the_base(lake):
 def test_check_all_checks_the_base_modules_and_what_changed_since(lake, monkeypatch):
     root, service, _, session = lake
     # Of the base's files in sorted order, its build's modules are the first three.
-    service.environment["project"] = {"modules": 3, "built": 3, "module_files": "4A=="}
+    service.check_identity = "same"
+    service.environment["project"] = {
+        "modules": 3,
+        "built": 3,
+        "readers": 0,
+        "module_files": "4A==",
+    }
     connected = session.connect()
-    assert connected["environment"]["project"] == {"modules": 3, "built": 3}
+    assert connected["environment"]["project"] == {"modules": 3, "built": 3, "readers": 0}
 
     def passed(body: dict[str, Any]) -> dict[str, Any]:
         files = body["payload"]["files"]
         return {
             "status": "ok",
-            **dict.fromkeys(("failed", "timed_out", "infrastructure_failures", "not_checked"), 0),
+            **dict.fromkeys(
+                ("failed", "unchecked_packages", "timed_out", "infrastructure_failures"), 0
+            ),
+            "not_checked": 0,
             "passed": len(files),
             "results": [{"file": name, "status": "ok"} for name in files],
         }
@@ -177,12 +193,31 @@ def test_check_all_checks_the_base_modules_and_what_changed_since(lake, monkeypa
     report = session.check_all()
     assert (report["status"], report["files"], report["passed"]) == ("ok", 3, 3)
     assert report["outside_build"] == 1 and "cannot_check" not in report
+    assert session.check_all()["cached"] == 3
+    # A pass recorded earlier cannot be used with incomplete attribution. The build
+    # may have counted zero readers because it could attribute no reads at all.
+    build = service.environment["project"]
+    for changes in (
+        {"readers": None},
+        {"built": 0, "excluded": 3},
+        {"built": 0},
+        {"built": 2, "excluded": 1},
+    ):
+        service.environment["project"] = {**build, **changes}
+        assert session.check_all()["cached"] == 0
+    service.environment["project"] = build
     # A file added, or one outside the build changed, since the base is checked too.
     (root / "P/New.lean").write_text("def n := 5\n")
     (root / "scripts/run-it.lean").write_text("def main := 4\n")
     report = session.check_all()
     assert (report["files"], report["passed"], report["outside_build"]) == (5, 4, 0)
     assert report["cannot_check"] == ["scripts/run-it.lean"]
+    assert report["not_checked"] == 1 and len(report["results"]) == report["files"]
+    skipped = report["results"][-1]
+    assert (skipped["file"], skipped["status"]) == ("scripts/run-it.lean", "not_checked")
+    assert skipped["failure"]["kind"] == "module_path"
+    assert "ASCII letters" in skipped["failure"]["message"]
+    assert skipped["failure"]["retryable"] is False
     (root / "scripts/run-it.lean").write_text(FILES["scripts/run-it.lean"])
     # Every file, as asked, or where the environment does not say which are its modules.
     report = session.check_all(every_file=True)
@@ -199,6 +234,7 @@ def test_check_all_checks_the_base_modules_and_what_changed_since(lake, monkeypa
 
     monkeypatch.setattr(session.cloud, "environment", denied)
     report = session.check_all()
+    assert report["cached"] == session.check_all(every_file=True)["cached"] == 0
     assert (report["files"], "outside_build" in report) == (5, False)
     monkeypatch.undo()
     # A build that compiled no file of the project checks none, and that succeeds.
@@ -207,6 +243,68 @@ def test_check_all_checks_the_base_modules_and_what_changed_since(lake, monkeypa
     report = session.check_all()
     assert (report["status"], report["success"], report["files"]) == ("ok", True, 0)
     assert report["outside_build"] == 4 and report["operations"] == []
+
+
+def test_a_file_below_a_library_source_directory_is_checked_where_the_build_says(lake):
+    # A library with a hyphenated source directory: its `srcDir` is `vendor/arm-64`,
+    # so Lean names its file below by the path from there, `Arm64.Decode`.
+    root, service, cloud, session = lake
+    vendored = "vendor/arm-64/Arm64/Decode.lean"
+    (root / vendored).parent.mkdir(parents=True)
+    (root / vendored).write_text("def d := 1\n")
+    (root / "vendor/arm-64/lakefile.lean").write_text("import Lake\n")
+    assert module_path_problem("vendor/arm-64/Sub/lakefile.lean", ["vendor/arm-64"]) is None
+    (root / "vendor/other-dir/Arm64").mkdir(parents=True)
+    (root / "vendor/other-dir/Arm64/Decode.lean").write_text("def o := 1\n")
+    service.check_identity = "same"
+    service.environment["project"] = {"modules": 4, "built": 4, "readers": 0}
+    # As every key reads the workspace, and only once for each environment; and as
+    # the environment's read names them beside its build report.
+    service.source_dirs = service.environment["source_dirs"] = ["vendor/arm-64"]
+    session.connect()
+    service.result_for = lambda body: {
+        "status": "ok",
+        **dict.fromkeys(("failed", "unchecked_packages", "timed_out"), 0),
+        **dict.fromkeys(("infrastructure_failures", "not_checked"), 0),
+        "passed": len(named := body["payload"].get("files") or [body["payload"]["file"]]),
+        "results": [{"file": name, "status": "ok"} for name in named],
+    }
+    # A draft of the module files reads the build report, and nothing more.
+    before = len(service.requests)
+    report = ProjectSession(cloud, root).check_all(strict=False)
+    assert vendored in {row["file"] for row in report["results"] if row["status"] == "ok"}
+    assert not [r for r in service.requests[before:] if r.url.path.endswith("/workspaces/w")]
+    for strict in (True, False):
+        report = session.check_all(every_file=True, strict=strict)
+        assert vendored in {row["file"] for row in report["results"] if row["status"] == "ok"}
+        # A directory of the same shape that no library names is still no module path.
+        assert report["cannot_check"] == [
+            "scripts/run-it.lean",
+            "vendor/arm-64/lakefile.lean",
+            "vendor/other-dir/Arm64/Decode.lean",
+        ]
+    assert session.submit("check_files", {"files": [vendored]})["state"]
+    with pytest.raises(ProjectError, match=r"other-dir/Arm64/Decode\.lean cannot be checked"):
+        session.submit("check", {"file": "vendor/other-dir/Arm64/Decode.lean"})
+    # Connect's read of its capacity note aside.
+    reads = [
+        r.url.path
+        for r in service.requests
+        if r.method == "GET" and "capacity_note" not in r.url.params
+    ]
+    assert reads.count("/v1/leanwarp/workspaces/w") == 1
+    # Without the build's word, as from an older API, it is not checked; until a read
+    # names the directories.
+    service.source_dirs = None
+    del service.environment["source_dirs"]
+    session = ProjectSession(cloud, root)
+    assert vendored in session.check_all(every_file=True)["cannot_check"]
+    with pytest.raises(ProjectError, match="a library's source directory"):
+        session.submit("check", {"file": vendored})
+    service.source_dirs = ["vendor/arm-64"]
+    assert session.submit("check", {"file": vendored})["state"]
+    # Nothing under a reserved library root is checked, whatever the build says.
+    assert "reserved" in str(module_path_problem("Mathlib/A.lean", ("Mathlib",)))
 
 
 def test_check_files_names_each_file_the_workspace_will_not_hold(lake):
@@ -242,7 +340,10 @@ def test_check_all_vouches_only_for_batches_run_on_its_base(lake, monkeypatch):
         files = body["payload"]["files"]
         return {
             "status": "ok",
-            **dict.fromkeys(("failed", "timed_out", "infrastructure_failures", "not_checked"), 0),
+            **dict.fromkeys(
+                ("failed", "unchecked_packages", "timed_out", "infrastructure_failures"), 0
+            ),
+            "not_checked": 0,
             "passed": len(files),
             "results": [{"file": name, "status": "ok"} for name in files],
         }

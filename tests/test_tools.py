@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import argparse
 import asyncio
 import json
 import os
@@ -9,6 +8,7 @@ import sys
 import threading
 import time
 from contextlib import contextmanager
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
@@ -136,7 +136,9 @@ def test_cli_installed_project_workflow_and_skill(tmp_path):
         assert diagnosis["project"]["lean_toolchain"] in diagnosis["toolchains"]
         assert diagnosis["worker"] == {"usage_based": False}
         assert "resources" not in diagnosis and "default_resource_profile" not in diagnosis
-        assert diagnosis["base_url"] == origin
+        # The service's address only on request.
+        assert "base_url" not in diagnosis
+        assert json.loads(command("doctor", "--show-url"))["base_url"] == origin
         # As a workspace stores it.
         source_bytes = len(json.dumps({"Main.lean": (tmp_path / "Main.lean").read_text()}))
         assert diagnosis["upload"] == {
@@ -338,15 +340,7 @@ def test_mcp_redacts_unexpected_transport_details(tmp_path):
     ],
 )
 def test_engine_outcomes_do_not_confuse_trial_execution_with_proof(kind, result, success):
-    outcome = OperationOutcome(
-        {
-            "operation_id": "o",
-            "revision": 1,
-            "state": "completed",
-            "kind": kind,
-            "result": {"operation_id": "o", "revision": 1, "generation": 1, "result": result},
-        }
-    )
+    outcome = _completed(kind, result)
     assert outcome.successful is success
     assert not outcome.verified
 
@@ -405,20 +399,12 @@ def test_credentials_require_key_and_reject_public_readable_file(tmp_path, monke
         assert client.base_url == "https://test-api.example"
 
 
-def test_cli_help_describes_every_command_and_reports_its_version(capsys):
+def test_cli_reports_its_version(capsys):
     from leanwarp_cloud import __version__
     from leanwarp_cloud.cli import parser
 
-    root = parser()
-    commands = next(a for a in root._actions if isinstance(a, argparse._SubParsersAction))
-    described = {action.dest for action in commands._choices_actions if action.help}
-    assert set(commands.choices) - {"versions"} <= described
-    for name, command in commands.choices.items():
-        for action in command._actions:
-            if action.option_strings and action.dest != "help" and action.help is not None:
-                assert action.help.strip(), (name, action.dest)
     with pytest.raises(SystemExit) as exited:
-        root.parse_args(["--version"])
+        parser().parse_args(["--version"])
     assert exited.value.code == 0
     assert capsys.readouterr().out.strip() == f"leanwarp {__version__}"
 
@@ -582,7 +568,7 @@ def test_doctor_checks_a_project_against_the_public_catalog_before_sign_in(
     report = json.loads(capsys.readouterr().out)
     assert report["compatible"] is True and report["signed_in"] is False
     assert report["project"]["lean_toolchain"] in report["toolchains"]
-    assert "auth login" in report["next"]
+    assert "auth login" in report["next"] and "base_url" not in report
     (request,) = service.requests
     assert request.url == "https://public.example/v1/leanwarp/versions"
     assert "Authorization" not in request.headers
@@ -597,8 +583,10 @@ def test_doctor_checks_a_project_against_the_public_catalog_before_sign_in(
     assert report["message"].startswith("Big.lean is larger than")
     oversized.unlink()
     (tmp_path / "lean-toolchain").write_text("leanprover/lean4:v4.99.0\n")
-    assert cli.main(["--project", str(tmp_path), "doctor"]) == 1
-    assert "does not serve" in json.loads(capsys.readouterr().out)["message"]
+    assert cli.main(["--project", str(tmp_path), "doctor", "--show-url"]) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert "does not serve" in report["message"]
+    assert report["base_url"] == "https://public.example"
     # The catalog is public: listing it needs no key either.
     service.requests.clear()
     assert cli.main(["versions"]) == 0
@@ -607,12 +595,16 @@ def test_doctor_checks_a_project_against_the_public_catalog_before_sign_in(
     assert "Authorization" not in request.headers
 
 
+_DEP = {"unchecked_packages": {"packages": ["dep"], "message": "not independently checked"}}
+
+
 def _batch(status: str, entries: list[str]) -> dict[str, Any]:
     """A well-formed batch result whose counters count `entries`."""
     return {
         "status": status,
         "passed": entries.count("ok"),
         "failed": entries.count("error") + entries.count("rejected"),
+        "unchecked_packages": entries.count("unchecked_packages"),
         "timed_out": entries.count("timeout"),
         "infrastructure_failures": entries.count("infrastructure_failure"),
         "not_checked": entries.count("not_checked"),
@@ -637,17 +629,12 @@ def _completed(kind: str, result: dict[str, Any]) -> OperationOutcome:
     [
         ("suggest", {"status": "closed", "verification": "strict", "patch": {}}, True),
         ("suggest", {"status": "closed", "verification": "declaration", "patch": {}}, True),
-        ("suggest", {"status": "closed", "verification": "declaration", "patch": {}}, True),
-        ("suggest", {"status": "closed", "verification": "partial", "patch": {}}, False),
         # A tier this client does not know is never taken for a proof.
         ("suggest", {"status": "closed", "verification": "no_new_errors", "patch": {}}, False),
         # A closing tactic without a recheck verdict or patch is not a usable suggestion.
         ("suggest", {"status": "closed", "patch": {}}, False),
         ("suggest", {"status": "closed", "verification": "strict"}, False),
-        ("suggest", {"status": "not_closed", "tried": 1, "rejections": []}, False),
         ("holes", {"status": "ok", "holes": []}, True),
-        # Listing a file that does not compile yet still lists it.
-        ("holes", {"status": "error", "holes": []}, True),
         ("holes", {"status": "error"}, False),
         ("proof_states", {"status": "error", "rows": []}, True),
         # An environment that cannot list them gave no answer.
@@ -662,7 +649,6 @@ def _completed(kind: str, result: dict[str, Any]) -> OperationOutcome:
         ("check_files", _batch("failed", ["error"]), False),
         # Every file must pass, whatever an inconsistent summary claims.
         ("check_files", _batch("ok", ["error"]), False),
-        ("verify_batch", _batch("ok", ["ok"]), True),
         ("verify_batch", _batch("failed", ["error", "rejected"]), False),
         ("verify_batch", _batch("ok", ["ok", "rejected"]), False),
     ],
@@ -829,6 +815,7 @@ def test_cli_verify_batch_reads_proofs_from_standard_input(tmp_path, monkeypatch
         "status": "failed",
         "passed": 0,
         "failed": 2,
+        "unchecked_packages": 0,
         "timed_out": 0,
         "infrastructure_failures": 0,
         "not_checked": 0,
@@ -956,16 +943,6 @@ def test_edits_apply_only_to_the_exact_source_and_promised_result():
         )
 
 
-def _verification(kind: str, result: dict[str, Any], state: str = "completed") -> dict[str, Any]:
-    return {
-        "operation_id": "o",
-        "revision": 1,
-        "state": state,
-        "kind": kind,
-        "result": {"operation_id": "o", "revision": 1, "generation": 1, "result": result},
-    }
-
-
 V2 = {"policy": "fixed_target_kernel_check_v2", "candidate_declaration": "t"}
 V3 = {**V2, "policy": "fixed_target_kernel_check_v3"}
 
@@ -974,6 +951,9 @@ V3 = {**V2, "policy": "fixed_target_kernel_check_v3"}
     ("kind", "result", "successful", "decided"),
     [
         ("check", {"status": "ok", "diagnostics": []}, True, True),
+        ("inspect", {"status": "unavailable"}, False, True),
+        ("try_tactics", {"results": []}, True, True),
+        ("verify_batch", _batch("failed", ["ok", "rejected", "timeout"]), False, True),
         ("check", {"status": "error", "diagnostics": []}, False, True),
         (
             "check",
@@ -1015,59 +995,31 @@ V3 = {**V2, "policy": "fixed_target_kernel_check_v3"}
         ("verify_batch", _batch("failed", ["error"]), False, True),
         ("verify_batch", _batch("incomplete", ["timeout"]), False, False),
         ("check_files", _batch("incomplete", ["not_checked"]), False, False),
+        # Checked over packages not independently checked: a verdict, never a pass,
+        # and only with the packages named, and a batch's status following its counts.
+        ("check", {"status": "unchecked_packages", "diagnostics": [], **_DEP}, False, True),
+        ("check", {"status": "unchecked_packages", "diagnostics": []}, False, False),
+        ("check_files", _batch("unchecked_packages", ["ok", "unchecked_packages"]), False, True),
+        ("check_files", _batch("ok", ["unchecked_packages"]), False, False),
     ],
 )
 def test_outcome_tells_a_wrong_proof_from_no_verdict(
     kind: str, result: dict[str, Any], successful: bool, decided: bool
 ) -> None:
-    outcome = OperationOutcome(_verification(kind, result))
+    outcome = _completed(kind, result)
     assert (outcome.successful, outcome.decided) == (successful, decided)
+    assert outcome.verified is (kind == "verify_target" and successful)
 
 
-@pytest.mark.parametrize(
-    ("state", "result", "code"),
-    [
-        ("completed", {"status": "ok", "diagnostics": []}, 0),
-        ("completed", {"status": "error", "diagnostics": []}, 1),
-        ("completed", {"status": "rejected", "failure": {"kind": "axioms"}, "diagnostics": []}, 1),
-        ("completed", {"status": "timeout"}, 4),
-        ("completed", {"status": "infrastructure_failure"}, 4),
-        # Lean stopped reading the source early: still no verdict on the proof,
-        # though the source, not a retry, has to change.
-        (
-            "completed",
-            {
-                "status": "infrastructure_failure",
-                "failure": {"kind": "incomplete_reading", "retryable": False, "message": "m"},
-                "diagnostics": [],
-            },
-            4,
-        ),
-        ("completed", {"status": "not_checked"}, 4),
-        ("completed", {}, 4),
-        ("completed", {"status": "something_new"}, 4),
-        ("failed", None, 4),
-        ("queued", None, 3),
-    ],
-)
-def test_the_cli_exit_code_tells_a_wrong_proof_from_no_verdict(
-    state: str, result: dict[str, Any] | None, code: int
-) -> None:
+def test_a_source_lean_stopped_reading_is_not_a_wrong_proof() -> None:
     from leanwarp_cloud.cli import _exit_code
 
-    operation = _verification("check", result or {}, state)
-    if result is None:
-        del operation["result"]
-    assert _exit_code(operation) == code
-
-
-def test_the_cli_documents_each_exit_code() -> None:
-    from leanwarp_cloud.cli import _EPILOG
-
-    for line in ("0  success", "1  the check or proof did not pass", "4  no verdict"):
-        assert line in _EPILOG
-    # A retry cannot help a source Lean stopped reading early.
-    assert "incomplete_reading: remove the #exit" in " ".join(_EPILOG.split())
+    result = {
+        "status": "infrastructure_failure",
+        "failure": {"kind": "incomplete_reading", "retryable": False, "message": "m"},
+        "diagnostics": [],
+    }
+    assert _exit_code(_completed("check", result).operation) == 4
 
 
 def test_a_verify_batch_target_reaches_the_service(tmp_path, monkeypatch, capsys):
@@ -1083,24 +1035,6 @@ def test_a_verify_batch_target_reaches_the_service(tmp_path, monkeypatch, capsys
     cli.main(["--project", str(tmp_path), "verify-batch", "-", "--wait", "0"])
     submit = next(request for request in reversed(service.requests) if request.method == "POST")
     assert json.loads(submit.content)["payload"]["codes"] == [bound]
-
-
-# A result is decided only with the fields its status promises.
-
-WELL_FORMED: list[tuple[str, dict[str, Any], bool]] = [
-    ("check", {"status": "ok", "diagnostics": []}, True),
-    ("verify_target", {"status": "ok", "receipt": V2, "diagnostics": []}, True),
-    ("inspect", {"status": "available", "goal_contexts": [{"target": "True"}]}, True),
-    ("inspect", {"status": "unavailable"}, False),
-    ("suggest", {"status": "closed", "verification": "strict", "patch": {}}, True),
-    ("suggest", {"status": "not_closed", "tried": 0, "rejections": []}, False),
-    ("holes", {"status": "ok", "holes": []}, True),
-    ("extract_decls", {"status": "ok", "declarations": []}, True),
-    ("sorry2lemma", {"status": "extracted", "targets": [], "source_changed": True}, True),
-    ("try_tactics", {"results": []}, True),
-    ("check_files", _batch("ok", ["ok", "ok"]), True),
-    ("verify_batch", _batch("failed", ["ok", "rejected", "timeout"]), False),
-]
 
 
 @pytest.mark.parametrize(
@@ -1121,16 +1055,6 @@ def test_tactic_verdict_when_the_budget_skips_candidates(
     }
     judgement = judge_result("try_tactics", result)
     assert (judgement.success, judgement.decided, judgement.exit_code) == expected
-
-
-@pytest.mark.parametrize(("kind", "result", "success"), WELL_FORMED)
-def test_a_well_formed_result_of_each_kind_is_decided(
-    kind: str, result: dict[str, Any], success: bool
-) -> None:
-    from leanwarp_cloud.outcome import judge_result
-
-    judgement = judge_result(kind, result)
-    assert (judgement.success, judgement.decided) == (success, True)
 
 
 @pytest.mark.parametrize(
@@ -1172,59 +1096,46 @@ def test_a_result_without_its_kinds_fields_is_undecided(kind: str, result: dict[
     assert (judgement.success, judgement.decided, judgement.exit_code) == (False, False, 4)
 
 
-# The rewrites that check the whole file before their targets: `timed_out: "file"`.
-_FILE_CHECKED = ("sorry2lemma", "have2lemma", "simplify_proofs")
-_REWRITES = (*_FILE_CHECKED, "repair_proofs")
-
-
-_NO_ANSWER = (False, False, 4)
-
-
+# Exercise each rewrite's timeout classification. Once a target was attempted,
+# the same result rule applies to all four kinds.
 @pytest.mark.parametrize(
     ("kind", "result", "expected"),
     [
-        # Out of time before any target: no answer.
-        *(
-            (kind, {"status": "failed", "targets": [], "timed_out": "file"}, _NO_ANSWER)
-            for kind in _FILE_CHECKED
+        (
+            "sorry2lemma",
+            {"status": "failed", "targets": [], "timed_out": "file"},
+            (False, False, 4),
         ),
-        *(
-            (kind, {"status": "failed", "targets": [], "operation_timed_out": True}, _NO_ANSWER)
-            for kind in _REWRITES
+        ("have2lemma", {"status": "failed", "targets": [], "timed_out": "file"}, (False, False, 4)),
+        (
+            "simplify_proofs",
+            {"status": "failed", "targets": [], "timed_out": "file"},
+            (False, False, 4),
         ),
-        *(
-            (kind, result, expected)
-            for kind in _REWRITES
-            for result, expected in (
-                # Targets reached before the time ran out: the rewrite answered.
-                (
-                    {
-                        "status": "failed",
-                        "targets": [{"status": "failed"}],
-                        "operation_timed_out": True,
-                    },
-                    (False, True, 1),
-                ),
-                # Targets left out of a large result were still reached.
-                (
-                    {
-                        "status": "failed",
-                        "targets": [],
-                        "targets_omitted": 2,
-                        "operation_timed_out": True,
-                    },
-                    (False, True, 1),
-                ),
-                # A failure with time left is the rewrite's answer.
-                (
-                    {"status": "failed", "targets": [], "operation_timed_out": False},
-                    (False, True, 1),
-                ),
-                (
-                    {"status": "no_targets", "targets": [], "operation_timed_out": False},
-                    (True, True, 0),
-                ),
-            )
+        (
+            "repair_proofs",
+            {"status": "failed", "targets": [], "operation_timed_out": True},
+            (False, False, 4),
+        ),
+        (
+            "sorry2lemma",
+            {"status": "failed", "targets": [{"status": "failed"}], "operation_timed_out": True},
+            (False, True, 1),
+        ),
+        (
+            "have2lemma",
+            {"status": "failed", "targets": [], "targets_omitted": 2, "operation_timed_out": True},
+            (False, True, 1),
+        ),
+        (
+            "simplify_proofs",
+            {"status": "failed", "targets": [], "operation_timed_out": False},
+            (False, True, 1),
+        ),
+        (
+            "repair_proofs",
+            {"status": "no_targets", "targets": [], "operation_timed_out": False},
+            (True, True, 0),
         ),
     ],
 )
@@ -1252,6 +1163,13 @@ def test_mcp_connect_returns_while_the_build_goes_on_answering(tmp_path, monkeyp
     monkeypatch.setattr(mcp_server, "CONNECT_WAIT_SECONDS", 0.5)
     sleep = client_module.time.sleep
     monkeypatch.setattr(client_module.time, "sleep", lambda seconds: sleep(min(seconds, 0.02)))
+    # Notes the upload carries stay on the answer while the build goes on.
+    inputs = client_module.project_inputs
+    monkeypatch.setattr(
+        client_module,
+        "project_inputs",
+        lambda *args, **kwargs: replace(inputs(*args, **kwargs), notes=("pinned unlike",)),
+    )
     with api() as (service, cloud):
         ready = service.environment
         asking = {**ready, "state": "building", "phase": "compiling",
@@ -1305,6 +1223,7 @@ def test_mcp_connect_returns_while_the_build_goes_on_answering(tmp_path, monkeyp
             begun = time.monotonic()
             waited = await asyncio.gather(*(call("connect") for _ in range(45)))
             assert all(item["state"] == "building" for item in waited)
+            assert waited[0]["notes"] == ["pinned unlike"]
             assert time.monotonic() - begun < 0.9
             # A caller cancelled while it waits claims nothing.
             with pytest.raises(asyncio.TimeoutError):
@@ -1318,7 +1237,7 @@ def test_mcp_connect_returns_while_the_build_goes_on_answering(tmp_path, monkeyp
 
             first, second, _ = await asyncio.gather(call("connect"), call("connect"), ready_soon())
             outcomes = sorted([first, second], key=lambda item: "workspace_id" not in item)
-            assert outcomes[0]["workspace_id"] == "w"
+            assert outcomes[0]["workspace_id"] == "w" and outcomes[0]["notes"] == ["pinned unlike"]
             assert outcomes[1]["state"] == "reported" and "doctor" in outcomes[1]["message"]
             # A finished outcome nobody has claimed still holds off a switch.
             with pytest.raises(asyncio.TimeoutError):

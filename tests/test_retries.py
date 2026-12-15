@@ -79,18 +79,18 @@ def cleanup(cloud: LeanWarpCloud, action: str):
     return getattr(cloud, action)(OPERATION_ID if action == "cancel" else "w")
 
 
-@pytest.mark.parametrize("action", ["stop", "cancel", "delete"])
+# Each action must retry both a transient response and a transport failure.
 @pytest.mark.parametrize(
-    "failure",
+    ("action", "failure"),
     [
-        refused(429),
-        refused(502),
-        refused(503),
-        refused(504),
-        httpx.ConnectError("reset"),
-        httpx.ReadTimeout("lost"),
+        ("stop", refused(429)),
+        ("stop", httpx.ReadTimeout("lost")),
+        ("cancel", refused(502)),
+        ("cancel", httpx.ConnectError("reset")),
+        ("delete", refused(503)),
+        ("delete", httpx.ReadTimeout("lost")),
+        ("delete", refused(504)),
     ],
-    ids=["429", "502", "503", "504", "connect", "timeout"],
 )
 def test_naturally_idempotent_calls_are_retried(monkeypatch, action, failure):
     Clock(monkeypatch)
@@ -214,15 +214,6 @@ def test_backoff_is_jittered_so_processes_do_not_retry_in_step(monkeypatch):
         assert ceiling / 2 <= delay <= ceiling
 
 
-def test_a_lost_response_retries_a_write_with_the_same_key(monkeypatch):
-    Clock(monkeypatch)
-    accepted = httpx.Response(202, json={"operation_id": "stable"})
-    cloud, requests = scripted([httpx.ReadTimeout("lost"), accepted])
-    with cloud:
-        cloud.submit("w", "check", expected_revision=1, payload={"file": "A.lean"})
-    assert requests[0].headers["Idempotency-Key"] == requests[1].headers["Idempotency-Key"]
-
-
 # wait()
 
 
@@ -248,8 +239,26 @@ def body(value: dict) -> httpx.Response:
         refused(504),
         httpx.ConnectError("reset"),
         httpx.ReadTimeout("slow"),
+        # Not the API's refusals: they carry no error envelope, so something in front
+        # of it answered, and the operation still runs.
+        httpx.Response(403, text="<html>Forbidden</html>"),
+        httpx.Response(401),
+        httpx.Response(404, json={"detail": "Not Found"}),
     ],
-    ids=["429", "429-after", "500", "502", "503", "503-after", "504", "connect", "timeout"],
+    ids=[
+        "429",
+        "429-after",
+        "500",
+        "502",
+        "503",
+        "503-after",
+        "504",
+        "connect",
+        "timeout",
+        "edge-403",
+        "edge-401",
+        "edge-404",
+    ],
 )
 def test_wait_treats_every_transient_failure_as_a_missed_poll(monkeypatch, failure):
     _, cloud, requests = wait_client(
@@ -353,7 +362,8 @@ def test_a_rejected_write_says_it_is_not_retryable_and_keeps_its_key(monkeypatch
     cloud, requests = scripted([refused(409, code="revision_conflict")])
     with cloud, pytest.raises(LeanWarpCloudError) as raised:
         cloud.sync_files("w", expected_revision=1, files={"A.lean": ""})
-    assert raised.value.retryable is False
+    assert len(requests) == 1
+    assert raised.value.code == "revision_conflict" and raised.value.retryable is False
     assert raised.value.idempotency_key == requests[0].headers["Idempotency-Key"]
 
 

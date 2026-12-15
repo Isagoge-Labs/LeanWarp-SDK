@@ -59,7 +59,7 @@ repair or simplification edits complete, with no axiom beyond Lean's own.
 
 ## Set up in three steps
 
-New connections require LeanWarp SDK 0.2.15 or later.
+New connections require LeanWarp SDK 0.2.17 or later.
 
 **1. Install.** In a terminal, with [uv](https://docs.astral.sh/uv/getting-started/installation/):
 
@@ -356,11 +356,15 @@ and `AsyncLeanWarpCloud` offers every client method as a coroutine; see the
 You pay from prepaid credit, billed by the second while a worker runs. Run
 `leanwarp resources` to see the published worker's starting minute price, whether
 charges depend on usage, startup credit hold and idle timeout. LeanWarp selects
-the worker. Use `leanwarp connect --max-spend 2` to create a workspace with a $2
-cap, or edit an existing cap in the dashboard. Building a Lake project's
-environment and base uses prepaid credit separately from this cap. Reusing a ready
-environment or base is free. Reconnecting without a cap keeps
-the saved cap.
+the worker. In the [dashboard](https://isagoge.in/dashboard), the account owner
+sets one LeanWarp spending limit that every key, workspace and build shares, or
+chooses Unlimited: then any agent can use all available credit, including credit
+added later. `leanwarp budget` shows what new work can still spend and who can
+change each limit. Use `leanwarp connect --max-spend 2` to give a new workspace a
+$2 limit of its own, which only the owner changes; an agent can set a task limit
+with `leanwarp budget set 2`. Building a Lake project's environment and base
+counts toward the shared limit, not a workspace's. Reusing a ready environment
+or base is free. Reconnecting without `--max-spend` keeps the saved limit.
 
 When the worker uses usage billing, CPU and RAM charges increase independently
 above their reserved baselines. The starting rate is a paid minimum while the
@@ -374,8 +378,7 @@ needs a worker of its own stops the unused one first. A shared worker stays warm
 between calls and stops when left unused. Run `leanwarp stop` when finished;
 closing the SDK client or your terminal does not stop it. Unused held credit is
 released once shutdown and final usage are confirmed. Stopping keeps your uploaded
-files and completed results; the next operation reconstructs the worker. Set a
-spending cap for each workspace in the [dashboard](https://isagoge.in/dashboard).
+files and completed results; the next operation reconstructs the worker.
 
 LeanWarp is in beta. For larger workers, higher limits or a custom
 setup for your team, email contact@isagoge.in or tell us with `leanwarp feedback`.

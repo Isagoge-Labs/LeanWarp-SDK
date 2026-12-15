@@ -8,15 +8,17 @@ import getpass
 import json
 import os
 import sys
+import threading
 import time
 from collections.abc import Callable, Mapping
 from importlib.resources import files
 from pathlib import Path
-from typing import Any, NoReturn, get_args
+from typing import TYPE_CHECKING, Any, NoReturn, get_args
 
 from . import __version__, agents
 from .agents import AGENTS, setup
 from .amounts import usd_spending_cap
+from .budget import money_stop
 from .client import (
     DEFAULT_CONNECT_TIMEOUT_SECONDS,
     MAX_BATCH_PROOFS,
@@ -41,10 +43,19 @@ from .errors import (
     SessionError,
     UsageError,
 )
-from .outcome import BATCH_COUNTERS, Judgement, OperationOutcome, reported
+from .outcome import (
+    BATCH_COUNTERS,
+    MAX_FILE_TIMEOUT_SECONDS,
+    Judgement,
+    OperationOutcome,
+    progress,
+    progress_words,
+    reported,
+    simplification_note,
+    startup_in_queue,
+)
 from .resources import published_worker_resources
 from .session import (
-    MAX_FILE_TIMEOUT_SECONDS,
     MAX_INLINE_WAIT_SECONDS,
     MAX_OPERATION_LIMIT_SECONDS,
     STRICT_CHECK_SECONDS,
@@ -79,7 +90,7 @@ a typical session:
   leanwarp doctor            show which environment this project runs on
   leanwarp files             list the Lean files that would upload
   leanwarp connect           connect the project (a new environment build uses credit)
-  leanwarp connect --new-base  build a new base from the project's files as they are
+  leanwarp connect --new-base  refresh the base with the current files and build recipe
   leanwarp check Main.lean   compile a file and report Lean errors
   leanwarp verify Main.lean --declaration NAME --target 'STATEMENT'
   leanwarp stop              stop the worker when you are done
@@ -96,13 +107,18 @@ results:
   work): check it with `leanwarp check-files FILE --file-timeout SECONDS`, and if
   it times out again, the proof most likely never ends. The failure kind
   incomplete_reading is an exception too: Lean stopped reading at an #exit or an
-  import after the header, so remove it. A trial or listing that ran is
+  import after the header, so remove it. On Lean 4.32 and later, strict
+  checks can independently check imports your environment built, and later
+  edits can reuse checked imports. On earlier versions, or without confirmed
+  coverage, a file that otherwise checks and imports from those packages gets
+  unchecked_packages, which names them and exits 1. A trial or listing that ran is
   not a proof: run a strict check before calling a file done.
 
 exit codes:
   0  success
-  1  the check or proof did not pass (Lean's errors or a rejection), the project
-     has no environment, or `files` found a file that cannot upload
+  1  the check or proof did not pass (Lean's errors, a rejection, or
+     unchecked_packages), the project has no environment, or `files` found a
+     file that cannot upload
   2  the command could not run (see "message")
   3  wait expired: rerun connect to start or rejoin a build; for an operation run
      `leanwarp wait`, never submit it again
@@ -119,13 +135,17 @@ AI agents: run `leanwarp skill` for the full workflow."""
 
 
 def _build_progress(root: Path) -> Callable[[Mapping[str, Any]], None]:
-    """One line on stderr as the project's files start to upload, then one per change
-    in the build connect waits on, and every few minutes while it lasts, with the
+    """One line on stderr as the project's files start to upload, and one for each
+    thing its build may fail on that it notes then, then one per change
+    in the build connect waits on, and every minute while it lasts, with the
     environment's ID, the time waited and the files of the project at ``root`` it
-    reads; stdout keeps the one JSON result."""
+    reads; stdout keeps the one JSON result. A line the same as the last is left out:
+    Lake also asks after paths that are not here, which the line does not name."""
     began = time.monotonic()
+    last: str | None = None
 
     def report(environment: Mapping[str, Any]) -> None:
+        nonlocal last
         phase = environment.get("phase") or "queued"
         if phase == "uploading":
             line = (
@@ -152,22 +172,123 @@ def _build_progress(root: Path) -> Callable[[Mapping[str, Any]], None]:
                 f"building this project's environment {environment.get('environment_id')} "
                 f"({phase}, {waited} min waited){reads}"
             )
+        if line == last:
+            return
+        last = line
+        lines = [line, *(environment.get("notes") or ())]
         # A note for whoever watches: a stream that cannot take it changes nothing.
         with contextlib.suppress(OSError, ValueError):
-            sys.stderr.write(f"leanwarp: {line}\n")
+            sys.stderr.writelines(f"leanwarp: {each}\n" for each in lines)
             sys.stderr.flush()
 
     return report
 
 
+def _warn_notes(project: ProjectSession, *, capacity: bool = False) -> Callable[[], None]:
+    """One line on stderr during a long check when what new work can spend is less than
+    the worker's next hold (see `ProjectSession.spending_note`), and, for ``capacity``,
+    a run of several checks at once, one when the project's libraries leave less room
+    than usual for them (`ProjectSession.capacity_note`). Each is read on its own
+    thread beside the check, which it never holds up, and written once read. Returns
+    what ends them once the command's result is ready, waiting for nothing: a note
+    still being read then is dropped."""
+    settled = threading.Event()
+
+    def warn(read: Callable[[], str | None]) -> None:
+        try:
+            note = read()
+        except RuntimeError:
+            # A read begun once the finished command closed its client.
+            return
+        if note is None or settled.is_set():
+            return
+        # A note for whoever watches: a stream that cannot take it changes nothing.
+        with contextlib.suppress(OSError, ValueError):
+            sys.stderr.write(f"leanwarp: {note}\n")
+            sys.stderr.flush()
+
+    for read in (project.spending_note, *((project.capacity_note,) if capacity else ())):
+        threading.Thread(target=warn, args=(read,), name="leanwarp-note", daemon=True).start()
+    return settled.set
+
+
+_STARTUP_NOTE = "leanwarp: queue time includes worker startup from connect\n"
+
+
 def _check_progress(counts: Mapping[str, Any]) -> None:
-    """One line on stderr after each operation of `check --all`; stdout keeps the one
-    JSON result."""
+    """One line on stderr after each operation of `check --all`, and every few minutes
+    while one runs; stdout keeps the one JSON result."""
     done = sum(counts[name] for name in BATCH_COUNTERS)
-    unsettled = done - counts["passed"] - counts["failed"]
+    unchecked = counts["unchecked_packages"]
+    skipped = counts["skipped"]
+    incomplete = done - counts["passed"] - counts["failed"] - unchecked - skipped
+    over = f"{unchecked} over unchecked packages, " if unchecked else ""
     line = (
         f"leanwarp: {done} of {counts['files']} files done: {counts['passed']} passed, "
-        f"{counts['failed']} failed, {unsettled} without a verdict\n"
+        f"{counts['failed']} failed, {over}"
+        f"{skipped} skipped, {incomplete} incomplete\n"
+    )
+    running = counts.get("running")
+    if isinstance(running, Mapping):
+        # A batch still going, as last read: how long, whether it started again, and
+        # how much of its time limit it used, where the service says.
+        state = running.get("state")
+        seen = f"still {state}" if state != "unknown" else "not read yet"
+        line = (
+            f"leanwarp: batch {running.get('operation_id')} {seen} after "
+            f"{running.get('waited_seconds', 0):,} s{progress_words(running)}; "
+            f"{done} of {counts['files']} files done through the last completed batch\n"
+        )
+    retry = counts.get("retrying")
+    if isinstance(retry, Mapping):
+        line = f"leanwarp: retrying {', '.join(retry['files'])} ({retry['reason']})\n"
+    # A note for whoever watches: a stream that cannot take it changes nothing.
+    with contextlib.suppress(OSError, ValueError):
+        if counts.get("startup_in_queue"):
+            sys.stderr.write(_STARTUP_NOTE)
+        sys.stderr.write(line)
+        sys.stderr.flush()
+
+
+def _warn_left_out_modules(connected: Mapping[str, Any]) -> None:
+    """Explain exclusions and failures. The reader count spans the entire build."""
+    environment = connected.get("environment")
+    project = environment.get("project") if isinstance(environment, Mapping) else None
+    if not isinstance(project, Mapping):
+        return
+    # An older runtime does not count `excluded`.
+    modules, built, excluded, readers = (
+        project.get(key, 0) for key in ("modules", "built", "excluded", "readers")
+    )
+    names = project.get("failed")
+    if not all(type(count) is int for count in (modules, built, excluded, readers)):
+        return
+    if not isinstance(names, list) or modules <= built:
+        return
+    # LeanWarp names at most the first 20 that failed.
+    failed = modules - built - excluded
+    reasons = []
+    if excluded:
+        reasons.append(
+            f"{excluded} compiled with dependencies the base could not track. "
+            "Each workspace rebuilds them as needed."
+        )
+        if readers:
+            reasons.append(
+                f"Across the whole build, {readers} read other project files. "
+                "This count includes readers the base kept."
+            )
+    if failed > 0:
+        shown = [str(name) for name in names[:10]]
+        more = f" and {failed - len(shown)} more" if failed > len(shown) else ""
+        listed = f" ({', '.join(shown)}{more})" if shown else ""
+        reasons.append(
+            f"{failed} failed to build{listed}: run `leanwarp check-files` on them to see "
+            "the errors"
+        )
+    line = (
+        f"leanwarp: the base holds {built} of the project's {modules} modules. "
+        f"{' '.join(reasons)}\n"
     )
     # A note for whoever watches: a stream that cannot take it changes nothing.
     with contextlib.suppress(OSError, ValueError):
@@ -239,8 +360,26 @@ def _entry_seconds(value: str) -> int:
     return seconds
 
 
+if TYPE_CHECKING:
+    _SubParsers = argparse._SubParsersAction[argparse.ArgumentParser]
+else:
+    _SubParsers = argparse._SubParsersAction
+
+
+class _Commands(_SubParsers):
+    """Commands whose own ``--help`` says what each does, as the list of them does."""
+
+    def add_parser(self, name: str, **kwargs: Any) -> argparse.ArgumentParser:
+        kwargs.setdefault("description", kwargs.get("help"))
+        return super().add_parser(name, **kwargs)
+
+
 class _Parser(argparse.ArgumentParser):
     """Report argument mistakes as JSON on stdout, like every other result."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.register("action", "parsers", _Commands)
 
     def error(self, message: str) -> NoReturn:
         _emit({"error": "invalid_arguments", "message": message, "usage": self.format_usage()})
@@ -277,9 +416,12 @@ def parser() -> argparse.ArgumentParser:
         "logout", help="forget the saved key on this machine (revoke it in the dashboard)"
     )
 
-    commands.add_parser(
+    doctor = commands.add_parser(
         "doctor",
         help="show the project's toolchain, environment and whether it runs (no compute)",
+    )
+    doctor.add_argument(
+        "--show-url", action="store_true", help="also show the LeanWarp service URL (base_url)"
     )
     files_command = commands.add_parser(
         "files",
@@ -329,7 +471,8 @@ def parser() -> argparse.ArgumentParser:
     connect.add_argument(
         "--new-base",
         action="store_true",
-        help="build a new base from the project's files as they are",
+        help="refresh the shared base with current files and the current build recipe, "
+        "or reuse a matching build",
     )
     connect.add_argument(
         "--no-build",
@@ -348,7 +491,9 @@ def parser() -> argparse.ArgumentParser:
         "--max-spend",
         metavar="USD",
         type=_spending_cap,
-        help="cap total workspace spending in USD (up to six decimals); no cap by default",
+        help="a limit the user gave on the new workspace's total spending, in USD (up "
+        "to six decimals): only the account owner changes it; no limit by default (see "
+        "`leanwarp budget set` for a task limit)",
     )
     connect.add_argument(
         "--library",
@@ -397,8 +542,7 @@ def parser() -> argparse.ArgumentParser:
         "--no-cache",
         action="store_true",
         help=(
-            "with --all: reuse no strict pass whose "
-            "file and imports are unchanged; its own passes are still recorded for the "
+            "with --all: reuse no strict pass. Eligible passes are still recorded for the "
             "next run. The reuse is a local speed-up only, from a "
             "record anyone who can write this folder can change: gate CI on the project "
             "with this flag, and certify a proof of a fixed statement with `verify`"
@@ -735,6 +879,30 @@ def parser() -> argparse.ArgumentParser:
         help="the ID of the workspace to delete, from `leanwarp status` or `leanwarp workspaces`",
     )
     commands.add_parser("account", help="show your credit balance")
+    budget = commands.add_parser(
+        "budget",
+        help="show what new work can spend: under the account's shared limit, this "
+        "project's workspace limit and prepaid credit, and who can change each",
+    )
+    budget_commands = budget.add_subparsers(dest="budget_command", metavar="ACTION")
+    budget_set = budget_commands.add_parser(
+        "set",
+        help="set a task limit on the workspace: its total in USD, what it has charged "
+        "included (a limit the account owner set cannot be changed here)",
+    )
+    budget_set.add_argument("amount", type=_spending_cap, metavar="USD")
+    budget_clear = budget_commands.add_parser(
+        "clear", help="remove a task limit an agent set on the workspace"
+    )
+    # After the action too; the action's own copy must not reset the one before it.
+    suppressed = argparse.SUPPRESS
+    for command, default in ((budget, None), (budget_set, suppressed), (budget_clear, suppressed)):
+        command.add_argument(
+            "--workspace",
+            metavar="ID",
+            default=default,
+            help="another workspace of this account (default: this project's)",
+        )
     commands.add_parser(
         "environments", help="list this account's environments and their build status"
     )
@@ -813,8 +981,37 @@ def _open_keys_page(*, browser: bool) -> None:
 def _emit(value: object) -> None:
     # Every result, refusals included, says when the service names a newer SDK.
     if isinstance(value, dict):
+        with contextlib.suppress(OSError, ValueError):
+            if startup_in_queue(value):
+                sys.stderr.write(_STARTUP_NOTE)
+            if note := simplification_note(value):
+                sys.stderr.write(f"leanwarp: {note}\n")
         value = noted(value)
-    sys.stdout.write(json.dumps(value, ensure_ascii=False, allow_nan=False) + "\n")
+    # CLI reports are JSON trees. Avoid rechecking every declaration and its
+    # dependencies for cycles, and copying the whole listing to add a newline.
+    sys.stdout.write(json.dumps(value, ensure_ascii=False, allow_nan=False, check_circular=False))
+    sys.stdout.write("\n")
+
+
+def _priced(project: ProjectSession, shown: dict[str, Any]) -> dict[str, Any]:
+    """``shown`` with its money stop, if any, priced as of now (`ProjectSession.priced`)."""
+    if isinstance(shown.get("money_stop"), dict):
+        shown["money_stop"] = project.priced(shown["money_stop"], shown.get("workspace_id"))
+    return shown
+
+
+def _stopped(root: Path, code: str, scope: object) -> dict[str, Any]:
+    """The `money_stop` field for a refusal with ``code`` and ``scope``, with what is
+    available now when that can be read; none for any other refusal."""
+    stop = money_stop(code, scope)
+    if stop is None:
+        return {}
+    try:
+        # The command's own client has closed with the error: one more read, only now.
+        with load_client(interface="cli") as cloud:
+            return {"money_stop": ProjectSession(cloud, root).priced(stop)}
+    except (LeanWarpError, OSError):
+        return {"money_stop": stop}
 
 
 def _error(code: str, message: str, **details: object) -> int:
@@ -830,20 +1027,22 @@ def _doctor_code(report: dict[str, Any]) -> int:
     return 1 if report["compatible"] is False else 0
 
 
-def _doctor(cloud: LeanWarpCloud, root: str) -> int:
+def _doctor(cloud: LeanWarpCloud, root: str, *, show_url: bool) -> int:
     report = ProjectSession(cloud, root).doctor()
-    _emit(report)
+    _emit({**report, "base_url": cloud.base_url} if show_url else report)
     return _doctor_code(report)
 
 
-def _check_before_sign_in(root: str) -> int:
+def _check_before_sign_in(root: str, *, show_url: bool) -> int:
     """Check a project against the public toolchains, so it is known to run before signing up."""
     with LeanWarpCloud(None, interface="cli") as cloud:
         versions = cloud.versions()
+        base_url = cloud.base_url
     report = check_project(root, versions)
     _emit(
         {
             **report,
+            **({"base_url": base_url} if show_url else {}),
             "signed_in": False,
             "next": "run `leanwarp auth login` in your terminal (it opens the page that "
             "creates an API key), then `leanwarp connect`",
@@ -895,16 +1094,25 @@ def _operation(project: ProjectSession, args: argparse.Namespace) -> dict[str, A
     kind, payload = _request(args)
     # The limit it asks for, which a blocking wait outlasts.
     limit = execution_timeout(kind, payload, args.execution_timeout)
-    operation = project.submit_and_wait(
-        kind,
-        payload,
-        wait_seconds=0 if args.block else inline,
-        timeout_seconds=limit,
-        retention=getattr(args, "retention", None),
-    )
-    if args.block and not OperationOutcome(operation).terminal:
-        return project.wait(timeout=block_seconds(limit), operation_id=operation["operation_id"])
-    return operation
+    # A strict check, which can outlast what is left to spend.
+    notes = _warn_notes(project) if execution_timeout(kind, payload, None) is not None else None
+    try:
+        operation = project.submit_and_wait(
+            kind,
+            payload,
+            wait_seconds=0 if args.block else inline,
+            # As asked: the session names the same default, and knows it for a resend.
+            timeout_seconds=args.execution_timeout,
+            retention=getattr(args, "retention", None),
+        )
+        if args.block and not OperationOutcome(operation).terminal:
+            return project.wait(
+                timeout=block_seconds(limit), operation_id=operation["operation_id"]
+            )
+        return operation
+    finally:
+        if notes is not None:
+            notes()
 
 
 def _request(args: argparse.Namespace) -> tuple[str, dict[str, Any]]:
@@ -1071,7 +1279,7 @@ def main(argv: list[str] | None = None) -> int:
             _emit({"recorded": False, "reason": "feedback_disabled"})
             return 0
         if args.command == "doctor" and not signed_in():
-            return _check_before_sign_in(args.project)
+            return _check_before_sign_in(args.project, show_url=args.show_url)
         if args.command == "versions" and not signed_in():
             # The catalog is public, as `doctor` reads it before sign-in.
             with LeanWarpCloud(None, interface="cli") as cloud:
@@ -1079,7 +1287,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         with load_client(interface="cli") as cloud:
             if args.command == "doctor":
-                return _doctor(cloud, args.project)
+                return _doctor(cloud, args.project, show_url=args.show_url)
             if args.command == "versions":
                 _emit(cloud.versions())
                 return 0
@@ -1087,6 +1295,18 @@ def main(argv: list[str] | None = None) -> int:
                 listed = cloud.environments()
                 # Newest first: the build in progress leads.
                 _emit({**listed, "environments": listed["environments"][::-1]})
+                return 0
+            if args.command == "budget":
+                # Reads the journal only: outside a project, and during a build, too.
+                project = ProjectSession(cloud, args.project)
+                _emit(
+                    project.budget(workspace_id=args.workspace)
+                    if args.budget_command is None
+                    else project.set_budget(
+                        args.amount if args.budget_command == "set" else None,
+                        workspace_id=args.workspace,
+                    )
+                )
                 return 0
             if args.command in {"account", "resources"}:
                 _emit(
@@ -1111,6 +1331,7 @@ def main(argv: list[str] | None = None) -> int:
                     # A build can take hours: say where it is, to an agent's shell too.
                     progress=_build_progress(project.root),
                 )
+                _warn_left_out_modules(connected)
                 _warn_workspaces_left(cloud, connected)
                 _emit(connected)
                 return 0
@@ -1143,14 +1364,20 @@ def main(argv: list[str] | None = None) -> int:
                 # Tearing down that left the workspace in place did not finish its job.
                 return 2 if args.delete and not stopped["deleted"] else 0
             if args.command == "check" and args.all:
-                report = project.check_all(
-                    strict=not args.draft,
-                    timeout_seconds=args.execution_timeout,
-                    file_timeout=args.file_timeout,
-                    cache=not args.no_cache,
-                    every_file=args.every_file,
-                    progress=_check_progress,
-                )
+                # A whole project's run, draft or strict, can outlast what is left to
+                # spend, and runs several checks at once.
+                notes = _warn_notes(project, capacity=True)
+                try:
+                    report = project.check_all(
+                        strict=not args.draft,
+                        timeout_seconds=args.execution_timeout,
+                        file_timeout=args.file_timeout,
+                        cache=not args.no_cache,
+                        every_file=args.every_file,
+                        progress=_check_progress,
+                    )
+                finally:
+                    notes()
                 _emit(report)
                 return Judgement(success=report["success"], decided=report["decided"]).exit_code
             if args.command in {
@@ -1164,8 +1391,10 @@ def main(argv: list[str] | None = None) -> int:
             }:
                 result = getattr(project, args.command)()
                 if args.command in {"recover", "cancel"} and "operation_id" in result:
-                    _emit(reported(result))
+                    _emit(_priced(project, reported(result)))
                     return _exit_code(result)
+                if isinstance(operation := result.get("operation"), dict):
+                    result["operation"] = OperationOutcome(operation).in_source_order()
                 _emit(result)
                 return 0
             # Without a named limit, blocking outlasts the longest one: a strict check's.
@@ -1182,18 +1411,24 @@ def main(argv: list[str] | None = None) -> int:
                 if args.command == "wait"
                 else _operation(project, args)
             )
-            _emit(reported(result))
+            _emit(_priced(project, reported(result)))
             return _exit_code(result)
     except ConnectTimeout as error:
         _emit({"error": error.code, "message": str(error), "retryable": error.retryable})
         return 3
     except OperationTimeout as error:
+        # As last read, never as submitted: unknown when no read succeeded.
+        seen = error.operation or {}
+        ran = progress(seen)
         _emit(
             {
                 "error": "poll_timeout",
-                "message": "the operation is still running; run `leanwarp wait` again",
+                "message": "the operation is still running"
+                f"{progress_words(ran)}; run `leanwarp wait` again",
                 "operation_id": error.operation_id,
                 "running": True,
+                "state": seen.get("state", "unknown"),
+                **ran,
             }
         )
         return 3
@@ -1205,6 +1440,9 @@ def main(argv: list[str] | None = None) -> int:
             retryable=error.retryable,
             **error.details,
             **({"retry_after": error.retry_after} if error.retry_after is not None else {}),
+            # A money stop says which limit stopped it, who changes that, what next and
+            # what is available now.
+            **_stopped(args.project, error.code, error.details.get("scope")),
         )
     except LeanWarpTransportError as error:
         return _error(
@@ -1213,7 +1451,13 @@ def main(argv: list[str] | None = None) -> int:
             retryable=True,
         )
     except LeanWarpError as error:
-        return _error(error.code, str(error), retryable=error.retryable)
+        # A build the shared limit or credit stopped says so too.
+        return _error(
+            error.code,
+            str(error),
+            retryable=error.retryable,
+            **_stopped(args.project, error.code, getattr(error, "details", {}).get("scope")),
+        )
     except UnicodeDecodeError:
         return _error("local_error", "the file is not UTF-8 text")
     except OSError as error:

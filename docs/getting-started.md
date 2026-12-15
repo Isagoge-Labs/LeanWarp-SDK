@@ -16,7 +16,7 @@ You can check whether a project will run on LeanWarp before you sign up: run
 `leanwarp doctor` in the project's folder. Without a key, it compares your
 project with the environments LeanWarp offers. It uploads nothing.
 
-New connections require LeanWarp SDK 0.2.15 or later. Check your installed version with `leanwarp --version`, and run `leanwarp update` if it is older.
+New connections require LeanWarp SDK 0.2.17 or later. Check your installed version with `leanwarp --version`, and run `leanwarp update` if it is older.
 
 ## 1. Sign in
 
@@ -81,8 +81,9 @@ open in a folder inside the project, run `leanwarp stop` there, then
 before 0.2.15 must connect again: run `leanwarp stop`, `leanwarp disconnect`,
 then `leanwarp connect`. Run `leanwarp doctor` to check
 the toolchain. `leanwarp connect` uses prepaid credit to build the project's
-environment and base, and reuses a matching ready one for free. A workspace
-spending cap applies to workspace operations; the build is billed separately.
+environment and base, and reuses a matching ready one for free. The build counts
+toward the account's shared spending limit and credit, not a workspace's limit;
+`leanwarp budget` shows what new work can spend.
 `--no-mathlib` is refused on a
 Lake project, whose libraries are the ones its `lake-manifest.json` locks; for
 some libraries but not Mathlib, make a Lake project that requires only those.
@@ -213,7 +214,12 @@ How to read it:
   (`timeout`), LeanWarp could not complete it (`infrastructure_failure`) or it
   was not checked (`not_checked`). The exit code is then `4`: run it again when
   `failure.retryable` is true, rather than changing the proof. A wrong proof is
-  `decided: true` with exit code `1`.
+  `decided: true` with exit code `1`. On served Lean 4.32 and later, strict
+  checks can independently check imports from packages your environment built.
+  The first check can take longer, and a warm worker can reuse checked imports
+  across edits. On earlier versions, or when that coverage is unconfirmed, a
+  file that otherwise checks and imports from those packages gets
+  `unchecked_packages`, which names the packages and exits `1`.
 - If the command takes longer than the wait, `success` is `null` and the exit
   code is `3`. Run `leanwarp wait` to get the result. Don't run the command
   again.
@@ -254,8 +260,12 @@ leanwarp verify SqNonneg.lean --declaration sq_nonneg_example \
 LeanWarp reads the statement on its own, with only that context, and checks the
 proof against it with Lean's kernel, in a separate checker that never runs your
 source. So the proof can't change what the statement means. The context may
-import only the environment's packages, such as Mathlib. Proofs that use
-`sorry`, `admit`, `native_decide` or new axioms are rejected.
+use imports served by LeanWarp, such as ready-built Mathlib, and definitions you
+supply directly. It cannot import your project's modules. If the proof or
+context reaches a package built for your account, verification returns
+`rejected` with `failure.kind` `unchecked_packages`; this also applies to batch
+entries with a target. Proofs that use `sorry`, `admit`, `native_decide` or new
+axioms are rejected.
 
 ### Verify a dataset of proofs
 
@@ -297,7 +307,8 @@ meanwhile is refused at once. Each line keeps the item's `id`, `passed`,
 `decided`, `environment_id`, the `target_sha256` of the statement it was checked
 against and the `input_sha256` of its proof, target and settings. `decided` is
 false for `timeout`, `infrastructure_failure` and `not_checked`: no verdict was
-reached, and the summary counts these as `undecided`, not `failed`. A resumed run
+reached, and the summary counts these as `undecided`, not `failed`. An
+`unchecked_packages` entry is decided and counted in `failed`. A resumed run
 skips them too, so write those items to a new `output` to try them again.
 `AsyncLeanWarpCloud` offers every client method as a coroutine.
 
@@ -329,7 +340,8 @@ Three commands check a project in a fresh checkout and leave nothing behind:
   and prints one result; `outside_build` counts the files it left out. `--no-cache` keeps a
   pass recorded in `.leanwarp/check-cache.json`, a local speed-up that anyone who
   can write the checkout can change, from standing in for a check. A file whose path is no module
-  LeanWarp can check is `not_checked` (`cannot_check` lists it): leave it out in
+  LeanWarp can check is `not_checked` (`cannot_check` lists it, and `not_checked`
+  counts it already): leave it out in
   `.leanwarpignore`. It waits until the last
   batch finishes; its exit code is `0` if every file passed, `1` if any failed,
   `4` if a file was left without a verdict (timed out or not completed), and `3`

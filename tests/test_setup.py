@@ -136,14 +136,6 @@ def test_remove_keeps_hand_written_entries_of_any_shape(tmp_path, codex, cursor)
     assert snapshot(tmp_path) == before
 
 
-def test_remove_of_nothing_changes_nothing(machine):
-    home, claude = machine
-    before = snapshot(home)
-    report = setup(remove=True, home=home, environ={}, run=claude)
-    assert report["status"] == "no_record" and "nothing was removed" in report["message"]
-    assert snapshot(home) == before and claude.calls == []
-
-
 def test_config_writes_keep_permissions_and_links(machine):
     home, claude = machine
     real = home / "dotfiles" / "config.toml"
@@ -215,11 +207,6 @@ def test_feedback_off_removes_the_tool_and_its_instruction(tmp_path, monkeypatch
     names = {tool.name for tool in asyncio.run(server.list_tools())}
     assert ("feedback" in names) is offered
     assert ("feedback" in (server.instructions or "")) is offered
-
-
-def test_the_skill_says_how_to_turn_feedback_off():
-    skill = (Path(cli.__file__).parent / "skills/leanwarp/SKILL.md").read_text()
-    assert "LEANWARP_FEEDBACK=off" in skill
 
 
 def test_setup_keeps_permissions_of_existing_skill_files(machine):

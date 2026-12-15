@@ -297,6 +297,7 @@ def read_sources(
     confirm: bool = True,
     lake: bool | None = None,
     previous: Sources | None = None,
+    capture: dict[str, bytes] | None = None,
 ) -> Sources:
     """The project's Lean files, as one snapshot: a second pass over them finds each
     as the first read it, or the one that changed is refused by name (``confirm``
@@ -348,6 +349,9 @@ def read_sources(
     if base is None and not whole:
         base = {}
     seen: dict[str, Identity] = {}
+    # Let check_all parse imports from the scan itself. Keep at most one
+    # workspace of bytes, even over a much larger base.
+    room = MAX_CHANGED_BYTES
     # An unchanged file is not read for imports, unless a rule leaves out one of the
     # base's files: an unchanged file may import it.
     every_import = any(_omitted(path, ignored_by) for path in base or ())
@@ -365,6 +369,9 @@ def read_sources(
             sources.codes[problem] = "base.too_large"
         if problem is None and (problem := _path_problem(relative, whole, based, skipped)) is None:
             problem = _add(sources, relative, raw, base, ignored_by, every_import=every_import)
+            if capture is not None and len(raw) <= room:
+                capture[relative] = raw
+                room -= len(raw)
         if problem is not None:
             sources.problems.append(problem)
     for path in sorted(set(base or ()) - sources.files.keys() - set(supplied)):
@@ -419,42 +426,45 @@ def _unchanged(
     first: dict[str, Identity] = {}
     confirmed: dict[str, Identity] = {}
 
-    def same(relative: str, name: str, directory: int, seen: dict[str, Identity]) -> bool:
-        raw, problem = _read(relative, name, directory, seen)
-        return (
-            problem is None
-            and hashlib.sha256(raw).hexdigest() == (previous.files.get(relative, ("",))[0])
-        )
+    def scan(expected: Mapping[str, Identity], *, second: bool) -> bool:
+        walked = Sources(project, whole)
+        found = set()
+        for relative, name, directory in _walk(project, whole, skipped, ignored_by, walked):
+            if relative in supplied:
+                continue
+            old = expected.get(relative)
+            if old is None:
+                return False
+            found.add(relative)
+            since = started if second else previous.verified.get(relative, previous.started)
+            # If even an identical status requires checking the bytes, go
+            # straight to the bounded read. It checks status on both sides.
+            if not _racy(old, since):
+                try:
+                    current = _identity(os.stat(name, dir_fd=directory, follow_symlinks=False))
+                except OSError:
+                    return False
+                if current == old:
+                    if not second:
+                        first[relative] = old
+                    continue
+                if second:
+                    return False
+            seen = {} if second else confirmed
+            raw, problem = _read(relative, name, directory, seen)
+            if (
+                problem is not None
+                or hashlib.sha256(raw).hexdigest() != previous.files[relative][0]
+            ):
+                return False
+            if second:
+                if seen[relative] != old:
+                    return False
+            else:
+                first[relative] = seen[relative]
+        return not walked.problems and found == expected.keys()
 
-    walked = Sources(project, whole)
-    for relative, name, directory, identity in _statuses(
-        project, whole, skipped, ignored_by, supplied, walked
-    ):
-        if identity is None:
-            return False
-        first[relative] = identity
-        if identity == previous.identities.get(relative) and not _racy(
-            identity, previous.verified.get(relative, previous.started)
-        ):
-            continue
-        if not same(relative, name, directory, confirmed):
-            return False
-        first[relative] = confirmed[relative]
-    if walked.problems or first.keys() != previous.identities.keys():
-        return False
-    # The second pass: an edit during the first changed a status since, or, within a
-    # timestamp step of this read, the bytes.
-    again = Sources(project, whole)
-    found: set[str] = set()
-    for relative, name, directory, identity in _statuses(
-        project, whole, skipped, ignored_by, supplied, again
-    ):
-        found.add(relative)
-        if identity is None or identity != first.get(relative):
-            return False
-        if _racy(identity, started) and not same(relative, name, directory, {}):
-            return False
-    if again.problems or found != first.keys():
+    if not scan(previous.identities, second=False) or not scan(first, second=True):
         return False
     # Each import an ignore rule leaves out, judged again as a full read judges it:
     # whether one is a problem turns on files no pass here reads, a dependency's or a
@@ -520,27 +530,6 @@ def _kept(
     if relative in previous.changes:
         _change(sources, relative, digest, previous.texts.get(relative))
     return True
-
-
-def _statuses(
-    project: Path,
-    whole: bool,
-    skipped: Collection[str],
-    ignored_by: Callable[[str], bool],
-    supplied: Collection[str],
-    walked: Sources,
-) -> Iterator[tuple[str, str, int, Identity | None]]:
-    """Each file a walk takes but those supplied, with its status: None when it went
-    or cannot be looked at."""
-    for relative, name, directory in _walk(project, whole, skipped, ignored_by, walked):
-        if relative in supplied:
-            continue
-        try:
-            identity = _identity(os.stat(name, dir_fd=directory, follow_symlinks=False))
-        except OSError:
-            # Gone, or out of reach: a full read says which, by the file's whole path.
-            identity = None
-        yield relative, name, directory, identity
 
 
 def project_base(
@@ -735,12 +724,21 @@ def _read(
         if error.errno == errno.ELOOP:
             return b"", f"{relative} cannot be read; symlinked Lean files are not uploaded"
         return b"", f"{relative} cannot be read: {error.strerror or 'unknown error'}"
-    with os.fdopen(descriptor, "rb") as source:
-        before = _identity(os.fstat(source.fileno()))
+    try:
+        before = _identity(os.fstat(descriptor))
         if not stat.S_ISREG(before.mode):
             return b"", f"{relative} must be a regular file"
-        raw = source.read(MAX_FILE_BYTES + 1)
-        after = _identity(os.fstat(source.fileno()))
+        # Most reads are small proofs, confirmed twice between batches. Read
+        # their known size plus one byte directly, still bounded for a large file.
+        limit = min(before.size, MAX_FILE_BYTES) + 1
+        raw = os.read(descriptor, limit)
+        if len(raw) < limit - 1:
+            # A short read need not be EOF.
+            with os.fdopen(descriptor, "rb", closefd=False) as source:
+                raw += source.read(limit - len(raw))
+        after = _identity(os.fstat(descriptor))
+    finally:
+        os.close(descriptor)
     if len(raw) > MAX_FILE_BYTES:
         return b"", _too_big(relative)
     if before != after or len(raw) != after.size:
@@ -992,23 +990,32 @@ def plan_upload(
     )
 
 
-def module_path_problem(relative: str) -> str | None:
-    """Why a check cannot name this file, or None."""
+_MODULE_PATH = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:/[A-Za-z_][A-Za-z0-9_]*)*\.lean")
+
+
+def module_path_problem(relative: str, source_dirs: Collection[str] = ()) -> str | None:
+    """Why a check cannot name this file, or None. ``source_dirs`` are the directories
+    below the project that its build says its libraries name modules from (Lake's
+    `srcDir`): a file below one is checked by its path from there."""
+    if relative == "lakefile.lean":
+        return "lakefile.lean is a Lake configuration file, not a Lean module"
     module_root = relative.split("/", 1)[0].removesuffix(".lean")
     if module_root in RESERVED_MODULE_ROOTS:
         return (
             f"{relative} cannot be checked: it is under {module_root}, a module root reserved "
             "for Lean and its libraries"
         )
-    if (
-        len(relative) <= 240
-        and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(?:/[A-Za-z_][A-Za-z0-9_]*)*\.lean", relative)
-        is not None
-    ):
+    for directory in source_dirs:
+        if relative.startswith(f"{directory}/") and (
+            module_path_problem(relative[len(directory) + 1 :]) is None
+        ):
+            return None
+    if len(relative) <= 240 and _MODULE_PATH.fullmatch(relative) is not None:
         return None
     return (
         f"{relative} cannot be checked: a checked file is a Lean module path of ASCII letters, "
-        "digits and underscores, at most 240 characters"
+        "digits and underscores, at most 240 characters, from the project's folder or from "
+        "a library's source directory (its `srcDir`) as the project's build reported it"
     )
 
 

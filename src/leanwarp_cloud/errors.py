@@ -62,6 +62,9 @@ class LeanWarpCloudError(LeanWarpError):
     """
 
     resent = False
+    # When `LeanWarpCloud.wait` was refused: the operation as its last read saw it
+    # still running, if one did, as `OperationTimeout.operation`.
+    operation: dict[str, Any] | None = None
 
     def __init__(
         self,
@@ -137,10 +140,16 @@ class SessionError(LeanWarpError):
     """Local recovery or project reconciliation is required before another write."""
 
 
+# A build's codes for the shared limit and for prepaid credit.
+_MONEY_STOPS = frozenset({"budget_exceeded", "insufficient_credit"})
+
+
 class EnvironmentBuildError(LeanWarpError):
     """The project's environment failed or was cancelled; ``environment`` says why,
     with the logical file or package and the action to take. ``retryable`` when that
-    action is a retry: ``connect`` with ``retry``, which waits for any cleanup first."""
+    action is a retry: ``connect`` with ``retry``, which waits for any cleanup first.
+    Never for a money stop: that build runs again only once the limit or credit that
+    stopped it allows (``details`` names the limit)."""
 
     def __init__(self, environment: dict[str, Any]) -> None:
         error = environment.get("error")
@@ -160,9 +169,14 @@ class EnvironmentBuildError(LeanWarpError):
             + explanation,
             # The build's own code, such as `build_interrupted`, for callers to branch on.
             code=error["code"] if isinstance(error.get("code"), str) else None,
-            retryable=error.get("action") == "retry",
+            retryable=error.get("action") == "retry" and error.get("code") not in _MONEY_STOPS,
         )
         self.environment = environment
+        # A build draws on the account alone: the shared limit stops it, never a
+        # workspace's (see `budget.money_stop`).
+        self.details: dict[str, Any] = (
+            {"scope": "account"} if self.code == "budget_exceeded" else {}
+        )
 
 
 class UsageError(LeanWarpError, ValueError):

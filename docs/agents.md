@@ -26,6 +26,11 @@ included. Use `--agent NAME` to set up one anyway, or `--no-mcp` to install only
 the skills. It never replaces your own skill file or an existing `leanwarp` MCP
 entry; a skill file it leaves is listed under `skill_files_left`.
 
+If your agent is not one of these, install the skill the way that agent usually
+installs skills: save `leanwarp skill` as its `SKILL.md` and
+`leanwarp skill --reference` as `references/usage.md` beside it. An agent that
+has read the skill can do this itself.
+
 `leanwarp setup --remove` undoes what setup added, and only what is still exactly
 as setup wrote it; anything you have changed since stays and is reported. Add
 `--agent NAME` to remove one agent's.
@@ -153,10 +158,14 @@ so an agent batches files or proofs with `check_files` or `verify_batch`. Result
 errors first and `omitted` counting what was left out; `detail: "full"` returns
 everything.
 
-### Spending caps
+### Spending limits
 
-If you give the agent a budget for the workspace, it passes it to `connect` as
-`max_spend_microusd` ($1 is 1,000,000), on the first connect. Reconnecting without
-that argument keeps the existing cap; a different cap, or a cap for a workspace
-created without one, is refused. You can change a cap in the
-dashboard.
+Every key, workspace and build of your account shares one LeanWarp spending
+limit, which you set in the dashboard (or choose Unlimited). An agent reads what
+new work can spend with the `budget` tool before long or parallel work. If you
+give the agent a stricter limit for its workspace, it passes it to `connect` as
+`max_spend_microusd` ($1 is 1,000,000), on the first connect: only you change it
+then, in the dashboard. An agent can set an optional task total for a workspace
+with `set_budget`. It reserves no credit. When a limit stops work, the
+agent keeps finished results, says which limit stopped it and asks whoever
+controls that limit; it never switches keys or folders to continue.

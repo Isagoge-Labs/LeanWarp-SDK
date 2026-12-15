@@ -6,15 +6,19 @@ identity (the service's name for its image, toolchain, libraries and policy) and
 the same options. It never stands for anything more: ``verify`` never reads it, and
 a draft result is never recorded.
 
+For a base with readers the key also names the exact sources read by the file
+and its imports. A read is of bytes or an absence, never of the read file's
+imports. An incomplete map means no keys.
 What a check reads besides those files is not in a key, so a file is never recorded
 when it, or a project file it imports, could read one while it is checked: when its
 text names a way to (``include_str``, file paths, file and process IO, ``unsafe``) or
 to run its own code with IO then (``#eval`` and its kin, ``initialize``, its own
 elaborators, macros, tactics or simprocs). Any mention counts, in a comment too. Pure
 code evaluated while checking (``#guard``, ``native_decide``) reads only what its
-key holds. A library's
-macro or command that reads project files, written in none of these words, still
-goes unseen.
+key holds. An imported library command can read other project files without
+any of these words in the project. For a Lake project, a closure the build
+did not observe unchanged therefore requires an identical synchronized tree,
+even if the build recorded no readers.
 
 The record is shared by every command in the folder, including other agents' at the
 same moment: each write takes its own lock, reads the record again, merges into it
@@ -33,12 +37,14 @@ import weakref
 from collections.abc import Callable, Collection, Mapping
 from contextlib import suppress
 from pathlib import Path
+from time import monotonic
 from typing import Any
 from uuid import uuid4
 
 from .sources import read_header
 
-# Raise it whenever a key's parts or an entry's shape change.
+# Reader keys append their inputs even for an empty set, so an old import-only
+# key cannot match one. Other keys and the entry format stay unchanged.
 FORMAT = 1
 CACHE_NAME = "check-cache.json"
 LOCK_NAME = "check-cache.lock"
@@ -47,6 +53,8 @@ MAX_ENTRIES = 16_384
 MAX_CACHE_BYTES = 64 * 1024 * 1024
 # A row with more diagnostics than this is checked again rather than recorded.
 MAX_ROW_BYTES = 64 * 1024
+# Between completed batches on a long run, keep progress across hard stops.
+CHECKPOINT_SECONDS = 30
 # What in a source could read a file other than its imports while it is checked,
 # or run the source's own code with IO then, which could: read anywhere in the text,
 # strings and comments included, so that none can hide one.
@@ -62,12 +70,45 @@ READS_FILES = re.compile(
 )
 
 
+def build_reads(project: Mapping[str, Any], reads: Any) -> dict[str, list[str]] | None:
+    """The complete observations for this base, or None if it cannot be keyed.
+
+    If a read could not be attributed, the build keeps no modules and may still
+    report zero readers. Exclusions can also mean a module loaded project code.
+    """
+    readers, built = project.get("readers"), project.get("built")
+    excluded = project.get("excluded", 0 if built == project.get("modules") else None)
+    if not (
+        type(readers) is int
+        and type(built) is int
+        and built > 0
+        and type(excluded) is int
+        and excluded == 0
+    ):
+        return None
+    if readers == 0 and reads is None:
+        return {}
+    if not isinstance(reads, dict) or len(reads) != readers:
+        return None
+    if not all(
+        isinstance(paths, list)
+        and all(isinstance(path, str) and path.endswith(".lean") for path in paths)
+        for paths in reads.values()
+    ):
+        return None
+    return reads
+
+
 def file_keys(
     identity: str,
     options: Mapping[str, Any],
     files: Collection[str],
     tree: Mapping[str, str],
     read: Callable[[str], bytes | None],
+    *,
+    reads: Mapping[str, list[str]] | None = None,
+    base: Mapping[str, str] | None = None,
+    built: frozenset[str] | None = None,
 ) -> dict[str, str]:
     """Each of ``files`` that can be keyed, with its key.
 
@@ -76,7 +117,8 @@ def file_keys(
     has that digest, its header names every import plainly and no word of it could
     read other files (`READS_FILES`): a file whose closure holds one not so read has
     no key. An import no file of the tree can be is the toolchain's or a library's,
-    which the identity names."""
+    which the identity names. Plain folders pass ``reads=None``. Lake projects
+    pass at least an empty map, even without a base."""
     by_suffix: dict[str, list[str]] = {}
     for path in tree:
         if path.endswith(".lean"):
@@ -111,6 +153,15 @@ def file_keys(
             )
         return imports[path]
 
+    # A missing X.lean can become a directory via X.lean/Y.lean. Never
+    # confuse that with the absence the build observed.
+    directories: set[str] = set()
+    if reads:
+        for source in tree:
+            while ".lean/" in source:
+                source = source.rpartition("/")[0]
+                directories.add(source)
+    revision: str | None = None
     keys: dict[str, str] = {}
     for path in files:
         closure, pending, known = {path}, [path], True
@@ -123,6 +174,32 @@ def file_keys(
                 closure.update(below)
         if known:
             named = [FORMAT, identity, dict(options), path, sorted((p, tree[p]) for p in closure)]
+            # Even a base with zero readers can acquire one through a package
+            # command after an edit. Only plain files have no Lake packages.
+            if reads is not None:
+                observed = {target for p in closure for target in reads.get(p, ())}
+                named.append(
+                    sorted(
+                        (p, tree.get(p, "directory" if p in directories else None))
+                        for p in observed
+                    )
+                )
+                # The base didn't observe a recompiled module. A change in its
+                # closure or an input can change what it reads next. Confine
+                # *that* pass to an identical tree until its base inputs return.
+                if (
+                    base is None
+                    or built is None
+                    or not closure <= built
+                    or any(
+                        tree.get(p) != base.get(p) or p in directories for p in closure | observed
+                    )
+                ):
+                    if revision is None:
+                        revision = hashlib.sha256(
+                            json.dumps(tree, sort_keys=True).encode()
+                        ).hexdigest()
+                    named.append(revision)
             keys[path] = hashlib.sha256(json.dumps(named, sort_keys=True).encode()).hexdigest()
     return keys
 
@@ -144,6 +221,8 @@ class CheckCache:
     ``.leanwarp`` made again there, is never read or written."""
 
     def __init__(self, directory: Path) -> None:
+        self._pending: dict[str, dict[str, Any]] = {}
+        self._checkpoint: float | None = None
         try:
             self._directory: int | None = os.open(
                 directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -157,7 +236,11 @@ class CheckCache:
         return self
 
     def __exit__(self, *_: object) -> None:
-        self.close()
+        try:
+            if self._pending:
+                self.record(self._pending)
+        finally:
+            self.close()
 
     def close(self) -> None:
         """Let the directory go: the record then reads as empty and takes no rows."""
@@ -190,6 +273,7 @@ class CheckCache:
             for key, row in entries.items()
             if isinstance(row, dict)
             and row.get("status") == "ok"
+            and "unchecked_packages" not in row
             and isinstance(row.get("file"), str)
             and isinstance(row.get("operation_id"), str)
             and _printable(row)
@@ -208,14 +292,22 @@ class CheckCache:
     def record_passes(
         self, keys: Mapping[str, str], entries: list[dict[str, Any]], operation_id: str
     ) -> None:
-        """Record the keyed files of an accepted strict batch that passed."""
-        self.record(
+        """Save the first passes immediately. Merge quick batches in one
+        write on exit, checkpointing long checks at batch boundaries."""
+        self._pending.update(
             {
                 keys[entry["file"]]: {**entry, "operation_id": operation_id}
                 for entry in entries
-                if entry["status"] == "ok" and entry["file"] in keys
+                if entry["status"] == "ok"
+                and "unchecked_packages" not in entry
+                and entry["file"] in keys
             }
         )
+
+        if self._pending and (self._checkpoint is None or monotonic() >= self._checkpoint):
+            self.record(self._pending)
+            self._pending.clear()
+            self._checkpoint = monotonic() + CHECKPOINT_SECONDS
 
     def record(self, rows: Mapping[str, dict[str, Any]]) -> None:
         """Add ``rows`` by key, beside what other commands recorded meanwhile. A record
@@ -231,7 +323,13 @@ class CheckCache:
         if directory is None:
             return
         with suppress(OSError):
-            fd = os.open(LOCK_NAME, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600, dir_fd=directory)
+            flags = os.O_RDWR | os.O_NOFOLLOW
+            try:
+                fd = os.open(LOCK_NAME, flags | os.O_CREAT, 0o600, dir_fd=directory)
+            except FileNotFoundError:
+                # On macOS a concurrent first creation can return ENOENT to the
+                # other writer. Open the winning writer's lock if it exists.
+                fd = os.open(LOCK_NAME, flags, dir_fd=directory)
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX)
                 entries = self._read(directory)

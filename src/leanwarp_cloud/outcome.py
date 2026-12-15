@@ -1,8 +1,12 @@
 """Separate transport completion from Lean's mathematical result.
 
 Every verification result (a check, each batch entry, a fixed-target verification)
-has one status. Verdicts: ``ok``, ``error`` (Lean's errors) and ``rejected``
-(refused; ``failure.kind`` says why). No verdict: ``timeout``,
+has one status. Verdicts: ``ok``, ``error`` (Lean's errors), ``rejected``
+(refused, with the reason in ``failure.kind``) and ``unchecked_packages``.
+On Lean 4.32 and later, strict checks can independently check imports your
+environment built. On earlier versions, or without confirmed coverage, an
+otherwise accepted file that imports from them gets ``unchecked_packages``,
+which names the affected packages. Only ``ok`` passes. No verdict: ``timeout``,
 ``infrastructure_failure`` and ``not_checked``; the proof was neither accepted
 nor refuted, so retry it when ``failure.retryable`` is true rather than repair
 it. One is the source's: ``incomplete_reading``, where Lean stopped reading the
@@ -19,7 +23,10 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass
+from operator import itemgetter
 from typing import Any
+
+from .budget import money_stop
 
 # How far a suggestion's recheck reached: the whole file is proved (strict), or
 # its declaration is, while others still have holes (declaration).
@@ -35,6 +42,7 @@ _BATCHES = frozenset({"check_files", "verify_batch"})
 BATCH_COUNTERS: Mapping[str, frozenset[str]] = {
     "passed": frozenset({"ok"}),
     "failed": frozenset({"error", "rejected"}),
+    "unchecked_packages": frozenset({"unchecked_packages"}),
     "timed_out": frozenset({"timeout"}),
     "infrastructure_failures": frozenset({"infrastructure_failure"}),
     "not_checked": frozenset({"not_checked"}),
@@ -46,7 +54,7 @@ _INSPECTED = frozenset({"available", "proof_state", "metadata_only"})
 # The statuses each source tool documents as its answer. Anything else, a
 # missing status included, is no answer at all.
 _ANSWERS: dict[str, frozenset[str]] = {
-    "check": frozenset({"ok", "error", "rejected"}),
+    "check": frozenset({"ok", "error", "rejected", "unchecked_packages"}),
     "verify_target": frozenset({"ok", "error", "rejected"}),
     "inspect": frozenset({"available", "proof_state", "metadata_only", "unavailable", "error"}),
     "suggest": frozenset({"closed", "not_closed", "error"}),
@@ -102,14 +110,26 @@ class Judgement:
         return 1 if self.decided else 4
 
 
-# What an operation fails with when the workspace's spending cap or the account's
-# credit stops it. A batch keeps the entries it finished, the rest `not_checked`;
-# another attempt is refused too until the cap or the credit changes.
+# The service's limit on the time a check_files file's own Lean work may take. A
+# single check always has 60 seconds.
+MAX_FILE_TIMEOUT_SECONDS = 300
+# Where a single check that used all its time can have longer.
+_CHECK_TIMEOUT_HINT = (
+    "the file used all 60 seconds of Lean's work a single check has: check it with "
+    f"`leanwarp check-files FILE --file-timeout {MAX_FILE_TIMEOUT_SECONDS}` (adding "
+    "`--draft` for a draft check)"
+)
+
+
+# What an operation fails with when a spending limit (the account's shared one or the
+# workspace's, as its `error_scope` says) or the account's credit stops it. A batch
+# keeps the entries it finished, the rest `not_checked`; another attempt is refused too
+# until the limit or the credit changes.
 FINANCIAL_STOP_CODES = frozenset({"leanwarp_budget_exceeded", "leanwarp_insufficient_credit"})
 
 
 def financially_stopped(operation: Mapping[str, Any]) -> bool:
-    """Whether the workspace's spending cap or the account's credit failed ``operation``."""
+    """Whether a spending limit or the account's credit failed ``operation``."""
     return (
         operation.get("state") == "failed" and operation.get("error_code") in FINANCIAL_STOP_CODES
     )
@@ -117,6 +137,65 @@ def financially_stopped(operation: Mapping[str, Any]) -> bool:
 
 RUNNING = Judgement(success=None, decided=None)
 UNDECIDED = Judgement(success=False, decided=False)
+
+
+# Why the service started an operation again (`execution.restarted.reason`), in words.
+_RESTART_REASONS = {
+    "release": "a LeanWarp update moved it",
+    "worker_lost": "its worker stopped responding",
+}
+
+
+def startup_in_queue(operation: Mapping[str, Any]) -> bool:
+    """A worker started by connect has no creation or readiness wait during dispatch."""
+    execution, timing = operation.get("execution"), operation.get("timing")
+    return (
+        isinstance(execution, Mapping)
+        and execution.get("worker") == "started"
+        and isinstance(timing, Mapping)
+        and timing.get("queued_ms") is not None
+        and timing.get("create_ms") is None
+        and timing.get("ready_ms") is None
+    )
+
+
+def progress(operation: Mapping[str, Any]) -> dict[str, Any]:
+    """How far LeanWarp says ``operation`` has run, where it says so, while it runs or
+    once it ended: ``restarts``, why each restart came, in order, and ``elapsed_ms``,
+    the execution time it has used across every worker. Neither from a service that
+    does not give them."""
+    execution = operation.get("execution")
+    if not isinstance(execution, Mapping):
+        return {}
+    restarts, elapsed = execution.get("restarts"), execution.get("elapsed_ms")
+    named = isinstance(restarts, list) and all(isinstance(reason, str) for reason in restarts)
+    return {
+        **({"restarts": list(restarts)} if named and restarts else {}),
+        **({"elapsed_ms": elapsed} if type(elapsed) is int and elapsed >= 0 else {}),
+    }
+
+
+def progress_words(progress: Mapping[str, Any]) -> str:
+    """``progress`` (see `progress`) as words after a comma; nothing without any."""
+    words = ""
+    restarts = progress.get("restarts") or []
+    if restarts:
+        times = {1: "once", 2: "twice"}.get(len(restarts), f"{len(restarts)} times")
+        why: list[str] = []
+        for reason in restarts:
+            said = _RESTART_REASONS.get(reason)
+            if said is not None and (not why or why[-1] != said):
+                why.append(said)
+        words += f", started again {times}" + (f" ({', then '.join(why)})" if why else "")
+    elapsed = progress.get("elapsed_ms")
+    if elapsed is not None:
+        words += f", {round(elapsed / 1000):,} s of its time limit used"
+    return words
+
+
+def retryable_failure(failure: object) -> bool:
+    """Whether a result's or entry's ``failure`` says running it again can succeed."""
+    return isinstance(failure, dict) and failure.get("retryable") is True
 
 
 def accepted_receipt(receipt: object) -> bool:
@@ -160,21 +239,34 @@ def judge_result(kind: object, result: object) -> Judgement:
     return Judgement(success=_succeeded(kind, result), decided=True)
 
 
+def batch_status(counts: Mapping[str, int], *, entries: int) -> str:
+    """The status of a batch of ``entries`` with these counters: ``ok`` when every
+    entry passed, ``failed`` when Lean or the checker refused one, ``incomplete``
+    when one has no verdict, and otherwise ``unchecked_packages``: every entry was
+    accepted, some over packages that were not independently checked."""
+    if counts["passed"] == entries:
+        return "ok"
+    if counts["failed"]:
+        return "failed"
+    if counts["passed"] + counts["unchecked_packages"] == entries:
+        return "unchecked_packages"
+    return "incomplete"
+
+
 def judge_batch(result: Mapping[str, Any], *, entries: int) -> Judgement:
     """The judgement of a batch of ``entries`` from its status and counters.
 
     Decided only when the counters are non-negative integers that add up to
-    the batch and its status follows from them.
+    the batch and its status follows from them (`batch_status`).
     """
     raw = [result.get(name) for name in BATCH_COUNTERS]
     counts = [count for count in raw if type(count) is int and count >= 0]
     if len(counts) != len(raw) or sum(counts) != entries:
         return UNDECIDED
-    if result.get("status") == "ok" and result["passed"] == entries:
-        return Judgement(success=True, decided=True)
-    if result.get("status") == "failed" and result["failed"] > 0:
-        return Judgement(success=False, decided=True)
-    return UNDECIDED
+    status = result.get("status")
+    if status != batch_status(result, entries=entries) or status == "incomplete":
+        return UNDECIDED
+    return Judgement(success=status == "ok", decided=True)
 
 
 def _judge_entries(result: dict[str, Any]) -> Judgement:
@@ -217,6 +309,8 @@ def _well_formed(kind: str, status: str, result: dict[str, Any]) -> bool:
         return accepted_receipt(result.get("receipt"))
     if status == "rejected" and not _named_failure(result):
         return False
+    if status == "unchecked_packages" and not _named_packages(result):
+        return False
     return isinstance(result.get("diagnostics"), list)
 
 
@@ -230,6 +324,11 @@ def _out_of_time_before_any_target(status: str, result: dict[str, Any]) -> bool:
         and not result.get("targets_omitted")
         and (result.get("timed_out") == "file" or result.get("operation_timed_out") is True)
     )
+
+
+def _named_packages(result: dict[str, Any]) -> bool:
+    unchecked = result.get("unchecked_packages")
+    return isinstance(unchecked, dict) and isinstance(unchecked.get("packages"), list)
 
 
 def _named_failure(result: dict[str, Any]) -> bool:
@@ -317,6 +416,20 @@ class OperationOutcome:
         result = envelope.get("result")
         return result if isinstance(result, dict) else None
 
+    def in_source_order(self) -> dict[str, Any]:
+        """Order displayed declarations before truncation, keeping the receipt intact."""
+        if self.operation.get("kind") != "extract_decls":
+            return self.operation
+        result = self.result
+        if result is None or not isinstance(rows := result.get("declarations"), list):
+            return self.operation
+        try:
+            ordered = sorted(rows, key=itemgetter(*_RANGE_KEYS))
+        except (KeyError, TypeError):
+            ordered = sorted(rows, key=_partial_range)
+        listing = {**result, "declarations": ordered}
+        return {**self.operation, "result": {**self.operation["result"], "result": listing}}
+
     @property
     def judgement(self) -> Judgement:
         """What the operation established; see `judge_result`."""
@@ -342,11 +455,98 @@ class OperationOutcome:
         return self.judgement.success is True
 
 
+def simplification_note(operation: Mapping[str, Any]) -> str | None:
+    """Explain the target count in summaries without changing the operation."""
+    if operation.get("kind") != "simplify_proofs" or operation.get("success") is not True:
+        return None
+    envelope = operation.get("result")
+    result = envelope.get("result") if isinstance(envelope, dict) else None
+    if not isinstance(result, dict) or result.get("status") != "unchanged":
+        return None
+    if result.get("operation_timed_out"):
+        return "the time limit ended the search. The file is unchanged."
+    if result.get("skipped"):
+        return "some targets were skipped. The file is unchanged."
+    return "no shorter proof found. The file is unchanged."
+
+
+_RANGE_KEYS = ("start_line", "start_column", "end_line", "end_column")
+
+
+def _partial_range(row: Any) -> tuple[float, ...]:
+    """Start position, then end position. Missing coordinates come last."""
+    if not isinstance(row, dict):
+        return (float("inf"),)
+    return tuple(
+        value if type(value := row.get(key)) is int else float("inf") for key in _RANGE_KEYS
+    )
+
+
 def reported(operation: dict[str, Any]) -> dict[str, Any]:
     """Lead an operation with whether it passed and whether it was decided.
 
     ``success`` and ``decided`` are true, false, or null while running. A failure
     that was decided is a wrong proof; one that was not is ours to retry.
     """
-    judgement = OperationOutcome(operation).judgement
-    return {"success": judgement.success, "decided": judgement.decided, **operation}
+    outcome = OperationOutcome(operation)
+    judgement = outcome.judgement
+    shown = {
+        "success": judgement.success,
+        "decided": judgement.decided,
+        **outcome.in_source_order(),
+    }
+    if financially_stopped(operation):
+        shown["money_stop"] = money_stop(operation["error_code"], operation.get("error_scope"))
+        if operation.get("kind") in _BATCHES:
+            shown["stopped"] = _stopped_batch(outcome)
+    result = outcome.result or {}
+    if (
+        operation.get("kind") == "check"
+        and result.get("status") == "timeout"
+        and not retryable_failure(result.get("failure"))
+    ):
+        # The proof's own time: `check` cannot raise it, as `check --all` says too.
+        shown["hint"] = _CHECK_TIMEOUT_HINT
+    return shown
+
+
+def _stopped_batch(outcome: OperationOutcome) -> str:
+    """Which entries of a batch a spending limit or the credit stopped finished, and which
+    were not checked, in words."""
+    cause, once = _STOPPED_BY[
+        "credit"
+        if outcome.operation.get("error_code") == "leanwarp_insufficient_credit"
+        else "account"
+        if outcome.operation.get("error_scope") == "account"
+        else "workspace"
+    ]
+    entries = (outcome.result or {}).get("results")
+    rows = (
+        [entry for entry in entries if isinstance(entry, dict)] if isinstance(entries, list) else []
+    )
+    key = "file" if outcome.operation.get("kind") == "check_files" else "custom_id"
+    finished = [str(row.get(key)) for row in rows if row.get("status") != "not_checked"]
+    unchecked = [str(row.get(key)) for row in rows if row.get("status") == "not_checked"]
+    if not finished:
+        return (
+            f"{cause} stopped this batch before any entry finished, so none was checked: "
+            f"run it again once {once}"
+        )
+    return (
+        f"{cause} stopped this batch. Finished: {len(finished)} ({named(finished)}). "
+        f"Not checked: {len(unchecked)} ({named(unchecked)}); run those again once {once}"
+    )
+
+
+# What stopped a batch, and what lets its unchecked entries run again.
+_STOPPED_BY = {
+    "account": ("the account's shared spending limit", "the account owner raises it"),
+    "workspace": ("the workspace's spending limit", "it is raised"),
+    "credit": ("the account's credit", "credit is added"),
+}
+
+
+def named(names: list[str]) -> str:
+    """Up to ten names, and how many more."""
+    shown = ", ".join(names[:10]) or "none"
+    return shown + (f" and {len(names) - 10} more" if len(names) > 10 else "")

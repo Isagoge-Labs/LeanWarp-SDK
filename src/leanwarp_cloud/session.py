@@ -14,6 +14,7 @@ import stat
 import tempfile
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import replace
@@ -22,7 +23,9 @@ from typing import Any
 from uuid import UUID, uuid4
 
 from .amounts import validate_spending_cap
-from .check_cache import CheckCache, file_keys
+from .budget import money_stop, room_note, stop_now, summarized, usd
+from .check_cache import CheckCache, build_reads, file_keys
+from .check_run import cut_off, requeued
 from .client import (
     DEFAULT_CONNECT_TIMEOUT_SECONDS,
     MAX_BATCH_FILES,
@@ -66,11 +69,18 @@ from .errors import (
 )
 from .outcome import (
     BATCH_COUNTERS,
+    MAX_FILE_TIMEOUT_SECONDS,
     OperationOutcome,
+    batch_status,
     financially_stopped,
     judge_batch,
+    named,
+    progress_words,
     reported,
+    retryable_failure,
+    startup_in_queue,
 )
+from .outcome import progress as execution_progress
 from .project import listed_toolchains, newest_toolchain, project_lean_options
 from .resources import published_worker_resources
 from .sources import (
@@ -102,6 +112,15 @@ MAX_INLINE_WAIT_SECONDS = 40
 # Longer than a healthy request, and short enough to report a stuck one.
 _LOCK_WAIT_SECONDS = 10.0
 _LOCK_POLL_SECONDS = 0.05
+# What the lock file holds while a connect holds the lock, and what a command refused
+# meanwhile is told.
+_BUILDING_MARK = b"connect\n"
+_BUILDING_MESSAGE = (
+    "`leanwarp connect` is connecting this project, uploading its files or building its "
+    "environment, which can take a while; let it finish. `leanwarp environments` shows "
+    "a build's progress"
+)
+_BUSY_MESSAGE = "another LeanWarp command is using this project; let it finish"
 # `disconnect` right after `stop` waits this long for the worker to finish stopping.
 _STOPPING_WAIT_SECONDS = 120.0
 _STOPPING_POLL_SECONDS = 2.0
@@ -113,10 +132,12 @@ MAX_OPERATION_LIMIT_SECONDS = 1800
 #: LeanWarp's re-check of a large file can finish. A check that ends sooner is no slower.
 STRICT_CHECK_SECONDS = MAX_OPERATION_LIMIT_SECONDS
 _CHECK_KINDS = frozenset({"check", "check_files", "verify_batch"})
-# The service's limit on the time a check_files file's own Lean work may take.
-MAX_FILE_TIMEOUT_SECONDS = 300
+# The service's own limit for each, when a request names none.
+_SERVICE_CHECK_SECONDS = {"check": 120, "check_files": 600, "verify_batch": 600}
 # Starting a worker and queueing come before the execution timeout starts.
 _BLOCK_GRACE_SECONDS = 300
+# How often `check --all` tells whoever watches how long a batch has been running.
+_RUNNING_NOTE_SECONDS = 300.0
 # How long connecting may spend asking for the worker to start.
 _EARLY_START_SECONDS = 5.0
 # How long tearing down waits for a cancelled operation to end.
@@ -172,11 +193,17 @@ class ProjectSession:
         # own thread: its journal is written there alone, never in a folder put at its
         # path since, whatever another command of this session holds.
         self._command = threading.local()
+        # The last environment's source directories, by its ID (`_source_roots`).
+        self._roots: tuple[str, tuple[str, ...]] | None = None
 
     @contextmanager
-    def _locked(self, folder: Pin | None = None) -> Iterator[dict[str, Any]]:
+    def _locked(
+        self, folder: Pin | None = None, *, building: bool = False
+    ) -> Iterator[dict[str, Any]]:
         """The journal, under the project's lock: read from and written to ``folder`` (by
-        default, the one at the project's path now) alone."""
+        default, the one at the project's path now) alone. ``building`` marks the lock
+        as a connect's, which may build for a long time: a command refused meanwhile
+        says so."""
         if os.name != "posix":
             raise SessionError("project sessions require macOS, Linux or WSL")
         import fcntl
@@ -212,11 +239,18 @@ class ProjectSession:
                 except BlockingIOError as error:
                     if time.monotonic() >= give_up:
                         raise SessionError(
-                            "another LeanWarp command is using this project; let it finish",
+                            _BUILDING_MESSAGE if _held_by_build(fd) else _BUSY_MESSAGE,
                             code="project_busy",
                             retryable=True,
                         ) from error
                     time.sleep(_LOCK_POLL_SECONDS)
+            # Only a hint for a command refused meanwhile. The file holds the mark or
+            # nothing: a connect that held the lock last may have left it.
+            with suppress(OSError):
+                if building:
+                    os.pwrite(fd, _BUILDING_MARK, 0)
+                elif os.fstat(fd).st_size:
+                    os.ftruncate(fd, 0)
             try:
                 held.check()
                 self._command.folder, installed = held, True
@@ -282,6 +316,7 @@ class ProjectSession:
             # A project over a base is a Lake project, whatever its lakefile is doing.
             lake=None if base is None else True,
             previous=scans.get(key) if scans is not None and confirm else None,
+            capture=getattr(self._command, "capture", None),
         )
         sources.refuse_problems()
         sources.refuse_oversize()
@@ -291,13 +326,16 @@ class ProjectSession:
         return sources
 
     @contextmanager
-    def _one_scan(self) -> Iterator[None]:
+    def _one_scan(self, *, strict: bool) -> Iterator[None]:
         """This thread's reads of the project, while it holds, reuse the last one."""
         self._command.scans = {}
+        self._command.capture = {} if strict else None
         try:
             yield
         finally:
+            self._command.capture = None
             self._command.scans = None
+            self._command.listing = None
 
     def _held(self, state: Mapping[str, Any]) -> list[str]:
         """Every file the workspace holds at the journal's revision: its base's files
@@ -318,6 +356,11 @@ class ProjectSession:
         """The connected base's file list, with the digest the journal names: saved
         here for later, unless not ``save``."""
         sha256 = state["base"]["sha256"]
+        # A batch rereads the mutable overlay. The base listing is immutable
+        # by digest for the whole check, even if another command reconnects.
+        cached: tuple[str, Listing] | None = getattr(self._command, "listing", None)
+        if cached is not None and cached[0] == sha256:
+            return cached[1]
         saved = _read_listing(self.listing, sha256)
         if saved is None:
             environment = str(state["environment"][0])
@@ -325,6 +368,8 @@ class ProjectSession:
             if save and self.directory.is_dir():
                 with suppress(OSError):
                     self._write(self.listing, saved.document)
+        if getattr(self._command, "scans", None) is not None:
+            self._command.listing = sha256, saved
         return saved
 
     def _connected_lakefile(self) -> bytes | None:
@@ -441,15 +486,19 @@ class ProjectSession:
         pending = state.get("pending")
         if pending is None:
             return None
-        if pending.get("method") != "reconcile_upload":
-            # A lost request may never have reached the server. Only explicit
-            # recovery may resend a write from a legacy subfolder session.
-            _refuse_subfolder(self.root)
+        self._refuse_subfolder_resend(pending)
         if pending.get("method") in {"submit", "run"} and state.get("workspace_id"):
             # Work never starts on inputs that changed since connecting; `recover`
             # resends it deliberately.
             self._environment(state)
         return pending, self._replay(state)
+
+    def _refuse_subfolder_resend(self, pending: Mapping[str, Any] | None) -> None:
+        """Refuse a legacy subfolder session with a saved write, before any request."""
+        if pending is not None and pending.get("method") != "reconcile_upload":
+            # A lost request may never have reached the server. Only explicit
+            # recovery may resend a write from a legacy subfolder session.
+            _refuse_subfolder(self.root)
 
     def _inputs(self, state: Mapping[str, Any] | None = None) -> ProjectInputs:
         """The project's environment inputs; plain files keep the toolchain, and the
@@ -605,9 +654,13 @@ class ProjectSession:
         differ; the result lists them. A file only the workspace has stays there and
         is listed under ``remote_only``.
 
-        A cap limits total workspace spending, including reserved credit. On an
-        existing connection, an omitted cap keeps its current limit; a supplied
-        cap must match. Change an existing cap in the account dashboard.
+        A cap is a protected limit on the new workspace's total spending, what its
+        worker holds included: only the account owner changes it, in the dashboard. Pass
+        one only for a limit the user gave; `set_budget` sets a task limit an agent may
+        change. On an existing connection an omitted cap keeps the current limit; a
+        supplied one must match a limit the owner set. The result's ``budget`` says what
+        new work can spend, and ``spending_note`` warns when that is less than the
+        worker's next hold.
 
         With ``ephemeral``, the new workspace is this project's alone to delete:
         ``stop(delete=True)`` then deletes it, as a CI job's last step should. It builds
@@ -655,9 +708,11 @@ class ProjectSession:
         )
         if retry and action == "reuse" and lake:
             raise UsageError("this connect builds nothing, so there is no build to retry")
-        # Every attempt of every request from here, reads included, is for this folder:
-        # the lock's account lookup too.
-        with self.cloud.attempts_checked(folder.check), self._locked(folder) as state:
+        with ExitStack() as held:
+            # Every attempt of every request from here, reads included, is for this
+            # folder: the lock's account lookup too. `_started` lets go of both.
+            held.enter_context(self.cloud.attempts_checked(folder.check))
+            state = held.enter_context(self._locked(folder, building=True))
             self._settle(state)
             if state.get("workspace_id") and ephemeral and not self._ephemeral_matches(state):
                 raise SessionError(
@@ -692,8 +747,8 @@ class ProjectSession:
                     )
                 self._environment(state)
                 workspace = self.cloud.workspace(self._workspace(state))
-                _check_cap(workspace, max_spend_microusd)
-                return self._start_early(state, workspace)
+                self._check_cap(workspace, max_spend_microusd)
+                return self._started(state, workspace, held)
             if workspace_id is None and max_spend_microusd is not None:
                 # Before any build: the environment is billed whether or not a worker runs.
                 _check_hold(self.cloud, max_spend_microusd, resource_profile, max_resource_profile)
@@ -770,7 +825,7 @@ class ProjectSession:
             note = {"note": _missing_note(state, missing)} if missing else {}
             if workspace_id is not None:
                 attached = self._attach(state, journal, workspace_id, max_spend_microusd)
-                return {**self._start_early(state, attached), **note}
+                return self._started(state, attached, held, **note)
             arguments: dict[str, Any] = {
                 "environment_id": environment["environment_id"],
                 "max_spend_microusd": max_spend_microusd,
@@ -784,8 +839,9 @@ class ProjectSession:
                 # Before the request, so that a lost response still leaves it deletable.
                 self._mark_ephemeral({"create": key})
             workspace = self._request(state, "create_workspace", arguments, idempotency_key=key)
-            workspace = self._start_early(state, workspace)
-            return {**workspace, "environment": _environment_report(environment), **note}
+            return self._started(
+                state, workspace, held, environment=_environment_report(environment), **note
+            )
 
     def _base_action(
         self, base: str | None, *, lake: bool, new_base: bool, build: bool, ephemeral: bool
@@ -839,6 +895,200 @@ class ProjectSession:
             return {**workspace, **started}
         return workspace
 
+    def _started(
+        self, state: Mapping[str, Any], workspace: dict[str, Any], held: ExitStack, **extra: Any
+    ) -> dict[str, Any]:
+        """A connect's result: ``workspace`` as its worker's early start leaves it, with
+        ``extra``, `budget` in words and `spending_note` when less is left than another
+        hold. The budget is read after the start, which it never delays, once ``held``
+        has let the project go, and is left out when one quick read cannot tell."""
+        started = self._start_early(state, workspace)
+        # The notes are optional: no other command waits for them.
+        held.close()
+        budget = self._quiet_budget(workspace.get("workspace_id"))
+        note = None if budget is None else room_note(budget)
+        capacity = self._quiet_capacity(workspace.get("workspace_id"))
+        return {
+            **started,
+            **extra,
+            **({} if budget is None else {"budget": budget["summary"]}),
+            **({} if note is None else {"spending_note": note}),
+            **({} if capacity is None else {"capacity_note": capacity}),
+        }
+
+    def spending_note(self) -> str | None:
+        """A warning when what work can still commit, under any limit or in credit, is
+        less than the connected worker's next hold; None otherwise, or when it cannot
+        be read. A worker that holds credit already keeps working until its next
+        increment does not fit."""
+        try:
+            # Read only, as `doctor` reads it: a note never holds up the command it precedes.
+            workspace_id = self._read().get("workspace_id")
+        except (LeanWarpError, OSError):
+            return None
+        budget = self._quiet_budget(workspace_id)
+        return None if budget is None else room_note(budget)
+
+    def capacity_note(self) -> str | None:
+        """A warning when the project's libraries leave the connected workspace's
+        worker less room than usual for several checks at once, so they may take
+        longer or be retried; None otherwise, or when one quick read cannot tell."""
+        try:
+            workspace_id = self._read().get("workspace_id")
+        except (LeanWarpError, OSError):
+            return None
+        return self._quiet_capacity(workspace_id)
+
+    def _quiet_capacity(self, workspace_id: object) -> str | None:
+        """The workspace's `capacity_note`, or None when it has none or one attempt
+        within `_QUICK_READ_SECONDS` cannot read it: a note never fails or holds up the
+        command it accompanies."""
+        if not isinstance(workspace_id, str) or not workspace_id:
+            return None
+        try:
+            note = self.cloud.workspace(
+                workspace_id,
+                capacity_note=True,
+                deadline=time.monotonic() + _QUICK_READ_SECONDS,
+                retry=False,
+            ).get("capacity_note")
+        except (LeanWarpError, OSError, AttributeError):
+            return None
+        return note if isinstance(note, str) and note else None
+
+    def budget(self, *, workspace_id: str | None = None) -> dict[str, Any]:
+        """What new work can commit now: under the account's shared limit, a workspace's
+        limit and prepaid credit, with who can change each limit, the least of them and
+        the worker's next hold when known. A snapshot; it reserves nothing.
+
+        ``workspace_id`` names any workspace of the account; otherwise this folder's
+        connected one is included, if any. It reads the project's journal only, so it
+        works outside a project and while a build is pending.
+        """
+        if workspace_id is None:
+            connected = self._read().get("workspace_id")
+            workspace_id = connected if isinstance(connected, str) and connected else None
+        return self._budget(workspace_id)
+
+    def set_budget(
+        self, limit_microusd: int | None, *, workspace_id: str | None = None
+    ) -> dict[str, Any]:
+        """Set, change or clear (None) a task limit on a workspace: this folder's
+        connected one, or the one ``workspace_id`` names. The limit is the workspace's
+        total, counting what it has charged already and what its worker holds. Only a
+        general key that can write and execute edits it, and only a limit an agent set:
+        one the account owner set (`--max-spend` or the dashboard) is refused with
+        ``limit_protected``, and so is the account's shared limit, which only the owner
+        changes in the dashboard."""
+        try:
+            validate_spending_cap(limit_microusd)
+        except ValueError as error:
+            raise UsageError(str(error)) from error
+        if workspace_id is None:
+            connected = self._read().get("workspace_id")
+            if not isinstance(connected, str) or not connected:
+                raise SessionError(
+                    "this folder is not connected to a workspace; run `leanwarp connect`, or "
+                    "name one with --workspace ID"
+                )
+            workspace_id = connected
+        current = self._budget(workspace_id)
+        if current["workspace"]["limit_microusd"] == limit_microusd:
+            return current
+        try:
+            answer = self.cloud.set_workspace_budget(
+                workspace_id,
+                expected_limit_microusd=current["workspace"]["limit_microusd"],
+                limit_microusd=limit_microusd,
+            )
+        except LeanWarpCloudError as error:
+            # A resend whose first attempt took effect is refused as stale: that limit
+            # is already the one asked for, as a new read shows.
+            if not (error.code == "limit_conflict" and error.resent):
+                raise
+            answer = self.cloud.budget(workspace_id)
+        if (answer.get("workspace") or {}).get("workspace_id") != workspace_id:
+            raise SessionError("LeanWarp returned a different workspace; try again")
+        result = summarized(answer)
+        if result["workspace"]["limit_microusd"] != limit_microusd:
+            raise SessionError(
+                "the workspace's limit changed meanwhile; run `leanwarp budget` and try again"
+            )
+        return result
+
+    def _budget(self, workspace_id: str | None, *, quick: bool = False) -> dict[str, Any]:
+        """The budget, with ``workspace_id``'s limit when one is named, summarized;
+        ``quick``: one attempt within `_QUICK_READ_SECONDS`, for a result that waits."""
+        answer = (
+            self.cloud.budget(
+                workspace_id, deadline=time.monotonic() + _QUICK_READ_SECONDS, retry=False
+            )
+            if quick
+            else self.cloud.budget(workspace_id)
+        )
+        workspace = answer.get("workspace")
+        if workspace_id is not None and (
+            not isinstance(workspace, dict) or workspace.get("workspace_id") != workspace_id
+        ):
+            raise SessionError("LeanWarp returned a different workspace; try again")
+        return summarized(answer)
+
+    def priced(
+        self, stop: dict[str, Any] | None, workspace_id: object = None
+    ) -> dict[str, Any] | None:
+        """A money ``stop`` (`budget.money_stop`) with what its limit has available now
+        and what starting the workspace's worker needs, from one budget read of
+        ``workspace_id`` or the connected workspace; as it is when that cannot be read
+        at once."""
+        if stop is None:
+            return None
+        if not isinstance(workspace_id, str) or not workspace_id:
+            try:
+                workspace_id = self._read().get("workspace_id")
+            except (LeanWarpError, OSError):
+                workspace_id = None
+        try:
+            budget = self._budget(
+                workspace_id if isinstance(workspace_id, str) and workspace_id else None,
+                quick=True,
+            )
+            return stop_now(stop, budget)
+        except (LeanWarpError, OSError, KeyError, TypeError, ValueError):
+            return stop
+
+    def _quiet_budget(self, workspace_id: object) -> dict[str, Any] | None:
+        """`budget` for a note, or None when one quick read cannot tell: a note never
+        fails or holds up the command it accompanies."""
+        if not isinstance(workspace_id, str) or not workspace_id:
+            return None
+        try:
+            return self._budget(workspace_id, quick=True)
+        except (LeanWarpError, OSError, KeyError, TypeError, ValueError):
+            return None
+
+    def _check_cap(self, workspace: Mapping[str, Any], max_spend_microusd: int | None) -> None:
+        """Refuse a `--max-spend` on a workspace that exists unless the account owner's
+        protected limit there already is that amount: a key never sets or changes one.
+        The budget is read only when the workspace's record matches, and its one answer
+        decides both the amount and who set it."""
+        if max_spend_microusd is None:
+            return
+        different = SessionError(
+            "this project's workspace has a different spending cap; ask the account "
+            "owner to change it in the dashboard, or omit the cap to keep it"
+        )
+        if workspace.get("max_spend_microusd") != max_spend_microusd:
+            raise different
+        limit = self._budget(str(workspace["workspace_id"]))["workspace"]
+        if limit["limit_microusd"] != max_spend_microusd:
+            raise different
+        if limit.get("editable_by") != "owner":
+            raise SessionError(
+                "this workspace's limit was set by an agent (`leanwarp budget set`), so "
+                "--max-spend cannot protect it; omit --max-spend to keep it, or ask the "
+                "account owner to set it in the dashboard"
+            )
+
     def _workspace_environment(
         self, workspace_id: str, max_spend_microusd: int | None
     ) -> dict[str, Any] | None:
@@ -847,7 +1097,7 @@ class ProjectSession:
         workspace = self.cloud.workspace(workspace_id)
         if workspace.get("workspace_id") != workspace_id:
             raise SessionError("LeanWarp returned a different workspace; try again")
-        _check_cap(workspace, max_spend_microusd)
+        self._check_cap(workspace, max_spend_microusd)
         environment_id = workspace.get("environment_id")
         if not isinstance(environment_id, str):
             # Made before project environments: attaching refuses it.
@@ -875,7 +1125,7 @@ class ProjectSession:
         workspace = self.cloud.workspace(workspace_id)
         if workspace.get("workspace_id") != workspace_id:
             raise SessionError("LeanWarp returned a different workspace; try again")
-        _check_cap(workspace, max_spend_microusd)
+        self._check_cap(workspace, max_spend_microusd)
         if workspace.get("environment_id") != journal[0]:
             raise SessionError(
                 f"workspace {workspace_id} runs another environment than this project's; "
@@ -892,7 +1142,12 @@ class ProjectSession:
     ) -> tuple[int, dict[str, str | None]]:
         """The workspace's committed revision and each file's SHA-256: over a base, only
         its changes, with None for a file it deleted."""
-        remote = self.cloud.workspace_files(workspace_id)
+        return self._parse_manifest(state, workspace_id, self.cloud.workspace_files(workspace_id))
+
+    @staticmethod
+    def _parse_manifest(
+        state: Mapping[str, Any], workspace_id: str, remote: Mapping[str, Any]
+    ) -> tuple[int, dict[str, str | None]]:
         files = remote.get("files")
         base = _base(state)
         if (
@@ -1038,7 +1293,6 @@ class ProjectSession:
         report: dict[str, Any] = {
             "toolchains": listed_toolchains(versions),
             **published_worker_resources(resources),
-            "base_url": self.cloud.base_url,
             "connected": bool(state.get("workspace_id")),
             "recovery_required": state.get("pending") is not None,
         }
@@ -1073,6 +1327,18 @@ class ProjectSession:
         owner = self.cloud.owner_id()
         if not isinstance(owner, str) or not owner or owner != state.get("owner_id", owner):
             raise SessionError("this project belongs to another account; restore its credentials")
+        try:
+            self.cloud.workspace(state["workspace_id"])
+        except LeanWarpCloudError as error:
+            if not _absent(error):
+                raise
+            return {
+                **report,
+                "connected": False,
+                "workspace_gone": True,
+                "compatible": False,
+                "message": str(_gone(state["workspace_id"])),
+            }
         try:
             changed = self._changed_environment(state, inputs)
         except ProjectError as error:
@@ -1164,11 +1430,19 @@ class ProjectSession:
         if retention is not None and retention not in RETENTIONS:
             raise UsageError('retention must be "standard" or "short"')
         _check_timeout(timeout_seconds)
-        timeout_seconds = execution_timeout(kind, payload, timeout_seconds)
+        asked, timeout_seconds = timeout_seconds, execution_timeout(kind, payload, timeout_seconds)
         named = payload.get("files") if kind == "check_files" else [payload.get("file")]
-        for file in named if isinstance(named, list | tuple) else ():
-            if isinstance(file, str) and (problem := module_path_problem(file)) is not None:
-                raise ProjectError(problem)
+        unnamed = [
+            file
+            for file in (named if isinstance(named, list | tuple) else ())
+            if isinstance(file, str) and module_path_problem(file) is not None
+        ]
+        if unnamed:
+            # Read only for a file no module path from the project's folder names.
+            directories = self._source_roots(self._read())
+            for file in unnamed:
+                if (problem := module_path_problem(file, directories)) is not None:
+                    raise ProjectError(problem)
         try:
             json.dumps(dict(payload), allow_nan=False)
         except ValueError as error:
@@ -1218,7 +1492,7 @@ class ProjectSession:
             body = json.loads(json.dumps(body, ensure_ascii=False, allow_nan=False))
             # Running the same command again after a lost response asks for the work
             # the resent request just started; submitting it too would pay twice.
-            if update is None and settled is not None and _same_submission(settled[0], body):
+            if update is None and settled is not None and _same_submission(settled[0], body, asked):
                 return settled[1]
             # A finished operation never runs again, so only an unfinished one is read.
             if (
@@ -1553,8 +1827,14 @@ class ProjectSession:
 
     def _status(self, state: dict[str, Any], operation_id: str | None = None) -> dict[str, Any]:
         workspace = self._workspace(state)
+        try:
+            read = self.cloud.workspace(workspace)
+        except LeanWarpCloudError as error:
+            if _absent(error):
+                raise _gone(workspace) from error
+            raise
         result = {
-            "workspace": self.cloud.workspace(workspace),
+            "workspace": read,
             "local_revision": state.get("revision"),
             "recovery_required": state.get("pending") is not None,
             **project_lean_options(self.root).public(),
@@ -1585,7 +1865,8 @@ class ProjectSession:
 
     def status(self, *, operation_id: str | None = None) -> dict[str, Any]:
         """The workspace and an operation: the latest, or the one named. A folder
-        never connected is told so, and left as it was."""
+        never connected is told so, and left as it was; one whose workspace LeanWarp no
+        longer has raises `SessionError` ``workspace_gone``, naming `disconnect`."""
         if not os.path.lexists(self.directory):
             self._workspace({})
         with self._locked() as state:
@@ -1636,8 +1917,25 @@ class ProjectSession:
                 raise
 
     def disconnect(self) -> dict[str, Any]:
-        """Forget a stopped connection so this project can connect to another environment."""
+        """Forget a stopped connection so this project can connect to another environment.
+
+        A connection whose workspace LeanWarp answers it no longer has is forgotten as
+        well, with ``workspace_gone``, and any request saved for it with it: nothing is
+        resent or asked to stop. Any other failure to read the workspace keeps the
+        connection.
+        """
         with self._locked() as state:
+            # As the resend below would: nothing is sent from a legacy subfolder.
+            self._refuse_subfolder_resend(state.get("pending"))
+            connected = state.get("workspace_id")
+            # Before any resend: one to a workspace LeanWarp no longer has can only fail,
+            # or be refused here first, as for a changed toolchain.
+            if (
+                isinstance(connected, str)
+                and connected
+                and self._read_or_forget(state, connected) is None
+            ):
+                return _disconnected_gone(connected)
             self._settle(state)
             workspace_id = self._workspace(state)
             if state.get("operation_id"):
@@ -1648,7 +1946,10 @@ class ProjectSession:
                         "`leanwarp cancel` first",
                         code="operation_running",
                     )
-            workspace = self.cloud.workspace(workspace_id)
+            # Read again: the resend may have just named it, as a lost creation's does.
+            workspace = self._read_or_forget(state, workspace_id)
+            if workspace is None:
+                return _disconnected_gone(workspace_id)
             give_up = time.monotonic() + _STOPPING_WAIT_SECONDS
             while workspace.get("state") == "stopping" and (left := give_up - time.monotonic()) > 0:
                 time.sleep(min(_STOPPING_POLL_SECONDS, left))
@@ -1674,6 +1975,17 @@ class ProjectSession:
                 )
             self._forget(state)
             return {"status": "disconnected", "workspace_id": workspace_id}
+
+    def _read_or_forget(self, state: dict[str, Any], workspace_id: str) -> dict[str, Any] | None:
+        """The connected workspace; None once LeanWarp answers it has no such workspace,
+        and this project has forgotten it: nothing runs or bills there any more."""
+        try:
+            return self.cloud.workspace(workspace_id)
+        except LeanWarpCloudError as error:
+            if not _absent(error):
+                raise
+        self._forget(state)
+        return None
 
     def _ephemeral_mark(self) -> dict[str, str] | None:
         """The ephemeral mark, or None if absent or not one this SDK wrote."""
@@ -1913,7 +2225,13 @@ class ProjectSession:
         with self._locked() as state:
             if not state.get("workspace_id") and state.get("pending") is not None:
                 return {"status": "no_worker", "recovery_required": True}
-            result = self.cloud.stop(self._workspace(state), generation=generation)
+            workspace_id = self._workspace(state)
+            try:
+                result = self.cloud.stop(workspace_id, generation=generation)
+            except LeanWarpCloudError as error:
+                if _absent(error):
+                    raise _gone(workspace_id) from error
+                raise
             if state.get("pending") is not None:
                 result = {**result, "recovery_required": True}
             return result
@@ -2040,32 +2358,52 @@ class ProjectSession:
         time. ``file_timeout`` bounds each file's own Lean work, in seconds (the
         operations' default, 60, when None); ``timeout_seconds`` bounds each
         operation (a strict one's default is `STRICT_CHECK_SECONDS`). The counts
-        (`passed`, `failed`, `timed_out`, `infrastructure_failures`,
-        `not_checked`) count every file once: a file
+        (`passed`, `failed`, `unchecked_packages`, `timed_out`,
+        `infrastructure_failures`, `not_checked`) count every file once: a file
         an operation did not report on, because it failed or was cancelled, is
         `not_checked`. A batch the workspace's spending cap or the account's
         credit stopped counts the rows it kept, and the batches stop there, with
-        ``stopped`` saying why. ``status`` is ``ok``, ``failed`` (a file was refused) or
-        ``incomplete``, and ``success`` and ``decided`` follow it as for one
-        ``check_files`` operation. Both are null if an operation outlived its
-        wait (see `block_seconds`); its files and the rest are then
-        ``not_checked``, and ``running`` names it. A file whose path is no module
-        LeanWarp can check is ``not_checked`` too, and ``cannot_check`` lists it.
-        If the project's configuration changes between batches, the rest are
-        ``not_checked`` and ``stopped`` says why.
+        ``stopped`` saying why. ``status`` is ``ok``, ``failed`` (a file was refused),
+        ``incomplete`` or ``unchecked_packages`` (every file checked, some
+        without confirmed independent package coverage). Independently checked
+        package imports count toward a normal pass. The worker can reuse checked
+        imports across edits. ``success`` and ``decided`` follow the batch status.
+        Both are null if an operation outlived its
+        wait (see `block_seconds`), or could no longer be read; its files and the
+        rest are then ``not_checked``, ``running`` names it, its entry in
+        ``operations`` has its state as last read (``unknown`` when no read
+        succeeded) and ``waited_seconds``, and ``stopped`` says so and what to
+        run. A file whose path is no module
+        LeanWarp can check has a local ``not_checked`` row with the path problem.
+        ``cannot_check`` lists those same files.
+        If a project file or its configuration changes between batches, the rest
+        are ``not_checked`` and ``stopped`` says why, and which files still wait to
+        be checked again alone.
 
-        A file that is ``timeout`` among a batch's other files, or whose own
+        Files a batch's time limit cut off go again, in batches of their own (see
+        `check_run.requeued`), until a batch decides them or one is cut off alone;
+        each counts once, by the last batch that decided it. A replacement row
+        keeps the operation ID, status and reason of each earlier attempt in
+        ``previous_attempts``. Before a retry, ``progress`` receives the counts with
+        ``retrying`` naming the files and reason. A file that is
+        ``timeout`` among a batch's other files, or whose own
         ``failure.retryable`` is true, is checked again on its own, once, after the
-        batches (not one a batch's time limit left ``not_checked``): its row is then
+        batches: its row is then
         that check's, with ``rechecked`` set, except that a ``timeout`` stands when
         the file had no verdict alone either. ``hint`` says
         how to give files that timed out longer.
-        ``progress``, when given, is told the counts so far after each operation.
+        ``progress``, when given, is told the counts so far after each operation,
+        including ``skipped`` (the files in ``cannot_check``), with ``startup_in_queue``
+        when it waited for connect to start its worker,
+        and every few minutes while one runs, with ``running``: its
+        ``operation_id``, ``state`` as last read, ``waited_seconds`` and, where the
+        service gives them, ``restarts`` and ``elapsed_ms`` (see `outcome.progress`).
 
-        A strict check reuses this folder's record (see `check_cache`) unless not
-        ``cache``: a file that passed before, with itself and every project file it
-        imports unchanged and the same check identity, is ``ok`` with ``cached``
-        set, and is not sent again. Either way it records its own passes. ``cached``
+        A strict check can reuse this folder's record (see `check_cache`) for
+        plain files and eligible bases (see `build_reads`). With ``cache`` enabled,
+        an eligible file that passed before, with itself, its imports and their
+        observed inputs unchanged under the same check identity, is ``ok`` with ``cached``
+        set, and is not sent again. Either way it records eligible passes. ``cached``
         counts the reused ones, within ``passed``, and then ``note`` says what such a
         result is worth: the record is a local speed-up, which anyone who can write
         the folder can change.
@@ -2086,41 +2424,80 @@ class ProjectSession:
         # The record's directory stays open for the run, and no longer. Each batch reads
         # the project again only where a file's status changed since the first read.
         with ExitStack() as closing:
-            closing.enter_context(self._one_scan())
+            closing.enter_context(self._one_scan(strict=strict))
             with self._locked() as state:
                 self._settle(state)
                 self._sync(state)
                 workspace, revision = self._workspace(state), state["revision"]
                 pinned = _pin(state)
                 held = self._held(state)
-                built = None if every_file else self._built_files(state)
+                identity, snapshot = (
+                    self._check_snapshot(state, workspace) if strict else (None, {})
+                )
+                project = snapshot.get("project")
+                if project is None:
+                    project = (
+                        self._project_build(state, optional=every_file)
+                        if strict or not every_file
+                        else {}
+                    )
+                built = self._built_files(state, project)
+                selected = None if every_file else built
                 # Every batch is of this folder, never a checkout put at its path since.
                 folder = self._command.folder
                 # Its record too: made while the lock holds this folder, and confirmed so.
                 record = closing.enter_context(CheckCache(self.directory))
                 folder.check()
                 files: list[str] = []
-                cannot_check: list[str] = []
+                skipped: list[dict[str, Any]] = []
                 outside: list[str] = []
+                # The build's source directories, read only for a file no module path
+                # from the project's folder names.
+                directories: tuple[str, ...] | None = None
                 for path in held:
-                    if built is not None and path not in built and not state["files"].get(path):
+                    if (
+                        selected is not None
+                        and path not in selected
+                        and not state["files"].get(path)
+                    ):
                         outside.append(path)
+                        continue
+                    if (problem := module_path_problem(path)) is not None:
+                        if directories is None:
+                            directories = self._source_roots(state)
+                        problem = module_path_problem(path, directories)
+                    if problem is not None:
+                        skipped.append(
+                            {
+                                "file": path,
+                                "status": "not_checked",
+                                "failure": {
+                                    "kind": "module_path",
+                                    "retryable": False,
+                                    "message": problem,
+                                },
+                                "diagnostics": [],
+                            }
+                        )
                     else:
-                        (files if module_path_problem(path) is None else cannot_check).append(path)
+                        files.append(path)
+                cannot_check = [row["file"] for row in skipped]
                 # A build that compiles no file of the project checks none, as `lake build`.
                 if not (files or cannot_check or outside):
                     raise UsageError("this project has no .lean files to check")
-                # A run without the cache still records its passes for the next.
-                identity = self._check_identity(workspace) if strict else None
-                keys = {} if identity is None else self._file_keys(state, identity, files)
+                keys = (
+                    {}
+                    if identity is None
+                    else self._file_keys(state, identity, files, snapshot, project, built)
+                )
+                self._command.capture = None
                 cached = record.answers(keys) if cache else {}
             pending = [path for path in files if path not in cached]
-            order = {path: number for number, path in enumerate(files)}
 
             def finish() -> None:
                 """The report's last touches, however it ends: its rows in the project's
                 order, and how to give files that timed out longer."""
-                report["results"].sort(key=lambda entry: order.get(entry["file"], len(order)))
+                report["results"].sort(key=lambda entry: entry["file"])
                 if not report["timed_out"]:
                     return
                 spent = file_timeout or 60
@@ -2138,11 +2515,25 @@ class ProjectSession:
                     f"--file-timeout {MAX_FILE_TIMEOUT_SECONDS}`"
                 )
 
-            def told() -> None:
-                """The counts so far, to whoever watches; it changes nothing here."""
+            def told(
+                running: Mapping[str, Any] | None = None,
+                *,
+                finished: Mapping[str, Any] | None = None,
+                retrying: Mapping[str, Any] | None = None,
+            ) -> None:
+                """The counts so far, and the batch still running if any, to whoever
+                watches; it changes nothing here."""
                 if progress is not None:
                     with suppress(Exception):
-                        progress({name: report[name] for name in ("files", *_COUNTS)})
+                        counts = {name: report[name] for name in ("files", *_COUNTS)}
+                        counts["skipped"] = len(cannot_check)
+                        if running is not None:
+                            counts["running"] = running
+                        if finished is not None and startup_in_queue(finished):
+                            counts["startup_in_queue"] = True
+                        if retrying is not None:
+                            counts["retrying"] = retrying
+                        progress(counts)
 
             total = len(files) + len(cannot_check)
             report: dict[str, Any] = {
@@ -2155,18 +2546,84 @@ class ProjectSession:
                 **dict.fromkeys(_COUNTS, 0),
                 "not_checked": len(cannot_check),
                 **({"cannot_check": cannot_check} if cannot_check else {}),
-                **({} if built is None else {"outside_build": len(outside)}),
+                **({} if selected is None else {"outside_build": len(outside)}),
                 "base_sha256": (_base(state) or {}).get("sha256"),
                 "cached": len(cached),
                 **({"note": _CACHED_NOTE} if cached else {}),
                 "operations": [],
-                "results": list(cached.values()),
+                "results": [*cached.values(), *skipped],
             }
             report["passed"] += len(cached)
 
-            def run(files: list[str]) -> dict[str, Any]:
+            def waited(operation: Mapping[str, Any]) -> dict[str, Any] | None:
+                """The batch ``operation`` once it ends; None if LeanWarp no longer has
+                it. One that outlives its wait, or can no longer be read, comes back as
+                last read, and ``stopped`` says so and what to run. Every few minutes
+                meanwhile, whoever watches is told how long it has run as read."""
+                operation_id = str(operation["operation_id"])
+                started = time.monotonic()
+                deadline = started + block_seconds(timeout_seconds)
+                # Never the state it was submitted in: what a read says, or unknown.
+                latest = {**operation, "state": "unknown"}
+                while (remaining := deadline - time.monotonic()) > 0:
+                    try:
+                        # Polled by its id, not through the journal: another command may
+                        # disconnect meanwhile, and the checks below bind it to the pin.
+                        finished = self.cloud.wait(
+                            operation_id, timeout=min(_RUNNING_NOTE_SECONDS, remaining)
+                        )
+                    except LeanWarpCloudError as error:
+                        if error.status == 404 and error.code == "not_found":
+                            return None
+                        # The batch may still run: named, for `wait` to collect, and the
+                        # report kept, as the last read before the refusal saw it.
+                        latest = error.operation or latest
+                        seconds = round(time.monotonic() - started)
+                        seen = latest.get("state")
+                        report["stopped"] = (
+                            f"could not read batch {operation_id} after {seconds:,} s of "
+                            f"waiting: {error}"
+                            + (
+                                f"; last read, it was {seen}"
+                                f"{progress_words(execution_progress(latest))}"
+                                if seen != "unknown"
+                                else ""
+                            )
+                            + ". It may still finish: `leanwarp wait` collects it; then "
+                            "run `leanwarp check --all` again"
+                        )
+                        return {**latest, "waited_seconds": seconds}
+                    except OperationTimeout as error:
+                        latest = error.operation or latest
+                        if time.monotonic() < deadline:
+                            told(
+                                {
+                                    "operation_id": operation_id,
+                                    "state": latest.get("state"),
+                                    "waited_seconds": round(time.monotonic() - started),
+                                    **execution_progress(latest),
+                                }
+                            )
+                        continue
+                    self._note_finished(finished, folder)
+                    return finished
+                seconds = round(time.monotonic() - started)
+                seen = latest.get("state")
+                report["stopped"] = (
+                    f"batch {operation_id} "
+                    + (f"was still {seen}" if seen != "unknown" else "could not be read")
+                    + f" after {seconds:,} s of waiting"
+                    + f"{progress_words(execution_progress(latest))}. "
+                    "It may still finish: `leanwarp wait` collects it; then run "
+                    "`leanwarp check --all` again"
+                )
+                return {**latest, "waited_seconds": seconds}
+
+            def run(files: list[str], previous: Mapping[str, Any] | None = None) -> dict[str, Any]:
                 """One ``check_files`` operation of ``files``, waited for; one that
                 outlived its wait comes back unfinished."""
+                if previous is not None:
+                    told(retrying={"files": files.copy(), "reason": _retry_reason(previous)})
                 operation = self.submit_and_wait(
                     "check_files",
                     {
@@ -2181,36 +2638,63 @@ class ProjectSession:
                 )
                 if OperationOutcome(operation).terminal:
                     return operation
-                try:
-                    # Polled by its id, not through the journal: another command may
-                    # disconnect meanwhile, and the checks below bind it to the pin.
-                    finished = self.cloud.wait(
-                        operation["operation_id"], timeout=block_seconds(timeout_seconds)
-                    )
-                except LeanWarpCloudError as error:
-                    if error.status == 404 and error.code == "not_found":
-                        raise SessionError(_OPERATION_EXPIRED) from error
-                    raise
-                except OperationTimeout:
-                    return operation
-                self._note_finished(finished, folder)
+                finished = waited(operation)
+                if finished is None:
+                    raise SessionError(_OPERATION_EXPIRED)
                 return finished
+
+            def superseded(error: Exception, waiting: list[int]) -> str | None:
+                """Why the batches stop if ``error`` says the project changed since the
+                report began, with what it leaves: ``waiting`` are the rows not yet
+                checked again alone."""
+                if isinstance(error, _Superseded) and error.args:
+                    return str(error.args[0])
+                if not (
+                    isinstance(error, _Superseded)
+                    or (isinstance(error, LeanWarpCloudError) and error.code == "revision_conflict")
+                ):
+                    return None
+                left = []
+                if report["not_checked"]:
+                    left.append(f"{report['not_checked']} file(s) were not checked")
+                if waiting:
+                    names = named([report["results"][index]["file"] for index in waiting])
+                    left.append(
+                        f"{names} still {'waits' if len(waiting) == 1 else 'wait'} to be "
+                        "checked again alone"
+                    )
+                return (
+                    "a project file changed since this check began, so it checked no more "
+                    f"batches{': ' if left else ''}{', and '.join(left)}. Run `leanwarp check "
+                    "--all` again without editing this folder meanwhile"
+                )
+
+            def retry_alone(entry: Mapping[str, Any], shared: bool) -> bool:
+                """Check again alone, once, after the batches, a file that
+                ran out of its own time beside the batch's other files, which may only
+                have been slowed by them (a `timeout` only if it times out there too),
+                and any whose own failure says running it again can succeed, such as a
+                worker's memory limit. A file a batch's time limit cut off or never
+                reached (`time_limit`) went again in the batches: the batch's failure,
+                not the file's."""
+                return (entry["status"] == "timeout" and shared) or (
+                    entry["status"] != "not_checked" and retryable_failure(entry.get("failure"))
+                )
 
             def stopped(error: Exception) -> bool:
                 """Whether ``error`` ends the batches rather than the report: nothing of
                 the batch was checked, and ``stopped`` says why where it can."""
-                if isinstance(error, _Superseded):
-                    # A file changed since: no batch is paid for that this report would
-                    # not count.
-                    if error.args:
-                        report["stopped"] = error.args[0]
+                # A file changed since: no batch is paid for that this report would not
+                # count. Or another checkout synced the workspace since: the rest would
+                # check other files than these.
+                if (why := superseded(error, again)) is not None:
+                    report["stopped"] = why
                     return True
                 if isinstance(error, LeanWarpCloudError):
-                    # Another checkout synced the workspace since: the rest would check
-                    # other files than these. Or its operation holds the workspace.
+                    # Its operation holds the workspace.
                     if error.code == "workspace_busy":
                         report["stopped"] = str(error)
-                    return error.code in ("revision_conflict", "workspace_busy")
+                    return error.code == "workspace_busy"
                 # Another command holds the project, its operation is still running, or
                 # another checkout took its path: nothing of this batch was sent.
                 if isinstance(error, _Unentered) or (
@@ -2247,6 +2731,7 @@ class ProjectSession:
                         isinstance(entry, dict)
                         and isinstance(entry.get("file"), str)
                         and isinstance(entry.get("status"), str)
+                        and not (entry["status"] == "ok" and "unchecked_packages" in entry)
                         for entry in entries
                     )
                     and sorted(entry["file"] for entry in entries) == sorted(files)
@@ -2254,14 +2739,7 @@ class ProjectSession:
                         result[name] == sum(entry.get("status") in statuses for entry in entries)
                         for name, statuses in BATCH_COUNTERS.items()
                     )
-                    and result.get("status")
-                    == (
-                        "failed"
-                        if result["failed"]
-                        else "ok"
-                        if result["passed"] == len(files)
-                        else "incomplete"
-                    )
+                    and result.get("status") == batch_status(result, entries=len(files))
                 ):
                     return None
                 # Only a batch whose worker named the identity the keys were made
@@ -2270,95 +2748,149 @@ class ProjectSession:
                     record.record_passes(keys, entries, operation["operation_id"])
                 return entries
 
-            # The files that ran beside others in their batch.
-            shared: set[str] = set()
-            for start in range(0, len(pending), MAX_BATCH_FILES):
-                chunk = pending[start : start + MAX_BATCH_FILES]
+            # Indices remain stable until finish() sorts the rows.
+            again: list[int] = []
+            # Whether the spending cap or the credit stopped the batches.
+            unpaid = False
+            # The batches to send, in order, each with whether it holds files a batch's
+            # time limit cut off: the project's, then those files again.
+            queue: deque[tuple[list[str], bool]] = deque(
+                (pending[start : start + MAX_BATCH_FILES], False)
+                for start in range(0, len(pending), MAX_BATCH_FILES)
+            )
+            # The rows of files cut off and sent again, until a batch decides them.
+            cut_rows: dict[str, dict[str, Any]] = {}
+
+            def still_running(operation: Mapping[str, Any]) -> dict[str, Any]:
+                """The report of a run that ends on a batch still running: named, for
+                `wait` to collect, as last read."""
+                report["running"] = operation["operation_id"]
+                report["operations"].append(
+                    {
+                        **summary(reported(dict(operation))),
+                        "waited_seconds": operation.get("waited_seconds"),
+                    }
+                )
+                finish()
+                return report
+
+            def unsent(files: list[str]) -> None:
+                """``files`` were not checked: a cut-off one keeps its row."""
+                report["not_checked"] += len(files)
+                report["results"].extend(cut_rows.pop(path) for path in files if path in cut_rows)
+
+            def unsent_queue() -> None:
+                while queue:
+                    unsent(queue.popleft()[0])
+
+            while queue:
+                chunk, repeated = queue.popleft()
                 try:
-                    operation = run(chunk)
+                    operation = run(chunk, cut_rows[chunk[0]] if repeated else None)
                 except (_Superseded, LeanWarpCloudError, SessionError, _Unentered) as error:
+                    unsent(chunk)
+                    unsent_queue()
                     if not stopped(error):
                         raise
-                    report["not_checked"] += len(pending) - start
                     break
                 if not OperationOutcome(operation).terminal:
-                    report.update(running=operation["operation_id"])
-                    report["not_checked"] += len(pending) - start
-                    report["operations"].append(summary(reported(operation)))
-                    finish()
-                    return report
+                    unsent(chunk)
+                    unsent_queue()
+                    return still_running(operation)
                 entries = counted(operation, chunk)
+                if entries is None and _deadline_stopped(operation):
+                    # LeanWarp's own deadline stopped it before any file finished, so
+                    # it kept no rows: its time limit cut every file off.
+                    entries = [_cut_off_row(path) for path in chunk]
                 if entries is None:
                     # A failed or cancelled operation, or one whose counts do not
                     # cover its files, checked nothing it can vouch for.
-                    report["not_checked"] += len(chunk)
+                    unsent(chunk)
                 else:
-                    if len(chunk) > 1:
-                        shared.update(entry["file"] for entry in entries)
-                    report["results"].extend(entries)
-                    for name, statuses in BATCH_COUNTERS.items():
-                        report[name] += sum(entry["status"] in statuses for entry in entries)
-                told()
+                    # The files its time limit cut off go again, in batches of their
+                    # own, unless the spending cap or the credit stopped it.
+                    cut = (
+                        set()
+                        if financially_stopped(operation)
+                        else {entry["file"] for entry in entries if cut_off(entry)}
+                    )
+                    decided = any(entry["status"] in _DECIDED for entry in entries)
+                    again_batches = requeued(
+                        chunk, [path for path in chunk if path in cut], decided, repeated
+                    )
+                    queue.extend((batch, True) for batch in again_batches)
+                    going = {path for batch in again_batches for path in batch}
+                    for entry in entries:
+                        path = entry["file"]
+                        if previous := cut_rows.pop(path, None):
+                            entry = _after_retry(previous, entry)
+                        if path in going:
+                            cut_rows[path] = {**entry, "operation_id": operation["operation_id"]}
+                            continue
+                        if retry_alone(entry, len(chunk) > 1):
+                            again.append(len(report["results"]))
+                            entry = {**entry, "operation_id": operation["operation_id"]}
+                        report["results"].append(entry)
+                        for name, statuses in BATCH_COUNTERS.items():
+                            report[name] += entry["status"] in statuses
+                told(finished=operation)
                 if financially_stopped(operation):
                     # The spending cap or the credit that stopped it would refuse the
                     # rest too, and their second looks.
-                    report["stopped"] = _stopped_by(operation)
-                    report["not_checked"] += len(pending) - start - len(chunk)
+                    unpaid = _money_stopped(report, operation)
+                    report["money_stop"] = self.priced(
+                        report["money_stop"], operation.get("workspace_id")
+                    )
+                    unsent_queue()
                     break
             else:
-                # Checked again alone, once: a file that ran out of its own time beside
-                # the batch's other files, which may only have been slowed by them (a
-                # `timeout` only if it times out there too), and any whose own failure
-                # says running it again can succeed, such as a worker's memory limit. A
-                # file the batch's time limit cut off or never reached is `not_checked`
-                # (`time_limit`): the batch's failure, not the file's, so it stays.
-                again = [
-                    index
-                    for index, entry in enumerate(report["results"])
-                    if (entry.get("status") == "timeout" and entry["file"] in shared)
-                    or (entry.get("status") != "not_checked" and _retryable(entry.get("failure")))
-                ]
-                for index in again:
+                for done, index in enumerate(again):
                     before = report["results"][index]
                     try:
-                        operation = run([before["file"]])
-                    except (_Superseded, LeanWarpError):
+                        operation = run([before["file"]], before)
+                    except (_Superseded, LeanWarpError) as error:
                         # The batches' rows stand: only this second look failed.
+                        if (why := superseded(error, again[done:])) is not None:
+                            report["stopped"] = why
                         break
                     if not OperationOutcome(operation).terminal:
-                        report.update(running=operation["operation_id"])
-                        report["operations"].append(summary(reported(operation)))
-                        finish()
-                        return report
+                        return still_running(operation)
                     entries = counted(operation, [before["file"]])
                     if financially_stopped(operation):
-                        report["stopped"] = _stopped_by(operation)
+                        unpaid = _money_stopped(report, operation)
+                        report["money_stop"] = self.priced(
+                            report["money_stop"], operation.get("workspace_id")
+                        )
                     # A timeout stands unless the file had a verdict alone; any other row
                     # is the second try's, which says whether to try once more.
                     if entries is not None and (
                         before["status"] != "timeout" or entries[0]["status"] not in _NO_VERDICT
                     ):
                         (after,) = entries
-                        report["results"][index] = {**after, "rechecked": True}
+                        report["results"][index] = _after_retry(
+                            before, {**after, "rechecked": True}
+                        )
                         for name, statuses in BATCH_COUNTERS.items():
                             report[name] += (after["status"] in statuses) - (
                                 before["status"] in statuses
                             )
-                    told()
+                    told(finished=operation)
                     if "stopped" in report:
                         break
             finish()
-            status = (
-                "ok"
-                if report["passed"] == total
-                else "failed"
-                if report["failed"]
-                else "incomplete"
-            )
+            status = batch_status(report, entries=total)
             judgement = judge_batch(
                 {"status": status, **{name: report[name] for name in _COUNTS}}, entries=total
             )
             report.update(status=status, success=judgement.success, decided=judgement.decided)
+            if unpaid:
+                unchecked = report["not_checked"]
+                report["stopped"] = report["stopped"].rstrip(".") + (
+                    f". Finished: {total - unchecked} file(s), each with its row in `results`. "
+                    f"Not checked: the other {unchecked}; run `leanwarp check --all` again "
+                    "once the limit or the credit that stopped it allows (`money_stop` says "
+                    "which, and who changes it)"
+                )
             return report
 
     def _refuse_unheld(
@@ -2390,27 +2922,35 @@ class ProjectSession:
                 "leaves out is not uploaded"
             )
 
-    def _built_files(self, state: Mapping[str, Any]) -> frozenset[str] | None:
-        """The base's files its build's modules are, as its environment names them;
-        None without a base, or from a build that did not name them."""
+    def _project_build(self, state: Mapping[str, Any], *, optional: bool) -> Mapping[str, Any]:
+        """The build report for this base, or an empty mapping when unknown."""
         base = _base(state)
         if base is None:
-            return None
+            return {}
         try:
             environment = self.cloud.environment(str(state["environment"][0]))
-        except LeanWarpCloudError as error:
-            # A key limited to its workspace may not read the environment: it checks
-            # every file.
-            if error.status == 403 and error.code == "leanwarp_key_scope_denied":
-                return None
+        except (LeanWarpCloudError, LeanWarpTransportError) as error:
+            # With every file selected, this read is only a cache optimisation.
+            # A workspace-only key also checks every file, without cache hits.
+            if optional or (
+                isinstance(error, LeanWarpCloudError)
+                and error.status == 403
+                and error.code == "leanwarp_key_scope_denied"
+            ):
+                return {}
             raise
         project, named = environment.get("project"), environment.get("base")
-        encoded = project.get("module_files") if isinstance(project, Mapping) else None
-        if not (
-            isinstance(encoded, str)
-            and isinstance(named, Mapping)
-            and named.get("sha256") == base["sha256"]
-        ):
+        if not isinstance(named, Mapping) or named.get("sha256") != base["sha256"]:
+            return {}
+        self._learn_roots(str(state["environment"][0]), environment)
+        return project if isinstance(project, Mapping) else {}
+
+    def _built_files(
+        self, state: Mapping[str, Any], project: Mapping[str, Any]
+    ) -> frozenset[str] | None:
+        """The base's module files, or None if its build did not name them."""
+        encoded = project.get("module_files")
+        if not isinstance(encoded, str):
             return None
         paths = sorted(self._listing(state).files)
         try:
@@ -2424,15 +2964,35 @@ class ProjectSession:
         )
 
     def _file_keys(
-        self, state: dict[str, Any], identity: str, files: Collection[str]
+        self,
+        state: dict[str, Any],
+        identity: str,
+        files: Collection[str],
+        snapshot: Mapping[str, Any],
+        project: Mapping[str, Any],
+        built: frozenset[str] | None,
     ) -> dict[str, str]:
         """Each of ``files`` the check cache can key at the journal's revision: read
         from the service's whole file list there, not this folder's, which leaves out
         files only the workspace holds."""
+        reads = {} if _base(state) is None else build_reads(project, snapshot.get("source_reads"))
+        if reads is None:
+            return {}
+        # module_files also names attempts that failed. Only a complete
+        # build can vouch for every module in that selection.
+        if project.get("built") != project.get("modules"):
+            built = None
         try:
             inputs = self._environment(state)
-            revision, listed = self._manifest(state, self._workspace(state))
-            tree = dict(self._listing(state).digests) if _base(state) is not None else {}
+            workspace = self._workspace(state)
+            if snapshot:
+                revision, listed = self._parse_manifest(state, workspace, snapshot)
+            else:
+                revision, listed = self._manifest(state, workspace)
+            base = self._listing(state).digests if _base(state) is not None else {}
+            if not reads.keys() <= base.keys():
+                return {}
+            tree = dict(base)
         except (LeanWarpCloudError, LeanWarpTransportError, ProjectError, SessionError):
             return {}
         if revision != state["revision"]:
@@ -2447,17 +3007,72 @@ class ProjectSession:
             "lean_options": inputs.lean_options.applied,
             "environment_inputs": inputs.digest,
         }
-        return file_keys(identity, options, files, tree, lambda path: read_file(self.root, path))
+        captured: dict[str, bytes] = self._command.capture
+        return file_keys(
+            identity,
+            options,
+            files,
+            tree,
+            lambda path: captured[path] if path in captured else read_file(self.root, path),
+            reads=None if inputs.plain and _base(state) is None else reads,
+            base=base,
+            built=built,
+        )
 
-    def _check_identity(self, workspace: str) -> str | None:
-        """The service's name for what a strict check here depends on besides the
-        project's files, or None without one."""
+    def _source_roots(self, state: Mapping[str, Any]) -> tuple[str, ...]:
+        """Where the base's libraries name modules from beside the project's folder
+        (Lake's `srcDir`), as a read of its workspace or environment names them
+        (`_learn_roots`), or else the workspace's read, which every key may make: read
+        once for each environment."""
+        workspace = state.get("workspace_id")
+        if _base(state) is None or not isinstance(workspace, str):
+            return ()
+        environment = str(state["environment"][0])
+        if self._roots is None or self._roots[0] != environment:
+            try:
+                self._learn_roots(environment, self.cloud.workspace(workspace))
+            except (LeanWarpCloudError, LeanWarpTransportError):
+                return ()
+        return self._roots[1] if self._roots and self._roots[0] == environment else ()
+
+    def _learn_roots(self, environment: str, view: Mapping[str, Any]) -> None:
+        """Keep the source directories a read of ``environment`` names, if it does: an
+        older API names none, which says nothing of them."""
+        named = view.get("source_dirs")
+        if view.get("environment_id") == environment and isinstance(named, list | tuple):
+            self._roots = (environment, tuple(item for item in named if isinstance(item, str)))
+
+    def _check_snapshot(
+        self, state: Mapping[str, Any], workspace: str
+    ) -> tuple[str | None, Mapping[str, Any]]:
+        """The check identity and, on a new API over a base, its build and
+        file changes at the same revision. Otherwise read those separately."""
+        base = _base(state)
         try:
-            identity = self.cloud.workspace(workspace).get("check_identity")
+            view = (
+                self.cloud.workspace(workspace)
+                if base is None
+                else self.cloud.workspace(workspace, check_inputs=True)
+            )
         except (LeanWarpCloudError, LeanWarpTransportError):
-            # Not reusing results is only slower.
-            return None
-        return identity if isinstance(identity, str) and identity else None
+            return None, {}
+        if base is not None:
+            self._learn_roots(str(state["environment"][0]), view)
+        identity = view.get("check_identity")
+        if not isinstance(identity, str) or not identity:
+            return None, {}
+        inputs = view.get("check_inputs")
+        if base is None or inputs is None:
+            return identity, {}
+        if (
+            not isinstance(inputs, Mapping)
+            or not isinstance(inputs.get("project"), Mapping)
+            or view.get("workspace_id") != workspace
+            or view.get("environment_id") != state["environment"][0]
+            or inputs.get("base_sha256") != base["sha256"]
+        ):
+            return None, {}
+        return identity, {**inputs, "workspace_id": workspace, "revision": view.get("revision")}
 
     def feedback(
         self,
@@ -2575,6 +3190,14 @@ def _create_whole(path: Path) -> None:
         with suppress(OSError):
             os.unlink(path)
         raise
+
+
+def _held_by_build(fd: int) -> bool:
+    """Whether the lock file open as ``fd`` says a connect holds the lock."""
+    try:
+        return os.pread(fd, len(_BUILDING_MARK) + 1, 0) == _BUILDING_MARK
+    except OSError:
+        return False
 
 
 def _read_journal(path: Path, base_url: str | None = None) -> dict[str, Any]:
@@ -2780,18 +3403,65 @@ def _environment_report(environment: Mapping[str, Any]) -> dict[str, Any]:
 # A batch's counts, which partition its files.
 _COUNTS = tuple(BATCH_COUNTERS)
 _NO_VERDICT = BATCH_COUNTERS["not_checked"] | BATCH_COUNTERS["infrastructure_failures"]
+# A batch decided the files it gave a verdict, passing or not: a file's own timeout
+# is no verdict.
+_DECIDED = (
+    BATCH_COUNTERS["passed"] | BATCH_COUNTERS["failed"] | BATCH_COUNTERS["unchecked_packages"]
+)
 
 
-def _stopped_by(operation: Mapping[str, Any]) -> str:
-    """Why the batches stopped, in the service's words where it gave them."""
+def _retry_reason(entry: Mapping[str, Any]) -> str:
+    failure = entry.get("failure")
+    kind = failure.get("kind") if isinstance(failure, Mapping) else None
+    return kind if isinstance(kind, str) else str(entry["status"])
+
+
+def _after_retry(before: Mapping[str, Any], after: dict[str, Any]) -> dict[str, Any]:
+    """Keep the cause of each retry on the report alone, never the cached pass."""
+    attempt = {
+        "operation_id": before["operation_id"],
+        "status": before["status"],
+        "reason": _retry_reason(before),
+    }
+    return {**after, "previous_attempts": [*before.get("previous_attempts", ()), attempt]}
+
+
+def _cut_off_row(path: str) -> dict[str, Any]:
+    """The row of a file a batch's time limit cut off before it finished, as the
+    runtime writes it, for a batch LeanWarp stopped before it kept any row: a new one
+    each time, the caller's own."""
+    return {
+        "file": path,
+        "status": "not_checked",
+        "failure": {
+            "kind": "time_limit",
+            "retryable": True,
+            "message": "The operation's time limit came before this check finished, so "
+            "nothing was decided.",
+        },
+        "diagnostics": [],
+    }
+
+
+def _deadline_stopped(operation: Mapping[str, Any]) -> bool:
+    """Whether LeanWarp's own deadline ended ``operation`` before it kept any row."""
+    return operation.get("state") == "failed" and operation.get("error_code") == "operation_timeout"
+
+
+def _money_stopped(report: dict[str, Any], operation: Mapping[str, Any]) -> bool:
+    """Say in ``report`` why the batches stopped, in the service's words where it gave
+    them, and which limit stopped them, who changes it and what to do next."""
     message = operation.get("error_message")
     code = operation["error_code"]
-    return f"{code}: {message}" if isinstance(message, str) and message else code
+    report["stopped"] = f"{code}: {message}" if isinstance(message, str) and message else code
+    report["money_stop"] = money_stop(code, operation.get("error_scope"))
+    return True
 
 
-def _retryable(failure: object) -> bool:
-    """Whether an entry's ``failure`` says running it again can succeed."""
-    return isinstance(failure, dict) and failure.get("retryable") is True
+# How long a money stop's report waits for the budget it adds (`ProjectSession.priced`),
+# and a connect or a CLI note for each of its notes (`ProjectSession._quiet_budget` and
+# `ProjectSession.capacity_note`).
+_QUICK_READ_SECONDS = 2.0
 
 
 # What a cached pass is worth, said in every report that holds one.
@@ -2890,34 +3560,67 @@ def block_seconds(timeout_seconds: int | None) -> float:
     return (timeout_seconds or MAX_EXECUTION_SECONDS) + _BLOCK_GRACE_SECONDS
 
 
-def _same_submission(pending: Mapping[str, Any], body: Mapping[str, Any]) -> bool:
-    """Whether a resent request submitted exactly the operation now being asked for."""
+def _same_submission(
+    pending: Mapping[str, Any], body: Mapping[str, Any], asked: int | None = None
+) -> bool:
+    """Whether a resent request submitted exactly the operation now being asked for;
+    ``asked`` is the limit the caller gave, before this SDK named its default."""
     arguments = pending["arguments"]
 
     # As the JSON sent: a tuple is the list the journal saved, and `1` is not `true`.
     def sent(value: Any) -> str:
         return json.dumps(value, sort_keys=True, ensure_ascii=False)
 
+    limited = sent(arguments.get("timeout_seconds")) == sent(body.get("timeout_seconds"))
+    if "timeout_seconds" not in arguments and arguments.get("kind") in _SERVICE_CHECK_SECONDS:
+        # 0.2.16 left a strict check's limit out, so the service gave it its kind's
+        # default; this SDK names its own. Running the same command after upgrading,
+        # or asking for the limit the work ran with, is still the saved request, which
+        # keeps that limit: paid once, not twice.
+        limited = asked in (None, _SERVICE_CHECK_SECONDS[arguments["kind"]])
     return (
         pending["method"] in {"submit", "run"}
         and all(
             sent(arguments.get(field)) == sent(body.get(field))
-            for field in ("kind", "payload", "resource_profile", "timeout_seconds")
+            for field in ("kind", "payload", "resource_profile")
         )
+        and limited
         # Leaving retention out asks for the standard one.
         and arguments.get("retention", "standard") == body.get("retention", "standard")
     )
 
 
-def _check_cap(workspace: Mapping[str, Any], max_spend_microusd: int | None) -> None:
-    if max_spend_microusd is not None and (
-        type(workspace.get("max_spend_microusd")) is not int
-        or workspace["max_spend_microusd"] != max_spend_microusd
-    ):
-        raise SessionError(
-            "this project's workspace has a different spending cap; "
-            "change it in the account dashboard, or omit the cap to keep it"
-        )
+def _absent(error: LeanWarpCloudError) -> bool:
+    """Whether LeanWarp answered that what was asked for is not on this account. Asked of
+    the connected workspace, whose account the lock confirmed, it is gone."""
+    return error.status == 404 and error.code == "not_found"
+
+
+def _disconnected_gone(workspace_id: str) -> dict[str, Any]:
+    """What disconnect reports of a workspace LeanWarp no longer has."""
+    return {"status": "disconnected", "workspace_id": workspace_id, "workspace_gone": True}
+
+
+def _gone(workspace_id: str) -> SessionError:
+    """What a command says of a connection whose workspace LeanWarp no longer has."""
+    return SessionError(
+        f"workspace {workspace_id}, which this project is connected to, no longer exists on "
+        "your account (it was deleted); run `leanwarp disconnect` to forget it, then "
+        "`leanwarp connect`",
+        code="workspace_gone",
+    )
+
+
+def _worker_row(catalog: Mapping[str, Any], profile: object) -> Mapping[str, Any] | None:
+    """The price list's one row for the worker ``profile`` names, or its default's."""
+    name = profile or catalog.get("default_resource_profile")
+    rows = catalog.get("resources")
+    named = [
+        row
+        for row in (rows if isinstance(rows, list) else ())
+        if isinstance(row, dict) and row.get("name") == name
+    ]
+    return named[0] if len(named) == 1 else None
 
 
 def _check_hold(cloud: LeanWarpCloud, cap: int, profile: str | None, ceiling: str | None) -> None:
@@ -2931,20 +3634,15 @@ def _check_hold(cloud: LeanWarpCloud, cap: int, profile: str | None, ceiling: st
     except LeanWarpError:
         # The service still enforces the cap; this only says so sooner.
         return
-    name = profile or catalog.get("default_resource_profile", "standard")
-    rows = catalog.get("resources")
-    holds = [
-        row.get("hold_microusd")
-        for row in (rows if isinstance(rows, list) else ())
-        if isinstance(row, dict) and row.get("name") == name
-    ]
-    if len(holds) != 1 or type(holds[0]) is not int or cap >= holds[0]:
+    row = _worker_row(catalog, profile)
+    hold = None if row is None else row.get("hold_microusd")
+    if type(hold) is not int or cap >= hold:
         return
-    cents = -(-holds[0] // 10_000)
+    cents = -(-hold // 10_000)
     raise UsageError(
-        f"a spending cap of {_dollars(cap)} is below the worker's hold of "
-        f"{_dollars(holds[0])}: each worker start reserves its hold from the cap, so "
-        f"nothing could run. Pass a cap of at least {_dollars(cents * 10_000)}, or none"
+        f"a spending cap of {usd(cap)} is below the worker's hold of "
+        f"{usd(hold)}: each worker start reserves its hold from the cap, so "
+        f"nothing could run. Pass a cap of at least {usd(cents * 10_000)}, or none"
     )
 
 
@@ -2959,11 +3657,6 @@ def _missing_note(state: Mapping[str, Any], missing: list[str]) -> str:
         "give it a base of its own: `leanwarp stop`, `leanwarp disconnect`, then "
         "`leanwarp connect --base NAME`"
     )
-
-
-def _dollars(microusd: int) -> str:
-    whole, fraction = divmod(microusd, 1_000_000)
-    return f"${whole}.{fraction:06d}".rstrip("0").rstrip(".")
 
 
 def _base(state: Mapping[str, Any]) -> dict[str, Any] | None:

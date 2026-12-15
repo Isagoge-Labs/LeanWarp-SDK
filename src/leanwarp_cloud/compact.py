@@ -16,6 +16,8 @@ import json
 from collections.abc import Mapping
 from typing import Any
 
+from .outcome import simplification_note
+
 #: The fields that say which operation this is and how it ended.
 VERDICT_FIELDS = (
     "success",
@@ -27,7 +29,15 @@ VERDICT_FIELDS = (
     "base_sha256",
     "error_code",
     "error_message",
+    # Which spending limit stopped it: `account` (shared) or `workspace`.
+    "error_scope",
     "retryable",
+    # A spending limit or the credit stopped it: which limit, who changes it, what next.
+    "money_stop",
+    # A batch so stopped: which entries finished.
+    "stopped",
+    # Where a check that used all its time can have longer.
+    "hint",
 )
 # Successively tighter (characters per text, entries per list) until it fits.
 _LIMITS = ((2000, 20), (600, 8), (200, 3))
@@ -36,7 +46,10 @@ _BUDGET_BYTES = 16 * 1024
 
 def summary(operation: Mapping[str, Any]) -> dict[str, Any]:
     """The operation's verdict and identity, without its result."""
-    return {field: operation[field] for field in VERDICT_FIELDS if field in operation}
+    shown = {field: operation[field] for field in VERDICT_FIELDS if field in operation}
+    if note := simplification_note(operation):
+        shown["hint"] = note
+    return shown
 
 
 def compact(operation: Mapping[str, Any]) -> dict[str, Any]:
@@ -131,12 +144,23 @@ def _shorten(value: Any, path: str, text: int, entries: int, omitted: dict[str, 
             for key, item in value.items()
         }
     if isinstance(value, list):
+        original = len(value)
+        # Failed rewrite guesses can drown out the accepted tactic or a timeout.
+        # Keep an example with its diagnostic when every tactic failed.
+        if path == "result.targets[].attempts":
+            value = [
+                item
+                for item in value
+                if not isinstance(item, Mapping) or item.get("status") != "error"
+            ] or value[:1]
         # Diagnostics always lead with errors. Other lists keep their order unless
         # shortened, when what an agent acts on comes first.
-        if path.endswith("diagnostics") or len(value) > entries:
+        # Declarations are already in source order.
+        if path.endswith("diagnostics") or (len(value) > entries and path != "result.declarations"):
             value = sorted(value, key=_rank)
-        if len(value) > entries:
-            omitted[path] = omitted.get(path, 0) + len(value) - entries
+        value = value[:entries]
+        if original > len(value):
+            omitted[path] = omitted.get(path, 0) + original - len(value)
         nested = max(1, entries // 4)
-        return [_shorten(item, f"{path}[]", text, nested, omitted) for item in value[:entries]]
+        return [_shorten(item, f"{path}[]", text, nested, omitted) for item in value]
     return value

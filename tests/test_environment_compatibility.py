@@ -14,9 +14,10 @@ from typing import Any
 
 import httpx
 import pytest
-from leanwarp_cloud import LeanWarpCloud, LeanWarpTransportError, ProjectSession
+from leanwarp_cloud import LeanWarpCloud, LeanWarpTransportError, ProjectSession, SessionError
 from leanwarp_cloud import client as client_module
 from leanwarp_cloud import environment as environment_module
+from leanwarp_cloud import session as session_module
 from leanwarp_cloud.environment import (
     project_answers,
     project_inputs,
@@ -70,11 +71,10 @@ def test_cli_recovery_and_cancellation_preserve_operation_outcomes(
     monkeypatch.setattr(cli, "load_client", lambda *, interface: nullcontext(None))
     monkeypatch.setattr(cli, "ProjectSession", lambda *_: Session())
     assert cli.main([command]) == code
-    assert json.loads(capsys.readouterr().out) == {
-        "success": success,
-        "decided": decided,
-        **operation,
-    }
+    shown = json.loads(capsys.readouterr().out)
+    # A check that used all its own time says where a longer one is.
+    assert ("check-files FILE --file-timeout 300" in shown.pop("hint", "")) == (status == "timeout")
+    assert shown == {"success": success, "decided": decided, **operation}
 
 
 def test_cli_recover_keeps_non_operation_receipts(monkeypatch, capsys):
@@ -588,13 +588,28 @@ def test_cli_reports_a_long_build_on_stderr_without_a_terminal(tmp_path, monkeyp
     project = lake_project(tmp_path)
     now = [1000.0]
     monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(session_module, "_LOCK_WAIT_SECONDS", 0)
     with api() as (service, cloud):
         monkeypatch.setattr(cli, "load_client", lambda **_: nullcontext(cloud))
-        ready = service.environment
-        service.environment = {**ready, "state": "building", "phase": "compiling"}
+        # More readers than exclusions: the base can keep exact readers.
+        failed = {
+            "modules": 6,
+            "built": 1,
+            "excluded": 3,
+            "readers": 4,
+            "failed": ["Nested/A.lean", "Nested/B.lean"],
+        }
+        ready = {**service.environment, "project": failed}
+        service.environment = {**service.environment, "state": "building", "phase": "compiling"}
+        busy: list[SessionError] = []
 
         # Each poll is four minutes apart; the build is ready after sixteen.
         def poll(_seconds):
+            if not busy:
+                # Another command on the project meanwhile is told the build holds it.
+                with pytest.raises(SessionError) as raised:
+                    ProjectSession(cloud, project).status()
+                busy.append(raised.value)
             now[0] += 4 * 60
             if now[0] >= 1000 + 16 * 60:
                 service.environment = ready
@@ -608,17 +623,38 @@ def test_cli_reports_a_long_build_on_stderr_without_a_terminal(tmp_path, monkeyp
         used["account_workspaces"]["used"] = 95
         cli._warn_workspaces_left(cloud, {"workspace_id": "w"})
         assert capsys.readouterr().err == ""
+    assert busy[0].code == "project_busy" and busy[0].message == (
+        "`leanwarp connect` is connecting this project, uploading its files or building its "
+        "environment, which can take a while; let it finish. `leanwarp environments` shows "
+        "a build's progress"
+    )
     # An agent's shell is no terminal: it is told too, once per phase and again every
-    # five minutes the phase lasts, and of an account near its workspaces' limit, while
-    # stdout keeps the one JSON result.
+    # minute the phase lasts, of modules the base was built without, and of an account
+    # near its workspaces' limit, while stdout keeps the one JSON result.
     assert output.err.splitlines() == [
         "leanwarp: checking this project's 6 files (0.0 MB) and uploading those LeanWarp lacks",
-        "leanwarp: building this project's environment e (compiling, 0 min waited)",
-        "leanwarp: building this project's environment e (compiling, 8 min waited)",
+        *(
+            f"leanwarp: building this project's environment e (compiling, {minutes} min waited)"
+            for minutes in (0, 4, 8, 12)
+        ),
+        "leanwarp: the base holds 1 of the project's 6 modules. 3 compiled with dependencies "
+        "the base could not track. Each workspace rebuilds them as needed. Across the whole "
+        "build, 4 read other project files. This count includes readers the base kept. "
+        "2 failed to build "
+        "(Nested/A.lean, Nested/B.lean): run `leanwarp check-files` on them to see the errors",
         "leanwarp: this account can hold 3 more workspace(s); `leanwarp workspaces` lists "
         "them and `leanwarp delete --confirm ID` deletes one no longer needed",
     ]
     assert json.loads(output.out)["environment"]["environment_id"] == ready["environment_id"]
+    # LeanWarp names the first 20 that failed; the count is of them all.
+    names = [f"M{index}.lean" for index in range(20)]
+    for project_build, said in (
+        ({"modules": 40, "built": 5, "readers": 0, "failed": names}, "35 failed to build"),
+        ({"modules": 40, "built": 40, "excluded": 0, "readers": 0, "failed": []}, None),
+    ):
+        cli._warn_left_out_modules({"environment": {"project": project_build}})
+        err = capsys.readouterr().err
+        assert (said in err and ", M9.lean and 25 more)" in err) if said else err == ""
     # A configuration's reads are each named wherever they are, in the project or not,
     # but only those here: Lake asks after paths that are not too.
     beside = [f"../{index}" for index in range(11)]
@@ -636,6 +672,51 @@ def test_cli_reports_a_long_build_on_stderr_without_a_terminal(tmp_path, monkeyp
     assert capsys.readouterr().err == (
         "leanwarp: building this project's environment e (loading, 0 min waited)\n"
     )
+    # Other paths that are not here change nothing it says: no line repeats.
+    progress({"environment_id": "e", "phase": "loading", "input_requests": ["../absent"]})
+    assert capsys.readouterr().err == ""
+
+
+def test_a_path_dependency_pinned_unlike_the_project_is_named_before_the_upload(tmp_path, capsys):
+    from leanwarp_cloud import cli
+
+    # FLT's Verso blueprint: a Lake project inside FLT that requires FLT at `..`, pinned
+    # to an older Lean and Mathlib than FLT's own.
+    parent, nested = tmp_path / "flt", tmp_path / "flt" / "blueprint"
+    nested.mkdir(parents=True)
+    mathlib, flt = MANIFEST_PACKAGES[0], {"type": "path", "name": "FLT", "dir": ".."}
+    batteries = {**mathlib, "name": "batteries", "rev": "c" * 40}
+    for folder, toolchain, packages in (
+        (parent, "leanprover/lean4:v4.35.0", [{**mathlib, "rev": "b" * 40}, batteries]),
+        (nested, TOOLCHAIN, [mathlib, batteries, flt]),
+    ):
+        (folder / "lean-toolchain").write_text(toolchain + "\n")
+        (folder / "lakefile.toml").write_text(f'name = "{folder.name}"\n')
+        manifest = {"version": "1.1.0", "name": folder.name, "packages": packages}
+        (folder / "lake-manifest.json").write_text(json.dumps(manifest))
+    (parent / "FLT.lean").write_text("def flt := 1")
+    (nested / "Blueprint.lean").write_text("import FLT")
+    note = (
+        "the path dependency at .. pins other versions than this project: its "
+        f"lean-toolchain is leanprover/lean4:v4.35.0, not {TOOLCHAIN}; its "
+        "lake-manifest.json locks mathlib at bbbbbbbbbbbb, not aaaaaaaaaaaa. Lake builds "
+        "it with this project's Lean and locks, where it may fail to build: align the two "
+        "projects' pins"
+    )
+    assert project_inputs(nested).notes == (note,)
+    # Only what differs is named, and nothing where nothing does.
+    (parent / "lean-toolchain").write_text(TOOLCHAIN)
+    assert project_inputs(nested).notes == (
+        note.replace(f"lean-toolchain is leanprover/lean4:v4.35.0, not {TOOLCHAIN}; its ", ""),
+    )
+    assert project_inputs(lake_project(tmp_path)).notes == ()
+    (parent / "lean-toolchain").write_text("leanprover/lean4:v4.35.0\n")
+    with api() as (_, cloud):
+        seen: list[Mapping[str, Any]] = []
+        cloud.connect_environment(nested, poll_seconds=0, progress=seen.append)
+    assert seen[0]["phase"] == "uploading" and seen[0]["notes"] == (note,)
+    cli._build_progress(nested)(seen[0])
+    assert capsys.readouterr().err.splitlines()[1:] == [f"leanwarp: {note}"]
 
 
 def test_cli_rejoins_a_long_build_after_its_first_wait_expires(tmp_path, monkeypatch, capsys):

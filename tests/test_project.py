@@ -259,7 +259,11 @@ def test_upload_plan_lists_files_and_every_problem(tmp_path: Path) -> None:
     # Outside a Lake project the service holds only modules it can check.
     assert [file["path"] for file in plan["files"]] == ["Main.lean"]
     assert plan["file_count"] == plan["project_files"] == 1
-    assert plan["limits"] == {"files": 1024, "bytes": 4 * 1024 * 1024}
+    assert plan["limits"] == {
+        "for": "the project's files",
+        "files": 1024,
+        "bytes": 4 * 1024 * 1024,
+    }
     assert plan["ignored_lean_files"] == 3
     assert plan["ignore_files"] == [".leanwarpignore"]
     assert len(plan["problems"]) == 3
@@ -378,6 +382,45 @@ def test_a_read_after_an_edit_reads_only_that_file_and_finds_what_a_full_one_doe
     for name in ("files", "changes", "texts", "ignorable", "left_out", "problems"):
         assert getattr(again, name) == getattr(full, name), name
     assert again.stored_bytes == full.stored_bytes and again.left_out
+
+
+def test_a_read_names_the_files_that_read_data_files(tmp_path: Path) -> None:
+    from leanwarp_cloud.sources import data_file_note, read_sources
+
+    read = 'include_str "a.txt"'
+    named = {
+        "Plain.lean": f"def a := {read}\n",
+        "Bytes.lean": "def a := include_bytes (path / name)\n",
+        "AfterComment.lean": f"/- /- b -/ -/ def a := {read} -- c\n",
+        "Strings.lean": f'def a := ("a", s!"{{id}} -- ")\ndef b := {read}\n',
+        "OneOfTwo.lean": f'def a := include_str "B.lean"\ndef b := {read}\n',
+    }
+    unnamed = {
+        "Comment.lean": f"-- {read}\n/- /- b -/ {read} -/\n/-- {read} -/\ndef a := 1\n",
+        "String.lean": 'def a := "include_str"\n',
+        "Longer.lean": "def include_str_a := 1\ndef b := a.include_str\ndef «include_str» := 1\n",
+        # A .lean file is uploaded.
+        "Lean.lean": 'def a := include_str "B.lean"\ndef b := include_str (".." / "B.lean")\n',
+        # Read two ways, or never closed: no warning it could be wrong about.
+        "Doubtful.lean": f"def a := 1 <-- {read}\n",
+        "Unclosed.lean": f"/- {read}\n",
+        "Interpolated.lean": f'def a := s!"{{id "}}" -- "}}" {read}\n',
+        "Verso.lean": f"set_option doc.verso true\n/-- {read} -/\ndef a := 1\n",
+    }
+    for name, text in {**named, **unnamed}.items():
+        (tmp_path / name).write_text(text)
+    first = read_sources(tmp_path)
+    assert first.data_readers == named.keys()
+    (tmp_path / "Plain.lean").write_text("def a := 1\n")
+    assert read_sources(tmp_path, previous=first).data_readers == named.keys() - {"Plain.lean"}
+
+    assert data_file_note(()) is None
+    assert data_file_note(named) == (
+        "5 file(s) read a data file with include_str or include_bytes (AfterComment.lean, "
+        "Bytes.lean, OneOfTwo.lean and 2 more). Data files are not supported yet: LeanWarp "
+        "uploads only .lean files, so checking these fails. Put the data in a .lean file "
+        "instead"
+    )
 
 
 def test_unreadable_files_say_why(tmp_path: Path) -> None:
@@ -564,6 +607,97 @@ def test_one_librarys_option_never_reaches_another(tmp_path):
 def test_an_executable_builds_with_its_own_options(tmp_path, name, text):
     options = _options(tmp_path, name, text)
     assert options.applied == {} and options.ignored == ("autoImplicit",)
+    # What an executable does is nothing to work on the libraries' modules.
+    assert options.of_libraries() == ProjectLeanOptions({"autoImplicit": False}, ())
+
+
+def test_a_file_is_checked_with_the_options_of_the_library_that_holds_it(tmp_path):
+    toml = """name = "p"
+srcDir = "src"
+leanOptions = { maxRecDepth = 9 }
+[[lean_lib]]
+name = "P"
+globs = ["P", "Extra.+"]
+leanOptions = { autoImplicit = false }
+[[lean_lib]]
+name = "Q"
+roots = ["Q.Deep"]
+srcDir = "q"
+leanOptions = { autoImplicit = true, warn.sorry = false }
+[[lean_lib]]
+name = "Shared"
+globs = ["Extra.Both", "Shared.*"]
+[[lean_exe]]
+name = "run-it"
+root = "Main"
+"""
+    lean = """package p where
+  srcDir := "src"
+  leanOptions := #[⟨`maxRecDepth, .ofNat 9⟩]
+lean_lib P where
+  globs := #[.one `P, `Extra.+]
+  leanOptions := #[⟨`autoImplicit, false⟩]
+@[default_target]
+lean_lib «Q» where
+  roots := #[`Q.Deep]
+  srcDir := "q"
+  leanOptions := #[⟨`autoImplicit, true⟩, ⟨`warn.sorry, false⟩]
+lean_lib Shared where
+  globs := #[`Extra.Both, Glob.andSubmodules `Shared]
+lean_exe «run-it» where
+  root := `Main
+"""
+    none = {"maxRecDepth": 9}
+    p, q = {**none, "autoImplicit": False}, {**none, "autoImplicit": True}
+    dropped = ("autoImplicit", "warn.sorry")
+    for name, text in (("lakefile.toml", toml), ("lakefile.lean", lean)):
+        options = _options(tmp_path, name, text)
+        assert (options.applied, options.ignored) == (none, dropped)
+        assert {
+            path: (options.of(path).applied, options.of(path).ignored)
+            for path in (
+                "src/P.lean",
+                "src/P/Below.lean",
+                "src/Extra/One.lean",
+                "src/Extra.lean",
+                "src/Extra/Both.lean",
+                "src/q/Q/Deep.lean",
+                "src/q/Q/Deep/Er.lean",
+                "src/q/Q.lean",
+                "src/Shared/A.lean",
+                "src/Main.lean",
+                "src/Main/Not.lean",
+                "P.lean",
+            )
+        } == {
+            "src/P.lean": (p, ()),
+            # Lake builds what is below a root its globs select.
+            "src/P/Below.lean": (p, ()),
+            "src/Extra/One.lean": (p, ()),
+            "src/Extra.lean": (none, dropped),
+            # Two libraries that build it differently.
+            "src/Extra/Both.lean": (none, dropped),
+            "src/q/Q/Deep.lean": (q, ("warn.sorry",)),
+            "src/q/Q/Deep/Er.lean": (q, ("warn.sorry",)),
+            "src/q/Q.lean": (none, dropped),
+            "src/Shared/A.lean": (none, ()),
+            "src/Main.lean": (none, ()),
+            # An executable holds its root alone, and none is outside `src`.
+            "src/Main/Not.lean": (none, dropped),
+            "P.lean": (none, dropped),
+        }
+    # A library whose modules this reader cannot tell is never taken to hold a file, and
+    # may hold any: «A.B» is one name, whose file is `A.B.lean`.
+    for unread in ("  globs := computed", "  globs := #[.one `P, `Extra.+] ++ more"):
+        options = _options(
+            tmp_path, "lakefile.lean", lean.replace("  globs := #[.one `P, `Extra.+]", unread)
+        )
+        for path in ("src/Main.lean", "src/P.lean", "src/Loose.lean"):
+            assert (options.of(path).applied, options.of(path).ignored) == (none, dropped)
+    options = _options(
+        tmp_path, "lakefile.lean", lean.replace("«Q» where\n  roots := #[`Q.Deep]", "«A.B» where")
+    )
+    assert options.of("src/q/A/B.lean").applied == none
 
 
 def test_a_library_overrides_the_packages_option_as_lake_does(tmp_path):

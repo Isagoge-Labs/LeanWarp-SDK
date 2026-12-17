@@ -377,6 +377,15 @@ def test_a_rejected_write_says_it_is_not_retryable_and_keeps_its_key(monkeypatch
         ([httpx.PoolTimeout("busy"), refused(422, code="unsupported_bundle")], False),
         (
             [
+                refused(408, code="request_body_timeout"),
+                refused(503, code="ingress_busy"),
+                refused(422, code="unsupported_bundle"),
+            ],
+            False,
+        ),
+        ([refused(503), refused(422, code="unsupported_bundle")], True),
+        (
+            [
                 httpx.ConnectError("refused"),
                 httpx.Response(201, headers={"Content-Encoding": "gzip"}, content=b"x"),
             ],
@@ -390,6 +399,8 @@ def test_a_rejected_write_says_it_is_not_retryable_and_keeps_its_key(monkeypatch
         "connect-timeout",
         "lost-reply",
         "no-pooled-connection",
+        "never-read",
+        "unavailable",
         "never-connected-then-compressed",
         "lost-then-garbled",
     ],

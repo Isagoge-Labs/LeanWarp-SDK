@@ -30,6 +30,7 @@ library.
 | Declarations | The declarations a file adds, with their types and dependencies. | `leanwarp declarations` |
 | Check files | Up to 64 files checked in one operation. | `leanwarp check-files` |
 | Verify batch | Up to 64 inline proofs checked in one operation, without uploading them as files; each result keeps its `custom_id`. | `leanwarp verify-batch` |
+| Analyze | A Lean program of yours, or LeanWarp's `exports`, run over the built modules of the project or its packages (such as Mathlib), its records kept as JSON Lines on your machine; a rerun continues where it stopped. | `leanwarp analyze` |
 | Verify a dataset | Every proof in a dataset verified against its own statement, over several workspaces, with verdicts streamed to a file and a rerun resuming where it stopped. | Python `verify_many` |
 
 For a hole-free proof in `Main.lean`, inspect the start of `exact` on line 2.
@@ -59,7 +60,7 @@ repair or simplification edits complete, with no axiom beyond Lean's own.
 
 ## Set up in three steps
 
-New connections require LeanWarp SDK 0.2.17 or later.
+New connections require LeanWarp SDK 0.2.18 or later.
 
 **1. Install.** In a terminal, with [uv](https://docs.astral.sh/uv/getting-started/installation/):
 
@@ -252,6 +253,13 @@ In a Lake project, a draft check (`check --draft`, `check-files --draft`), `insp
 `try-tactics`, `holes` and `proof-states` may
 reuse an older build of an imported file that reads another file as text (such as
 with `include_str`). A strict check, `verify` and every other operation never do.
+
+After an edit, a strict check or `verify` builds again the imports you changed
+and what imports them. Of the others that differ from the base, it keeps those already
+built on this worker, unless their code, or that of a project file or a package
+built for you that they import, could read another file: `include_str`, `#eval`,
+file access, or its own macros, elaborators or tactics. If the target of a
+`verify` could read one, it keeps none of them.
 
 Files that Lean reads while compiling, such as with `include_str`, are not
 uploaded, so a check that needs one fails with a message saying so.

@@ -19,7 +19,7 @@ from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
 
 from .amounts import validate_spending_cap
@@ -27,6 +27,7 @@ from .budget import money_stop, room_note, stop_now, summarized, usd
 from .check_cache import CheckCache, build_reads, file_keys
 from .check_run import cut_off, requeued
 from .client import (
+    BUILD_EXAMPLE,
     DEFAULT_CONNECT_TIMEOUT_SECONDS,
     MAX_BATCH_FILES,
     MAX_FEEDBACK_DETAILS,
@@ -48,6 +49,7 @@ from .edits import EDITING_KINDS, edited_sha256, edited_source
 from .environment import (
     ProjectInputs,
     changed_observations,
+    found_nothing,
     lake_root,
     lakefile_part,
     project_inputs,
@@ -56,6 +58,7 @@ from .environment import (
     subfolder_problem,
 )
 from .errors import (
+    UNREAD_CODES,
     EditError,
     LeanWarpCloudError,
     LeanWarpError,
@@ -71,6 +74,7 @@ from .outcome import (
     BATCH_COUNTERS,
     MAX_FILE_TIMEOUT_SECONDS,
     OperationOutcome,
+    SplitBatch,
     batch_status,
     financially_stopped,
     judge_batch,
@@ -81,7 +85,12 @@ from .outcome import (
     startup_in_queue,
 )
 from .outcome import progress as execution_progress
-from .project import listed_toolchains, newest_toolchain, project_lean_options
+from .project import (
+    ProjectLeanOptions,
+    listed_toolchains,
+    newest_toolchain,
+    project_lean_options,
+)
 from .resources import published_worker_resources
 from .sources import (
     BASE_NAME,
@@ -91,12 +100,16 @@ from .sources import (
     Listing,
     Sources,
     UploadPlan,
+    data_file_note,
     inside_project,
     module_path_problem,
     plan_upload,
     read_file,
     read_sources,
 )
+
+if TYPE_CHECKING:
+    from .analysis import Analysis
 
 _MAX_JOURNAL_BYTES = 8 * 1024 * 1024
 _MAX_CACHE_BYTES = 4096
@@ -164,8 +177,17 @@ class ProjectSession:
     Closing the HTTP client does not stop paid compute.
     """
 
-    def __init__(self, cloud: LeanWarpCloud, root: str | Path = ".") -> None:
+    def __init__(
+        self,
+        cloud: LeanWarpCloud,
+        root: str | Path = ".",
+        *,
+        warn: Callable[[str], None] | None = None,
+    ) -> None:
         self.cloud = cloud
+        # Told what the project's files will fail on, before any paid work, unless a
+        # connect's progress says it.
+        self._warning = warn
         # The path as the caller named it, through any link: a connect holds to it.
         self._asked = Path(root).absolute()
         self.root = Path(root).resolve(strict=True)
@@ -530,13 +552,17 @@ class ProjectSession:
     def _environment(self, state: dict[str, Any]) -> ProjectInputs:
         """Refuse to run a project whose toolchain, lakefile, lockfile or path
         dependencies changed since it connected: they define its environment. The
-        inputs read are returned."""
+        inputs read are returned, of their files only the lakefile: a dependency's
+        sources would stay in memory beside the next read's."""
         inputs = self._inputs(state)
         changed = self._changed_environment(state, inputs)
         if changed is None:
-            return inputs
+            kept = inputs.request.get("lakefile", {}).get("sha256")
+            blobs = {digest: blob for digest, blob in inputs.blobs.items() if digest == kept}
+            return replace(inputs, blobs=blobs, names=None)
         if changed and _base(state) is not None:
-            raise SessionError(base_changed(changed, connected=True), code="base.changed")
+            found = found_nothing(state.get("input_observations", {}))
+            raise SessionError(base_changed(changed, found, connected=True), code="base.changed")
         raise SessionError(
             "the project's toolchain, lakefile, lockfile or path dependencies changed "
             "since it was connected; run `leanwarp stop`, `leanwarp disconnect` and "
@@ -576,8 +602,9 @@ class ProjectSession:
                 return None
             raise
 
-    @staticmethod
-    def _checked_operation(state: Mapping[str, Any], result: dict[str, Any]) -> dict[str, Any]:
+    def _checked_operation(
+        self, state: Mapping[str, Any], result: dict[str, Any]
+    ) -> dict[str, Any]:
         # Workspace sync can advance revision after submission. Compare against
         # the saved submission, not the workspace's current revision. Older
         # journals have no operation_revision; keep their existing ID binding.
@@ -594,7 +621,7 @@ class ProjectSession:
                 "LeanWarp returned a different operation than this project submitted; "
                 "run `leanwarp status`"
             )
-        return result
+        return self._noted(result)
 
     def _checked_named(
         self, state: Mapping[str, Any], operation_id: str | None, result: dict[str, Any]
@@ -606,7 +633,27 @@ class ProjectSession:
             raise SessionError(f"operation {operation_id} belongs to another workspace")
         if not _same_base(state, result):
             raise SessionError(f"operation {operation_id} ran on another base than this project's")
-        return result
+        return self._noted(result)
+
+    def _noted(self, operation: dict[str, Any]) -> dict[str, Any]:
+        """The latest operation with the Lean options its lakefile sets that it ran
+        without, in ``lean_options_ignored``: a ``check_files`` row's on that row."""
+        ignored = self._submitted(str(operation.get("operation_id"))).get("lean_options_ignored")
+        if not isinstance(ignored, dict) or not ignored:
+            return operation
+        if operation.get("kind") != "check_files":
+            return {**operation, "lean_options_ignored": next(iter(ignored.values()))}
+        result = OperationOutcome(operation).result or {}
+        if not isinstance(rows := result.get("results"), list):
+            return operation
+        rows = [
+            _with_ignored(row, ignored.get(row.get("file"))) if isinstance(row, dict) else row
+            for row in rows
+        ]
+        return {
+            **operation,
+            "result": {**operation["result"], "result": {**result, "results": rows}},
+        }
 
     def connect(
         self,
@@ -764,12 +811,19 @@ class ProjectSession:
                 # label here, as the service names it in its answer.
                 base = base or attached["base"]["name"]
             selected = sorted(set(libraries or ()))
+            said: list[str] = []
+
+            def report(observed: Mapping[str, Any]) -> None:
+                said.extend(observed.get("notes") or ())
+                if progress is not None:
+                    progress(observed)
+
             try:
                 environment = self.cloud.connect_environment(
                     self.root,
                     retry=retry,
                     timeout=timeout,
-                    progress=progress,
+                    progress=report,
                     libraries=selected,
                     mathlib=mathlib,
                     base=base or DEFAULT_BASE,
@@ -822,7 +876,14 @@ class ProjectSession:
             # What the first sync would refuse, before a worker is started for it.
             sources = self._sources(state, confirm=False)
             missing = sorted(path for path, digest in sources.changes.items() if digest is None)
-            note = {"note": _missing_note(state, missing)} if missing else {}
+            data = data_file_note(sources.data_readers)
+            if data not in said:
+                self._warn(data)
+            notes = [
+                *([_missing_note(state, missing)] if missing else ()),
+                *([data] if data else ()),
+            ]
+            note = {"note": ". ".join(notes)} if notes else {}
             if workspace_id is not None:
                 attached = self._attach(state, journal, workspace_id, max_spend_microusd)
                 return self._started(state, attached, held, **note)
@@ -915,6 +976,12 @@ class ProjectSession:
             **({} if note is None else {"spending_note": note}),
             **({} if capacity is None else {"capacity_note": capacity}),
         }
+
+    def _warn(self, note: str | None) -> None:
+        """Tell the caller of a warning; whatever its callback raises, the work goes on."""
+        if note is not None and self._warning is not None:
+            with suppress(Exception):
+                self._warning(note)
 
     def spending_note(self) -> str | None:
         """A warning when what work can still commit, under any limit or in credit, is
@@ -1291,7 +1358,6 @@ class ProjectSession:
         versions = self.cloud.versions()
         resources = self.cloud.resources()
         report: dict[str, Any] = {
-            "toolchains": listed_toolchains(versions),
             **published_worker_resources(resources),
             "connected": bool(state.get("workspace_id")),
             "recovery_required": state.get("pending") is not None,
@@ -1348,7 +1414,11 @@ class ProjectSession:
                 **report,
                 "compatible": False,
                 "message": (
-                    base_changed(changed, connected=True)
+                    base_changed(
+                        changed,
+                        found_nothing(state.get("input_observations", {})),
+                        connected=True,
+                    )
                     if changed and _base(state) is not None
                     else "the project's toolchain, lakefile, lockfile or path dependencies "
                     "changed; stop, disconnect and reconnect"
@@ -1366,22 +1436,24 @@ class ProjectSession:
         _refuse_subfolder(self.root)
         with self._locked() as state:
             self._settle(state)
-            return self._sync(state)
+            return self._sync(state)[0]
 
-    def _sync(self, state: dict[str, Any]) -> dict[str, Any]:
-        update, hashes = self._source_update(state)
+    def _sync(self, state: dict[str, Any]) -> tuple[dict[str, Any], ProjectInputs]:
+        """The sync's receipt, and the validated inputs it read."""
+        update, hashes, inputs = self._source_update(state)
         if update is None:
-            return {"workspace_id": self._workspace(state), "revision": state["revision"]}
-        return self._request(state, "sync_files", update, hashes=hashes)
+            receipt = {"workspace_id": self._workspace(state), "revision": state["revision"]}
+            return receipt, inputs
+        return self._request(state, "sync_files", update, hashes=hashes), inputs
 
     def _source_update(
         self, state: dict[str, Any]
-    ) -> tuple[dict[str, Any] | None, dict[str, str | None]]:
-        """The update this project's sources need, or None, and the changes it leaves
-        the workspace with, by hash."""
+    ) -> tuple[dict[str, Any] | None, dict[str, str | None], ProjectInputs]:
+        """The update this project's sources need, or None, the changes it leaves the
+        workspace with, by hash, and the validated inputs."""
         _check_apply_recovery(self.directory)
         workspace = self._workspace(state)
-        self._environment(state)
+        inputs = self._environment(state)
         # Files the configuration read are supplied by the environment as the
         # build read them, not by workspace sources. Validate their observations
         # above before omitting them. A listed directory fixes its entries, not the contents
@@ -1389,7 +1461,8 @@ class ProjectSession:
         sources = self._sources(state)
         upload, delete, restore = _update(state, sources, state["files"])
         if not (upload or delete or restore):
-            return None, sources.changes
+            return None, sources.changes, inputs
+        self._warn(data_file_note(sources.data_readers.intersection(upload)))
         update: dict[str, Any] = {
             "workspace_id": workspace,
             "expected_revision": state["revision"],
@@ -1398,7 +1471,7 @@ class ProjectSession:
         }
         if restore:
             update["restore_paths"] = restore
-        return update, sources.changes
+        return update, sources.changes, inputs
 
     def submit(
         self,
@@ -1410,13 +1483,25 @@ class ProjectSession:
         retention: Retention | None = None,
         _pinned: _Pin | None = None,
         _folder: Pin | None = None,
+        _batch: Sequence[str] = (),
+        _analysis: Path | None = None,
     ) -> dict[str, Any]:
         """Sync acknowledged source, then submit without hiding a second paid operation.
 
         ``_pinned`` submits only in that workspace, on that base, at that revision, with
         nothing to sync: otherwise nothing is sent and ``_Superseded`` is raised.
         ``_folder`` is the project folder to submit from: never another put at its path
-        since."""
+        since.
+
+        ``_batch`` are the files this batch is split from, refused as one.
+
+        ``_analysis`` is the folder of the analysis an ``analyze`` is for: the operation
+        is kept there as it is accepted, even by another command's resend.
+
+        A file is checked with the Lean options of the library that holds it, unless the
+        payload names ``lean_options``. A ``check_files`` whose files build with different
+        ones takes an operation for each, so it is refused here: `submit_and_wait` splits
+        it."""
         if _folder is not None:
             # Before anything else reads the path, whatever is at it now.
             try:
@@ -1431,7 +1516,8 @@ class ProjectSession:
             raise UsageError('retention must be "standard" or "short"')
         _check_timeout(timeout_seconds)
         asked, timeout_seconds = timeout_seconds, execution_timeout(kind, payload, timeout_seconds)
-        named = payload.get("files") if kind == "check_files" else [payload.get("file")]
+        files = payload.get("files") if kind == "check_files" else [payload.get("file")]
+        named = _batch or files
         unnamed = [
             file
             for file in (named if isinstance(named, list | tuple) else ())
@@ -1460,7 +1546,7 @@ class ProjectSession:
             # sent again on this configuration stays in the journal to recover.
             with _superseding(_pinned):
                 settled = self._settle(state)
-                update, hashes = self._source_update(state)
+                update, hashes, _ = self._source_update(state)
             if _pinned is not None and (update is not None or _pin(state) != _pinned):
                 raise _Superseded
             if (
@@ -1471,7 +1557,27 @@ class ProjectSession:
                 self._refuse_unheld(state, named, hashes, update)
             # The options are read from the very lakefile the environment was judged by.
             with _superseding(_pinned):
-                options = self._environment(state).lean_options.applied
+                lakefile = self._environment(state).lean_options
+            if kind == "analyze":
+                # Its modules are in any of the libraries, never in an executable.
+                lakefile = lakefile.of_libraries()
+            groups = _option_groups(lakefile, files, payload)
+            if len(groups) > 1:
+                raise UsageError(
+                    "these files belong to libraries with different Lean options, and an "
+                    "operation checks with one set: submit each group on its own, or use "
+                    "submit_and_wait"
+                )
+            options = lakefile.of(groups[0][0] if groups else None).applied
+            # What the result says each file, or a proof in none, was checked without.
+            ignored: dict[str, list[str]] = {}
+            for path in files if isinstance(files, list | tuple) else [None]:
+                own = lakefile.of(path)
+                given = payload.get("lean_options", own.applied)
+                # One that is not an object is the service's to refuse.
+                sent = given.keys() if isinstance(given, Mapping) else ()
+                if names := sorted({*own.applied, *own.ignored}.difference(sent)):
+                    ignored[str(path or "")] = names
             body: dict[str, Any] = {
                 "workspace_id": self._workspace(state),
                 "kind": kind,
@@ -1507,9 +1613,18 @@ class ProjectSession:
                         code="operation_running",
                     )
             if update is None:
-                return self._request(state, "submit", body, pinned=_pinned)
+                return self._request(
+                    state, "submit", body, pinned=_pinned, ignored=ignored, analysis=_analysis
+                )
             # Changed sources travel with the operation: one request, not two.
-            return self._request(state, "run", {**update, **body}, hashes=hashes)
+            return self._request(
+                state,
+                "run",
+                {**update, **body},
+                hashes=hashes,
+                ignored=ignored,
+                analysis=_analysis,
+            )
 
     def submit_and_wait(
         self,
@@ -1522,12 +1637,18 @@ class ProjectSession:
         retention: Retention | None = None,
         _pinned: _Pin | None = None,
         _folder: Pin | None = None,
+        _batch: Sequence[str] = (),
+        _to_end: bool = False,
     ) -> dict[str, Any]:
         """Submit, then poll briefly for the result in the same call.
 
         An acknowledged submission is durable, so neither an expired wait nor a
         failed poll raises: the still-running operation is returned and the caller
         continues with wait(). Polling never cancels server work.
+
+        A ``check_files`` whose files belong to libraries with different Lean options
+        runs as one operation for each set of options, in turn, and comes back as one
+        result (see `_split_batch`): ``_to_end`` waits for each to finish.
         """
         if (
             isinstance(wait_seconds, bool)
@@ -1540,15 +1661,18 @@ class ProjectSession:
             )
         # The folder it submits from, and the only one it notes the result in.
         folder = _folder or Pin.now(self.root)
-        operation = self.submit(
-            kind,
-            payload,
-            resource_profile=resource_profile,
-            timeout_seconds=timeout_seconds,
-            retention=retention,
-            _pinned=_pinned,
-            _folder=folder,
-        )
+        asked: dict[str, Any] = {
+            "resource_profile": resource_profile,
+            "timeout_seconds": timeout_seconds,
+            "retention": retention,
+            "_folder": folder,
+        }
+        if kind == "check_files":
+            lakefile = project_lean_options(self.root)
+            groups = _option_groups(lakefile, payload.get("files"), payload)
+            if len(groups) > 1:
+                return self._split_batch(groups, payload, None if _to_end else wait_seconds, asked)
+        operation = self.submit(kind, payload, _pinned=_pinned, _batch=_batch, **asked)
         if wait_seconds == 0 or operation.get("state") in _TERMINAL_STATES:
             self._note_finished(operation, folder)
             return operation
@@ -1570,6 +1694,161 @@ class ProjectSession:
         self._note_finished(latest, folder)
         return latest
 
+    def _split_batch(
+        self,
+        groups: list[list[str]],
+        payload: Mapping[str, Any],
+        wait_seconds: float | None,
+        asked: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """One ``check_files`` operation for each of ``groups``, in turn and at one
+        revision, as the result one operation of all their files would have: every row in
+        the order asked for, with ``operations`` naming each operation.
+
+        Within ``wait_seconds``, or without a limit when None. One still running then is
+        the result's ``operation_id``, for `wait` to collect. ``not_sent`` lists the files
+        of the groups after it, or after one that a changed file, a refusal, a spending
+        limit or the credit stopped, and ``stopped`` says why.
+        """
+        files = payload["files"]
+        if not len(set(files)) == len(files) <= MAX_BATCH_FILES:
+            # As the service refuses one operation of them.
+            raise UsageError(f"check_files takes up to {MAX_BATCH_FILES} different files")
+        started = time.monotonic()
+        limit = execution_timeout("check_files", payload, asked["timeout_seconds"])
+        shown: dict[str, Any] = {"kind": "check_files", "state": "completed", "operations": []}
+        rows: dict[object, dict[str, Any]] = {}
+        pinned: _Pin | None = None
+        waiting = deque(groups)
+        while waiting and "stopped" not in shown:
+            left = 0.0 if wait_seconds is None else wait_seconds - (time.monotonic() - started)
+            try:
+                operation = self.submit_and_wait(
+                    "check_files",
+                    {**payload, "files": waiting[0]},
+                    wait_seconds=max(0.0, left),
+                    _pinned=pinned,
+                    _batch=files,
+                    **asked,
+                )
+            except (_Superseded, LeanWarpError) as error:
+                if pinned is None:
+                    raise
+                why = str(error) or "a project file changed since this check began"
+                shown["stopped"] = f"{why}; check the files in `not_sent` again"
+                break
+            waiting.popleft()
+            if wait_seconds is None and not OperationOutcome(operation).terminal:
+                # One that cannot be read to its end is reported as still running.
+                with suppress(LeanWarpError):
+                    operation = self.wait(
+                        timeout=block_seconds(limit), operation_id=operation["operation_id"]
+                    )
+            ended = summary(reported(operation))
+            shown["operations"].append(ended)
+            pinned = (
+                operation["workspace_id"],
+                operation.get("base_sha256"),
+                operation["revision"],
+            )
+            shown.update(zip(("workspace_id", "base_sha256", "revision"), pinned, strict=True))
+            entries = (OperationOutcome(operation).result or {}).get("results")
+            rows |= {row.get("file"): row for row in entries or () if isinstance(row, dict)}
+            if not OperationOutcome(operation).terminal:
+                shown.update(
+                    operation_id=operation["operation_id"],
+                    state=operation.get("state"),
+                    stopped="an operation is still running: `leanwarp wait` collects it"
+                    + ("; then check the files in `not_sent`" if waiting else ""),
+                )
+            elif financially_stopped(operation):
+                shown.update(money_stop=ended["money_stop"], stopped=ended["stopped"])
+        if waiting:
+            shown["not_sent"] = [file for group in waiting for file in group]
+        unchecked = {"status": "not_checked", "diagnostics": []}
+        results = [rows.get(file, {"file": file, **unchecked}) for file in files]
+        counts = {
+            name: sum(row.get("status") in statuses for row in results)
+            for name, statuses in BATCH_COUNTERS.items()
+        }
+        result = {
+            "status": batch_status(counts, entries=len(files)),
+            "strict": payload.get("strict", True),
+            **counts,
+            "results": results,
+        }
+        return SplitBatch(**shown, result={"result": result})
+
+    def analyze(
+        self,
+        analyzer: str,
+        modules: Sequence[str],
+        *,
+        imports: Sequence[str] = (),
+        timeout: int | None = None,
+        retry_failed: bool = False,
+        output: str | Path | None = None,
+        wait_seconds: float | None = None,
+        on_progress: Callable[[dict[str, int]], None] | None = None,
+    ) -> Analysis:
+        """Run a Lean program over built modules, one at a time, and keep its data here.
+
+        ``analyzer`` is a ``.lean`` file of the project that defines one public
+        ``analyze : Name → MetaM (Array a)`` (``a`` with a ``ToJson``), or ``"exports"``,
+        LeanWarp's own. ``modules`` names modules, each exactly or as ``Prefix.*``, of the
+        project or of its packages; ``imports`` others it can look at. ``timeout`` is the
+        seconds each module has (60 by default, at most 300).
+
+        Each page is written below ``.leanwarp/analyses`` (or in ``output``) before the
+        next is asked for. The same call continues an analysis that ended early, however
+        it did, and asks only for what is not here; ``retry_failed`` first runs the
+        modules that failed again. After a change of a source it reads, it starts again
+        in the same folder, what it had kept in a folder below. ``wait_seconds`` bounds
+        this call, not the work.
+        """
+        from .analysis import run
+
+        return run(
+            self,
+            analyzer,
+            modules,
+            imports=imports,
+            timeout=timeout,
+            retry_failed=retry_failed,
+            output=output,
+            wait_seconds=wait_seconds,
+            on_progress=on_progress,
+        )
+
+    def _settle_now(self) -> None:
+        """Send again a request another command left, before acting on a newer one."""
+        with self._locked() as state:
+            self._settle(state)
+
+    def _sent_analysis(self, operation_id: str) -> tuple[dict[str, Any], bool] | None:
+        """An analysis sent from here, and whether the project's sources are still those
+        it runs on. None once LeanWarp no
+        longer has it, or this project has another workspace or base."""
+        with self._locked() as state:
+            try:
+                operation = self._checked_named(
+                    state, operation_id, self.cloud.operation(operation_id)
+                )
+            except SessionError:
+                return None
+            except LeanWarpCloudError as error:
+                if error.status == 404 and error.code == "not_found":
+                    return None
+                raise
+            update, _, _ = self._source_update(state)
+            return operation, update is None and operation["revision"] == state["revision"]
+
+    def _read_analysis(self, operation_id: str) -> None:
+        """An analysis's answer, its records kept here, needs no room in the account's
+        history."""
+        with suppress(LeanWarpCloudError, LeanWarpTransportError):
+            self.cloud.delete_operation(operation_id)
+
     def _note_finished(self, operation: Mapping[str, Any], folder: Pin) -> None:
         """Remember a finished operation so the next submission need not read it.
 
@@ -1590,7 +1869,12 @@ class ProjectSession:
         hashes: Mapping[str, str | None] | None = None,
         idempotency_key: str | None = None,
         pinned: _Pin | None = None,
+        ignored: Mapping[str, list[str]] | None = None,
+        analysis: Path | None = None,
     ) -> dict[str, Any]:
+        """Journal the request, then send it. ``ignored`` are the Lean options a
+        submission's files are checked without, for its result to name; ``analysis``
+        the folder of the analysis it is for."""
         pending = {
             "method": method,
             # Own the JSON snapshot before saving or sending it. Caller-owned
@@ -1598,18 +1882,26 @@ class ProjectSession:
             "arguments": json.loads(json.dumps(arguments, ensure_ascii=False, allow_nan=False)),
             "idempotency_key": idempotency_key or uuid4().hex,
             "hashes": None if hashes is None else dict(hashes),
+            **({"lean_options_ignored": ignored} if ignored else {}),
+            **({"analysis": str(analysis)} if analysis is not None else {}),
         }
         state["pending"] = pending
         # Nothing is sent yet: a pinned batch that cannot record it stops there.
         with _superseding(pinned):
             self._save(state)
-        return self._replay(state, pinned=pinned)
+        return self._replay(state, pinned=pinned, first=True)
 
     def _replay(
-        self, state: dict[str, Any], *, deliberate: bool = False, pinned: _Pin | None = None
+        self,
+        state: dict[str, Any],
+        *,
+        deliberate: bool = False,
+        pinned: _Pin | None = None,
+        first: bool = False,
     ) -> dict[str, Any]:
-        """Send the journaled request. A resend of a pinned submission whose
-        configuration changed raises ``_Superseded``; the journal keeps the request."""
+        """Send the journaled request, never sent before if ``first``. A resend of a
+        pinned submission whose configuration changed raises ``_Superseded``; the
+        journal keeps the request."""
         pending = state["pending"]
         if (
             not isinstance(pending, dict)
@@ -1656,15 +1948,22 @@ class ProjectSession:
         except LeanWarpCloudError as error:
             # Definite rejection has no accepted effect. Auth/transient/ambiguous
             # errors keep the intent recoverable, including a rotated key later.
-            if error.status in {400, 404, 409, 413, 422}:
+            rejected = error.status in {400, 404, 409, 413, 422}
+            unread = error.code in UNREAD_CODES
+            if unread:
+                # Only an earlier attempt can have taken effect. Reading the files back
+                # settles an update; work it may have started stays to be resent.
+                rejected = (first and not error.resent) or method == "sync_files"
+            if rejected:
                 # A pinned batch that cannot record the refusal stops there, the
                 # request still in the journal to settle.
                 with _superseding(pinned):
-                    if method == "run":
-                        self._settle_rejected_run(state, pending)
+                    if method == "run" or (unread and method == "sync_files"):
+                        self._settle_rejected_update(state, pending)
                     else:
                         state["pending"] = None
                         self._save(state)
+            self._name_own_operation(state, error)
             raise
         if method == "run":
             result = self._ran_operation(pending, result)
@@ -1713,7 +2012,11 @@ class ProjectSession:
             # Inline proofs (verify_batch) name no source file.
             file = payload.get("file")
             sources = files if files is not None else [file] if isinstance(file, str) else []
-            record = {"operation_id": result["operation_id"], "sources": sources}
+            record = {
+                "operation_id": result["operation_id"],
+                "sources": sources,
+                "lean_options_ignored": pending.get("lean_options_ignored"),
+            }
         # Accepted: a pinned batch that cannot record it stops there, its request kept
         # in the journal as it was sent, to be recovered with the same key.
         with _superseding(pinned):
@@ -1721,9 +2024,40 @@ class ProjectSession:
                 # Keep the exact request replayable until its apply binding is durable.
                 # Replaying after either write is interrupted uses the same key.
                 self._write(self.submitted, json.dumps(record, ensure_ascii=False).encode("utf-8"))
+                if isinstance(pending.get("analysis"), str):
+                    from .analysis import sent
+
+                    named = pending.get("lean_options_ignored") or {}
+                    ignored = [*named.get("", ())]
+                    # Until its folder keeps it, the request stays in the journal to resend.
+                    sent(Path(pending["analysis"]), result["operation_id"], payload, ignored)
             state["pending"] = None
             self._save(state)
-        return result
+        return self._noted(result) if method in {"submit", "run"} else result
+
+    def _name_own_operation(self, state: Mapping[str, Any], error: LeanWarpCloudError) -> None:
+        """Have a ``workspace_busy`` refusal name the running operation when it is this
+        project's own latest, such as one a resend just started; another client's, or one
+        that cannot be read, leaves the refusal as it came."""
+        own = state.get("operation_id")
+        if (error.status, error.code) != (409, "workspace_busy") or not own:
+            return
+        if self._cached("finished_operation") == own:
+            return
+        with suppress(LeanWarpError):
+            # One brief try: the project's lock is held, and the refusal stands without it.
+            deadline = time.monotonic() + _QUICK_READ_SECONDS
+            read = self.cloud._read_operation(own, deadline, 0, retry=False)
+            running = self._checked_operation(state, read)
+            if running.get("state") in _TERMINAL_STATES:
+                return
+            error.message = (
+                f"this project's own earlier request is still running: operation {own} "
+                f"({running.get('kind')}). Wait for it with `leanwarp wait` (to stop it, run "
+                "`leanwarp cancel` first), then run this command again"
+            )
+            error.args = (error.message,)
+            error.details["operation_id"] = own
 
     @staticmethod
     def _ran_operation(pending: Mapping[str, Any], result: Mapping[str, Any]) -> dict[str, Any]:
@@ -1743,14 +2077,14 @@ class ProjectSession:
             return {}
         return operation
 
-    def _settle_rejected_run(self, state: dict[str, Any], pending: Mapping[str, Any]) -> None:
-        """Learn from the service whether a rejected combined request committed its sources.
+    def _settle_rejected_update(self, state: dict[str, Any], pending: Mapping[str, Any]) -> None:
+        """Learn from the service whether a rejected request's update was committed.
 
-        The update commits before the submission, so a rejection can follow a
-        committed update or none at all. The manifest says which, and the project
-        adopts only what the service already holds: a rejection never writes. That
-        read replaces the rejected intent in one save, so if it fails, recovery
-        retries the read and nothing else.
+        A combined request's update commits before its submission, and an earlier
+        attempt may have been accepted, so a rejection can follow a committed update or
+        none at all. The manifest says which, and the project adopts only what the
+        service already holds: a rejection never writes. That read replaces the rejected
+        intent in one save, so if it fails, recovery retries the read and nothing else.
         """
         arguments = pending["arguments"]
         state["pending"] = {
@@ -1797,23 +2131,28 @@ class ProjectSession:
         self._save(state)
         return {"workspace_id": workspace_id, "revision": state["revision"]}
 
-    def _submitted_sources(self, operation_id: str) -> list[str]:
-        """The files this project asked the operation about, or none if unknown."""
+    def _submitted(self, operation_id: str) -> dict[str, Any]:
+        """What this project recorded of the operation as it submitted it, or nothing if
+        it is not the latest."""
         try:
             fd = os.open(self.submitted, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         except OSError:  # Absent, or a link: no record.
-            return []
+            return {}
         with os.fdopen(fd, "rb") as stream:
             if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-                return []
+                return {}
             raw = stream.read(_MAX_JOURNAL_BYTES + 1)
         try:
             record = json.loads(raw)
         except ValueError:
-            return []
+            return {}
         if not isinstance(record, dict) or record.get("operation_id") != operation_id:
-            return []
-        sources = record.get("sources")
+            return {}
+        return record
+
+    def _submitted_sources(self, operation_id: str) -> list[str]:
+        """The files this project asked the operation about, or none if unknown."""
+        sources = self._submitted(operation_id).get("sources")
         if not isinstance(sources, list):
             return []
         return [source for source in sources if isinstance(source, str)]
@@ -2128,7 +2467,7 @@ class ProjectSession:
                     f"{file} changed locally after the result was computed; run it again"
                 )
             try:
-                uploaded = self._sync(state)
+                uploaded, _ = self._sync(state)
             except LeanWarpCloudError as error:
                 if error.code != "revision_conflict":
                     raise
@@ -2355,7 +2694,9 @@ class ProjectSession:
 
         Files go in sorted order, up to 64 to a ``check_files`` operation, each run
         to completion before the next, since a workspace runs one operation at a
-        time. ``file_timeout`` bounds each file's own Lean work, in seconds (the
+        time. Files of libraries with different Lean options go in different operations,
+        and a row's ``lean_options_ignored`` names the lakefile's options its file was
+        checked without. ``file_timeout`` bounds each file's own Lean work, in seconds (the
         operations' default, 60, when None); ``timeout_seconds`` bounds each
         operation (a strict one's default is `STRICT_CHECK_SECONDS`). The counts
         (`passed`, `failed`, `unchecked_packages`, `timed_out`,
@@ -2375,7 +2716,8 @@ class ProjectSession:
         succeeded) and ``waited_seconds``, and ``stopped`` says so and what to
         run. A file whose path is no module
         LeanWarp can check has a local ``not_checked`` row with the path problem.
-        ``cannot_check`` lists those same files.
+        ``cannot_check`` lists those same files. Each of ``operations`` has the service's
+        ``timing``, and the report's own adds up its main parts (see `_batches_timing`).
         If a project file or its configuration changes between batches, the rest
         are ``not_checked`` and ``stopped`` says why, and which files still wait to
         be checked again alone.
@@ -2427,7 +2769,8 @@ class ProjectSession:
             closing.enter_context(self._one_scan(strict=strict))
             with self._locked() as state:
                 self._settle(state)
-                self._sync(state)
+                inputs = self._sync(state)[1]
+                lakefile = inputs.lean_options
                 workspace, revision = self._workspace(state), state["revision"]
                 pinned = _pin(state)
                 held = self._held(state)
@@ -2488,7 +2831,7 @@ class ProjectSession:
                 keys = (
                     {}
                     if identity is None
-                    else self._file_keys(state, identity, files, snapshot, project, built)
+                    else self._file_keys(state, inputs, identity, files, snapshot, project, built)
                 )
                 self._command.capture = None
                 cached = record.answers(keys) if cache else {}
@@ -2496,8 +2839,15 @@ class ProjectSession:
 
             def finish() -> None:
                 """The report's last touches, however it ends: its rows in the project's
-                order, and how to give files that timed out longer."""
-                report["results"].sort(key=lambda entry: entry["file"])
+                order, the options each was checked without, and how to give files that
+                timed out longer. A batch is sent only while the lakefile read above is
+                the project's, so its options are those of every row, reused or not."""
+                if timing := _batches_timing(report["operations"]):
+                    report["timing"] = timing
+                report["results"] = [
+                    _with_ignored(entry, lakefile.of(entry["file"]).ignored)
+                    for entry in sorted(report["results"], key=lambda entry: entry["file"])
+                ]
                 if not report["timed_out"]:
                     return
                 spent = file_timeout or 60
@@ -2708,7 +3058,10 @@ class ProjectSession:
             def counted(operation: dict[str, Any], files: list[str]) -> list[Any] | None:
                 """The operation's entries, if they count for this report; recorded."""
                 outcome = OperationOutcome(operation)
-                report["operations"].append(summary(reported(operation)))
+                timing = operation.get("timing")
+                report["operations"].append(
+                    {**summary(reported(operation)), **({"timing": timing} if timing else {})}
+                )
                 result = outcome.result or {}
                 entries = result.get("results")
                 counts = [result.get(name) for name in _COUNTS]
@@ -2755,8 +3108,9 @@ class ProjectSession:
             # The batches to send, in order, each with whether it holds files a batch's
             # time limit cut off: the project's, then those files again.
             queue: deque[tuple[list[str], bool]] = deque(
-                (pending[start : start + MAX_BATCH_FILES], False)
-                for start in range(0, len(pending), MAX_BATCH_FILES)
+                (group[start : start + MAX_BATCH_FILES], False)
+                for group in lakefile.groups(pending)
+                for start in range(0, len(group), MAX_BATCH_FILES)
             )
             # The rows of files cut off and sent again, until a batch decides them.
             cut_rows: dict[str, dict[str, Any]] = {}
@@ -2966,6 +3320,7 @@ class ProjectSession:
     def _file_keys(
         self,
         state: dict[str, Any],
+        inputs: ProjectInputs,
         identity: str,
         files: Collection[str],
         snapshot: Mapping[str, Any],
@@ -2983,7 +3338,6 @@ class ProjectSession:
         if project.get("built") != project.get("modules"):
             built = None
         try:
-            inputs = self._environment(state)
             workspace = self._workspace(state)
             if snapshot:
                 revision, listed = self._parse_manifest(state, workspace, snapshot)
@@ -3004,9 +3358,10 @@ class ProjectSession:
                 tree[path] = digest
         options = {
             "strict": True,
-            "lean_options": inputs.lean_options.applied,
             "environment_inputs": inputs.digest,
         }
+        lakefile = inputs.lean_options
+        named = inputs.request.get("lakefile")
         captured: dict[str, bytes] = self._command.capture
         return file_keys(
             identity,
@@ -3014,6 +3369,8 @@ class ProjectSession:
             files,
             tree,
             lambda path: captured[path] if path in captured else read_file(self.root, path),
+            lean_options=lambda path: lakefile.of(path).applied,
+            configuration=b"" if named is None else inputs.blobs[named["sha256"]],
             reads=None if inputs.plain and _base(state) is None else reads,
             base=base,
             built=built,
@@ -3306,15 +3663,8 @@ def check_project(root: str | Path, versions: Mapping[str, Any]) -> dict[str, An
             ),
         )
     except ProjectError as error:
-        return {
-            "toolchains": listed_toolchains(versions),
-            "compatible": False,
-            "message": str(error),
-        }
-    return {
-        "toolchains": listed_toolchains(versions),
-        **_project_report(Path(root), inputs, versions),
-    }
+        return {"compatible": False, "message": str(error)}
+    return _project_report(Path(root), inputs, versions)
 
 
 def _project_report(
@@ -3346,6 +3696,8 @@ def _project_report(
         },
         "compatible": supported,
     }
+    if not inputs.plain:
+        report["build_example"] = BUILD_EXAMPLE
     if not supported:
         report["message"] = (
             f"{toolchain} has no ready Mathlib; connect with --no-mathlib for core Lean "
@@ -3426,6 +3778,26 @@ def _after_retry(before: Mapping[str, Any], after: dict[str, Any]) -> dict[str, 
     return {**after, "previous_attempts": [*before.get("previous_attempts", ()), attempt]}
 
 
+def _with_ignored(row: dict[str, Any], names: Sequence[str] | None) -> dict[str, Any]:
+    """A checked file's ``row``, naming the lakefile's Lean options it was checked without."""
+    row = {key: value for key, value in row.items() if key != "lean_options_ignored"}
+    if not names or row.get("status") == "not_checked":
+        return row
+    return {**row, "lean_options_ignored": list(names)}
+
+
+def _option_groups(
+    lakefile: ProjectLeanOptions, files: object, payload: Mapping[str, Any]
+) -> list[list[str]]:
+    """The ``files`` of a submission by the Lean options each is checked with: none for
+    inline proofs, a malformed list or a ``payload`` that names its own options."""
+    if not isinstance(files, list | tuple) or "lean_options" in payload:
+        return []
+    if not all(isinstance(path, str) for path in files):
+        return []
+    return lakefile.groups(files)
+
+
 def _cut_off_row(path: str) -> dict[str, Any]:
     """The row of a file a batch's time limit cut off before it finished, as the
     runtime writes it, for a batch LeanWarp stopped before it kept any row: a new one
@@ -3459,8 +3831,9 @@ def _money_stopped(report: dict[str, Any], operation: Mapping[str, Any]) -> bool
 
 
 # How long a money stop's report waits for the budget it adds (`ProjectSession.priced`),
-# and a connect or a CLI note for each of its notes (`ProjectSession._quiet_budget` and
-# `ProjectSession.capacity_note`).
+# a connect or a CLI note for each of its notes (`ProjectSession._quiet_budget` and
+# `ProjectSession.capacity_note`), and a refusal for the operation it names
+# (`ProjectSession._name_own_operation`).
 _QUICK_READ_SECONDS = 2.0
 
 
@@ -3558,6 +3931,19 @@ def block_seconds(timeout_seconds: int | None) -> float:
     sees it end unless the service itself is unreachable.
     """
     return (timeout_seconds or MAX_EXECUTION_SECONDS) + _BLOCK_GRACE_SECONDS
+
+
+def _batches_timing(operations: Sequence[Mapping[str, Any]]) -> dict[str, int]:
+    """The main parts of the batches' ``timing``, added up: the batches run in turn, so
+    ``total_ms`` is their whole time. ``local_imports_ms`` is the worker's own measure of
+    building the project's imports, usually within ``run_ms``."""
+    parts = ("total_ms", "queued_ms", "worker_ms", "upload_ms", "run_ms", "local_imports_ms")
+    timings = [operation.get("timing") or {} for operation in operations]
+    return {
+        part: sum(timing.get(part, 0) for timing in timings)
+        for part in parts
+        if any(part in timing for timing in timings)
+    }
 
 
 def _same_submission(
@@ -3798,7 +4184,12 @@ def _validate_journal(state: dict[str, Any]) -> None:
     if pending is not None:
         valid = valid and isinstance(pending, dict)
         if valid:
-            valid = set(pending) == {"method", "arguments", "idempotency_key", "hashes"}
+            valid = set(pending) - {"lean_options_ignored", "analysis"} == {
+                "method",
+                "arguments",
+                "idempotency_key",
+                "hashes",
+            }
         if valid:
             method, args, key = pending["method"], pending["arguments"], pending["idempotency_key"]
             valid = (
@@ -3809,6 +4200,7 @@ def _validate_journal(state: dict[str, Any]) -> None:
                 and isinstance(key, str)
                 and len(key) == 32
                 and all(c in "0123456789abcdef" for c in key)
+                and isinstance(pending.get("analysis", ""), str)
             )
         if valid and method == "create_workspace":
             selection = "bundle_id" if len(state["environment"]) == 2 else "environment_id"

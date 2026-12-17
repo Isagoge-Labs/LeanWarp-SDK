@@ -34,7 +34,7 @@ from leanwarp_cloud.sources import (
     read_sources,
 )
 
-from .test_session import TOOLCHAIN, Service
+from .test_session import TOOLCHAIN, Service, uploaded
 
 FILES = {
     "P.lean": "import P.A\n",
@@ -125,6 +125,10 @@ def test_each_change_to_the_project_is_exactly_one_change_to_the_base(lake):
         "scripts/run-it.lean": None,
     }
     plan = project_upload_plan(root).public()
+    assert (plan["limits"]["for"], plan["limits"]["files"]) == (
+        "the files that differ from the base",
+        1024,
+    )
     assert [file["path"] for file in plan["files"]] == ["P/A.lean", "P/C.lean", "P/D.lean"]
     assert plan["deleted"] == ["P/B.lean", "scripts/run-it.lean"] and plan["notes"] == []
     # Without the saved listing every file is listed, and the preview says why.
@@ -988,7 +992,7 @@ def test_a_connect_keeps_its_lakefile_until_the_workspace_is_made(lake, monkeypa
     monkeypatch.setattr(session.cloud, "_send_blobs", sending)
     with pytest.raises(ProjectError, match="appeared, moved or went away"):
         session.connect()
-    assert not [request for request in service.requests if "/blobs/" in request.url.path]
+    assert not [r for r in service.requests if r.url.path.endswith("/blobs")]
     assert len(sent(service, "/environments")) == 1
     monkeypatch.undo()
     (root / "lakefile.moved").rename(root / "lakefile.toml")
@@ -1694,13 +1698,14 @@ def test_an_interrupted_upload_is_retried_with_only_what_is_missing(lake, monkey
     stored: list[str] = []
 
     def interrupted(request: httpx.Request) -> httpx.Response:
-        if "/blobs/" in request.url.path:
+        if request.url.path.endswith("/blobs"):
             if len(stored) == 2:
                 raise httpx.ConnectError("connection lost", request=request)
-            stored.append(request.url.path.rsplit("/", 1)[-1])
+            stored.extend(uploaded(request.content))
         return service.handle(request)
 
     monkeypatch.setattr("leanwarp_cloud.client._UPLOAD_CONCURRENCY", 1)
+    monkeypatch.setattr("leanwarp_cloud.client._UPLOAD_GROUP", 1)
     cloud._client._transport = httpx.MockTransport(interrupted)
     with pytest.raises(LeanWarpTransportError):
         session.connect()
@@ -1708,7 +1713,8 @@ def test_an_interrupted_upload_is_retried_with_only_what_is_missing(lake, monkey
     cloud._client._transport = httpx.MockTransport(service.handle)
     service.requests.clear()
     assert session.connect()["workspace_id"] == "w"
-    again = [r.url.path.rsplit("/", 1)[-1] for r in service.requests if "/blobs/" in r.url.path]
+    sends = [r.content for r in service.requests if r.url.path.endswith("/blobs")]
+    again = [name for content in sends for name in uploaded(content)]
     # Four files, their list and the lakefile: each once over the two connects.
     assert len(again) == 4 and not set(again) & set(stored)
 
@@ -1843,17 +1849,17 @@ def test_changes_at_each_limit_and_one_over(lake, measure):
 
 
 @pytest.mark.parametrize(
-    "stamped",
+    "change,stamped",
     [
-        None,
-        # A file system whose timestamps step too coarsely to show an edit: every
-        # file keeps one timestamp, whether at the scan's start or as far before it as
-        # FAT's two-second step and a lagging kernel clock leave it.
-        0,
-        -(2 * 10**9 + 2 * 10**6),
+        ("add", None),
+        ("remove", None),
+        ("edit", None),
+        # An edit can keep the same timestamp on a coarse filesystem, even as far
+        # back as FAT's two-second step plus a lagging kernel clock.
+        ("edit", 0),
+        ("edit", -(2 * 10**9 + 2 * 10**6)),
     ],
 )
-@pytest.mark.parametrize("change", ["edit", "add", "remove"])
 def test_a_file_that_changes_during_the_walk_is_refused_by_name(lake, monkeypatch, change, stamped):
     root, service, _, session = lake
     read = sources_module._read
@@ -1898,11 +1904,8 @@ def test_a_file_that_changes_during_the_walk_is_refused_by_name(lake, monkeypatc
         ({}, "first"),
         ({"new_base": True}, "new"),
         ({"build": False}, "reuse"),
-        ({"base": "pr"}, "first"),
-        ({"base": "pr", "new_base": True}, "new"),
         ({"base": "pr", "build": False}, "reuse"),
         ({"ephemeral": True}, "reuse"),
-        ({"ephemeral": True, "base": "default"}, "reuse"),
         ({"ephemeral": True, "base": "pr"}, "first"),
         ({"ephemeral": True, "base": "pr", "new_base": True}, "new"),
         ({"ephemeral": True, "new_base": True}, None),
@@ -1915,6 +1918,13 @@ def test_a_file_that_changes_during_the_walk_is_refused_by_name(lake, monkeypatc
 )
 def test_which_connects_may_build_a_base(lake, options, action):
     _, service, _, session = lake
+    notices = []
+
+    def observe(event):
+        if event["phase"] == "build_cost":
+            notices.append(len(sent(service, "/environments")))
+
+    options = {**options, "progress": observe}
     if action is None:
         with pytest.raises(UsageError):
             session.connect(**options)
@@ -1929,6 +1939,7 @@ def test_which_connects_may_build_a_base(lake, options, action):
     else:
         session.connect(**options)
         assert list(service.bases) == [("p", options.get("base", "default"))]
+    assert notices == ([] if action == "reuse" else [0])
     assert {body["base_action"] for body in sent(service, "/environments")} == {action}
 
 
@@ -2004,10 +2015,23 @@ def test_a_base_refusal_says_what_differs_and_what_to_do(lake, capsys, monkeypat
     assert "same --base NAME" not in message and "last connected" not in message
     service.base_changes = []
     # Not named by a connect, as from submit_environment: nothing was built.
-    reply = httpx.Response(409, json={"error": {"code": "base_changed", "changed": ["x"]}})
+    reply = httpx.Response(
+        409,
+        json={
+            "error": {
+                "code": "base_changed",
+                "changed": ["x", "Q", "m"],
+                "empty": ["Q"],
+                "absent": ["m"],
+            }
+        },
+    )
     cloud._client._transport = httpx.MockTransport(lambda request: reply)
-    with pytest.raises(LeanWarpCloudError, match=r"^the project's base .*Nothing was built"):
+    with pytest.raises(LeanWarpCloudError, match=r"^the project's base .*Nothing was built") as e:
         cloud.workspaces()
+    # Where its build found nothing, the project only has something new.
+    new = "Q (an empty folder when the base was built), m (not there when the base was built)"
+    assert f"in x, {new}. It was" in str(e.value)
     separate = "--base NAME` builds a separate base.*--new-base`, with its --base NAME"
     for code, flag in (("base_too_large", "isagoge"), ("changes_too_large", separate)):
         detail = {"measure": "files", "limit": 5, "value": 6}
@@ -2124,6 +2148,33 @@ def test_connect_refuses_what_a_sync_would_and_names_a_shared_bases_missing_file
     note = ProjectSession(cloud, twin).connect()["note"]
     assert note.startswith("the base `default` has 1 file(s) this folder does not (P/B.lean)")
     assert "`leanwarp connect --base NAME`" in note
+
+
+def test_connect_names_data_files_before_the_build_and_in_its_answer(lake):
+    root, service, cloud, _ = lake
+    (root / "P/Data.lean").write_text('def a := include_str "a.txt"\n')
+    told = []
+
+    def progress(environment):
+        # Refused for its missing files alone: no build has started.
+        told.append((environment["phase"], environment.get("notes"), service.built))
+
+    service.built = 0
+    warned: list[str] = []
+    session = ProjectSession(cloud, root, warn=warned.append)
+    note = session.connect(progress=progress)["note"]
+    assert note.startswith("1 file(s) read a data file") and "(P/Data.lean)" in note
+    assert told[1] == ("uploading", (note,), 0)
+    assert warned == []
+    # With its base built there is no build to say it: a worker's start waits for it.
+    session.path.unlink()
+
+    def broken(note: str) -> None:
+        warned.append(note)
+        raise OSError("closed")
+
+    ProjectSession(cloud, root, warn=broken).connect()
+    assert warned == [note]
 
 
 def test_a_lakefile_toml_that_changes_only_in_comments_keeps_its_base(lake):

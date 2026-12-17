@@ -36,6 +36,11 @@ VERDICT_FIELDS = (
     "money_stop",
     # A batch so stopped: which entries finished.
     "stopped",
+    # A batch split by its files' Lean options: each operation, and the files not sent.
+    "operations",
+    "not_sent",
+    # The lakefile's Lean options it ran without.
+    "lean_options_ignored",
     # Where a check that used all its time can have longer.
     "hint",
 )

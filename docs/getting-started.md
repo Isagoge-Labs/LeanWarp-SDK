@@ -16,7 +16,7 @@ You can check whether a project will run on LeanWarp before you sign up: run
 `leanwarp doctor` in the project's folder. Without a key, it compares your
 project with the environments LeanWarp offers. It uploads nothing.
 
-New connections require LeanWarp SDK 0.2.17 or later. Check your installed version with `leanwarp --version`, and run `leanwarp update` if it is older.
+New connections require LeanWarp SDK 0.2.18 or later. Check your installed version with `leanwarp --version`, and run `leanwarp update` if it is older.
 
 ## 1. Sign in
 
@@ -140,15 +140,28 @@ In a Lake project, a draft check (`check --draft`, `check-files --draft`), `insp
 reuse an older build of an imported file that reads another file as text (such as
 with `include_str`). A strict check, `verify` and every other operation never do.
 
+After an edit, a strict check or `verify` builds again the imports you changed
+and what imports them. Of the others that differ from the base, it keeps those already
+built on this worker, unless their code, or that of a project file or a package
+built for you that they import, could read another file: `include_str`, `#eval`,
+file access, or its own macros, elaborators or tactics. If the target of a
+`verify` could read one, it keeps none of them.
+
 Files that Lean reads while compiling, such as with `include_str`, are not
 uploaded, so a check that needs one fails with a message saying so.
 
 The Lean options your `lakefile` sets, such as `maxSynthPendingDepth`, apply to
 every check and verification, as Lake would apply them. Options that could weaken
 checking, such as `debug.*` and `warn.sorry`, are not applied: `leanwarp status`
-lists them under `lean_options_ignored`. LeanWarp checks every file with one set
-of options, so an option that only some of your libraries or executables set, or
-that they set differently, is listed there too instead of reaching the others.
+lists them under `lean_options_ignored`. Each file is checked with the options of
+the library or executable that holds it, so `check-files` and `check --all` run
+files whose options differ as separate operations, and the first file after a
+change of options loads its imports again. A file that no library holds, that
+several hold with different options, or whose library the lakefile does not name
+plainly (as with computed `globs`) gets only the options all your libraries share.
+A result names the options your lakefile sets that a file was checked without in
+`lean_options_ignored` (for a batch, on that file's row): such a file can pass a
+check though `lake build` would fail it.
 `warningAsError` is not applied either: a file with only warnings passes a check
 though `lake build` would fail it, so if your project sets it, treat a passing
 check's warnings as errors. A `lakefile.lean`

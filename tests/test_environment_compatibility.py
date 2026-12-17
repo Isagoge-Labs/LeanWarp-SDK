@@ -29,18 +29,17 @@ from leanwarp_cloud.project import ProjectError, newest_toolchain
 from .test_session import TOOLCHAIN, Service
 
 
-@pytest.mark.parametrize("command", ["recover", "cancel"])
 @pytest.mark.parametrize(
-    "state,status,code,success,decided",
+    "command,state,status,code,success,decided",
     [
-        ("completed", "ok", 0, True, True),
-        ("completed", "rejected", 1, False, True),
+        ("recover", "completed", "ok", 0, True, True),
+        ("cancel", "completed", "rejected", 1, False, True),
         # No verdict: the work ended without deciding the proof.
-        ("completed", "timeout", 4, False, False),
-        ("completed", "infrastructure_failure", 4, False, False),
-        ("failed", None, 4, False, False),
-        ("cancelled", None, 4, False, False),
-        ("queued", None, 3, None, None),
+        ("recover", "completed", "timeout", 4, False, False),
+        ("cancel", "completed", "infrastructure_failure", 4, False, False),
+        ("recover", "failed", None, 4, False, False),
+        ("cancel", "cancelled", None, 4, False, False),
+        ("recover", "queued", None, 3, None, None),
     ],
 )
 def test_cli_recovery_and_cancellation_preserve_operation_outcomes(
@@ -69,7 +68,7 @@ def test_cli_recovery_and_cancellation_preserve_operation_outcomes(
             return operation
 
     monkeypatch.setattr(cli, "load_client", lambda *, interface: nullcontext(None))
-    monkeypatch.setattr(cli, "ProjectSession", lambda *_: Session())
+    monkeypatch.setattr(cli, "ProjectSession", lambda *_, **__: Session())
     assert cli.main([command]) == code
     shown = json.loads(capsys.readouterr().out)
     # A check that used all its own time says where a longer one is.
@@ -85,7 +84,7 @@ def test_cli_recover_keeps_non_operation_receipts(monkeypatch, capsys):
             return {"revision": 2, "workspace_id": "w"}
 
     monkeypatch.setattr(cli, "load_client", lambda *, interface: nullcontext(None))
-    monkeypatch.setattr(cli, "ProjectSession", lambda *_: Session())
+    monkeypatch.setattr(cli, "ProjectSession", lambda *_, **__: Session())
     assert cli.main(["recover"]) == 0
     assert json.loads(capsys.readouterr().out) == {"revision": 2, "workspace_id": "w"}
 
@@ -591,6 +590,10 @@ def test_cli_reports_a_long_build_on_stderr_without_a_terminal(tmp_path, monkeyp
     monkeypatch.setattr(session_module, "_LOCK_WAIT_SECONDS", 0)
     with api() as (service, cloud):
         monkeypatch.setattr(cli, "load_client", lambda **_: nullcontext(cloud))
+        example = ProjectSession(cloud, project).doctor()["build_example"]
+        assert session_module.check_project(project, cloud.versions())["build_example"] == example
+        assert "December 2026" in example and "not an estimate" in example
+        assert "4 to 5 minutes" in example and "$0.08" in example and "--no-build" in example
         # More readers than exclusions: the base can keep exact readers.
         failed = {
             "modules": 6,
@@ -632,6 +635,7 @@ def test_cli_reports_a_long_build_on_stderr_without_a_terminal(tmp_path, monkeyp
     # minute the phase lasts, of modules the base was built without, and of an account
     # near its workspaces' limit, while stdout keeps the one JSON result.
     assert output.err.splitlines() == [
+        f"leanwarp: {example}",
         "leanwarp: checking this project's 6 files (0.0 MB) and uploading those LeanWarp lacks",
         *(
             f"leanwarp: building this project's environment e (compiling, {minutes} min waited)"
@@ -714,8 +718,8 @@ def test_a_path_dependency_pinned_unlike_the_project_is_named_before_the_upload(
     with api() as (_, cloud):
         seen: list[Mapping[str, Any]] = []
         cloud.connect_environment(nested, poll_seconds=0, progress=seen.append)
-    assert seen[0]["phase"] == "uploading" and seen[0]["notes"] == (note,)
-    cli._build_progress(nested)(seen[0])
+    assert seen[1]["phase"] == "uploading" and seen[1]["notes"] == (note,)
+    cli._build_progress(nested)(seen[1])
     assert capsys.readouterr().err.splitlines()[1:] == [f"leanwarp: {note}"]
 
 
@@ -782,7 +786,7 @@ def test_connect_uploads_only_missing_inputs_and_waits_for_a_build(tmp_path):
         assert result["state"] == "ready" and result["environment_id"] == ready["environment_id"]
         # The waiting caller is told the upload, then each change in the build once,
         # not each poll.
-        assert [item["phase"] for item in seen] == ["uploading", "compiling"]
+        assert [item["phase"] for item in seen] == ["build_cost", "uploading", "compiling"]
         # Different reads asked in the same phase are a change too; an observer that
         # fails changes nothing about the connect.
         asked = [{**building, "input_requests": [path]} for path in ("../a.json", "../b.json")]
@@ -1279,6 +1283,7 @@ def test_doctor_reports_the_connection_without_writes(tmp_path):
         service.requests.clear()
         report = session.doctor()
         assert report["compatible"] is True
+        assert "build_example" not in report
         assert report["environment"]["environment_id"] == "e"
         assert all(request.method == "GET" for request in service.requests)
         assert session.path.read_bytes() == before
@@ -1612,7 +1617,7 @@ def test_first_source_update_keeps_configuration_sources_out_of_source_sync(tmp_
 
 
 @pytest.mark.parametrize("command", ["sync", "submit"])
-@pytest.mark.parametrize("change", ["edit", "delete"])
+@pytest.mark.parametrize("change", ["edit", "delete", "add"])
 def test_changed_environment_file_requires_reconnect_before_first_update(tmp_path, command, change):
     from leanwarp_cloud.errors import SessionError
 
@@ -1620,17 +1625,24 @@ def test_changed_environment_file_requires_reconnect_before_first_update(tmp_pat
     helper = project / "Config.lean"
     helper.write_text("def selected := true\n")
     (project / "Main.lean").write_text("example : True := by trivial\n")
-    with environment_api(["Config.lean"]) as (service, cloud):
+    # A library without a file yet, and a package's name Lake looks for as a path.
+    (project / "Q").mkdir()
+    named = r"Config\.lean"
+    with environment_api(["Config.lean", "Q", "aesop"]) as (service, cloud):
         session = ProjectSession(cloud, project)
         session.connect()
         if change == "edit":
             helper.write_text("def selected := false\n")
+        elif change == "add":
+            (project / "Q/A.lean").write_text("def a := 1\n")
+            (project / "aesop").mkdir()
+            named = r"Q \(an empty folder when .*\), aesop \(not there when the base was built\)"
         else:
             helper.unlink()
         before = session.path.read_bytes()
         service.requests.clear()
         # It names what changed and the way to a new base.
-        with pytest.raises(SessionError, match=r"Config\.lean.*disconnect.*--new-base") as error:
+        with pytest.raises(SessionError, match=named + r".*disconnect.*--new-base") as error:
             if command == "sync":
                 session.sync()
             else:

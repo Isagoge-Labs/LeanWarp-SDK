@@ -11,14 +11,16 @@ and its imports. A read is of bytes or an absence, never of the read file's
 imports. An incomplete map means no keys.
 What a check reads besides those files is not in a key, so a file is never recorded
 when it, or a project file it imports, could read one while it is checked: when its
-text names a way to (``include_str``, file paths, file and process IO, ``unsafe``) or
+code names a way to (``include_str``, file paths, file and process IO, ``unsafe``) or
 to run its own code with IO then (``#eval`` and its kin, ``initialize``, its own
-elaborators, macros, tactics or simprocs). Any mention counts, in a comment too. Pure
-code evaluated while checking (``#guard``, ``native_decide``) reads only what its
-key holds. An imported library command can read other project files without
-any of these words in the project. For a Lake project, a closure the build
-did not observe unchanged therefore requires an identical synchronized tree,
-even if the build recorded no readers.
+elaborators, macros, tactics or simprocs). Any mention in the code counts, in a string
+too; the header's import names and text certain to be a comment are not code (see
+`names_in_code`). An import hides nothing: a project's file is read itself, and the
+identity names a library's. Pure code evaluated while checking (``#guard``,
+``native_decide``) reads only what its key holds. An imported library command can read
+other project files without any of these words in the project. For a Lake project, a
+closure the build did not observe unchanged therefore requires an identical
+synchronized tree, even if the build recorded no readers.
 
 The record is shared by every command in the folder, including other agents' at the
 same moment: each write takes its own lock, reads the record again, merges into it
@@ -41,10 +43,12 @@ from time import monotonic
 from typing import Any
 from uuid import uuid4
 
+from .lean_text import READS_FILES, names_in_code
 from .sources import read_header
 
 # Reader keys append their inputs even for an empty set, so an old import-only
-# key cannot match one. Other keys and the entry format stay unchanged.
+# key cannot match one. Other keys and the entry format stay unchanged. Which files
+# get a key is no part of it: an old pass answers only for a file that gets one now.
 FORMAT = 1
 CACHE_NAME = "check-cache.json"
 LOCK_NAME = "check-cache.lock"
@@ -55,19 +59,9 @@ MAX_CACHE_BYTES = 64 * 1024 * 1024
 MAX_ROW_BYTES = 64 * 1024
 # Between completed batches on a long run, keep progress across hard stops.
 CHECKPOINT_SECONDS = 30
-# What in a source could read a file other than its imports while it is checked,
-# or run the source's own code with IO then, which could: read anywhere in the text,
-# strings and comments included, so that none can hide one.
-READS_FILES = re.compile(
-    # Within longer names too: unsafeIO, mkFilePath, CommandElabM, command_elab,
-    # macro_rules; not the English elaborate or Macros.
-    r"unsafe|include_str|include_bytes|FilePath"
-    r"|(?<![a-z])(?:elab|macro)(?![a-z])|(?:Elab|Macro)(?![a-z])"
-    # Whole words: file and process IO, and code run while checking.
-    r"|(?<![\w'])(?:IO|FS|System|Process|Handle|readFile|readBinFile|pathExists|isDir|readDir"
-    r"|walkDir|metadata|#eval|run_cmd|run_meta|run_tac|initialize|builtin_initialize"
-    r"|implemented_by|extern|simproc|dsimproc|Tactic|TacticM|MetaM|CoreM)(?![\w'])"
-)
+# In a lakefile: documentation comments Lean elaborates (`doc.verso`), where text
+# certain to be a comment could read a file.
+_ELABORATES_COMMENTS = re.compile(rb"verso", re.IGNORECASE)
 
 
 def build_reads(project: Mapping[str, Any], reads: Any) -> dict[str, list[str]] | None:
@@ -106,6 +100,8 @@ def file_keys(
     tree: Mapping[str, str],
     read: Callable[[str], bytes | None],
     *,
+    lean_options: Callable[[str], Mapping[str, Any]] = lambda _: {},
+    configuration: bytes = b"",
     reads: Mapping[str, list[str]] | None = None,
     base: Mapping[str, str] | None = None,
     built: frozenset[str] | None = None,
@@ -114,11 +110,15 @@ def file_keys(
 
     ``tree`` is every file of the checked revision, with its digest there, whether
     or not this folder has it. Imports are read from the copy here, only where it
-    has that digest, its header names every import plainly and no word of it could
-    read other files (`READS_FILES`): a file whose closure holds one not so read has
+    has that digest, its header names every import plainly and its code names no
+    way to read other files (`READS_FILES`): a file whose closure holds one not so read has
     no key. An import no file of the tree can be is the toolchain's or a library's,
-    which the identity names. Plain folders pass ``reads=None``. Lake projects
-    pass at least an empty map, even without a base."""
+    which the identity names. ``lean_options`` gives those each file is checked with.
+    A lakefile ``configuration`` that may elaborate comments keys no file.
+    Plain folders pass ``reads=None``. Lake projects pass at least an empty map, even
+    without a base."""
+    if _ELABORATES_COMMENTS.search(configuration):
+        return {}
     by_suffix: dict[str, list[str]] = {}
     for path in tree:
         if path.endswith(".lean"):
@@ -135,9 +135,7 @@ def file_keys(
                 if raw is None or hashlib.sha256(raw).hexdigest() != tree.get(path)
                 else raw.decode("utf-8", "replace")
             )
-            modules, complete = (
-                ([], False) if text is None or READS_FILES.search(text) else read_header(text)
-            )
+            modules, complete, body = ([], False, 0) if text is None else read_header(text)
             # Every file of the tree a module of that name could be, below any source
             # directory: more than Lake reads is only a key that changes more often.
             imports[path] = (
@@ -148,7 +146,7 @@ def file_keys(
                         for found in by_suffix.get("/".join(parts) + ".lean", ())
                     }
                 )
-                if complete
+                if text is not None and complete and not names_in_code(READS_FILES, text, body)
                 else None
             )
         return imports[path]
@@ -173,7 +171,8 @@ def file_keys(
                 pending.extend(found for found in below if found not in closure)
                 closure.update(below)
         if known:
-            named = [FORMAT, identity, dict(options), path, sorted((p, tree[p]) for p in closure)]
+            checked = {**options, "lean_options": lean_options(path)}
+            named = [FORMAT, identity, checked, path, sorted((p, tree[p]) for p in closure)]
             # Even a base with zero readers can acquire one through a package
             # command after an edit. Only plain files have no Lake packages.
             if reads is not None:

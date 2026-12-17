@@ -74,6 +74,8 @@ _ANSWERS: dict[str, frozenset[str]] = {
     "repair_proofs": frozenset(
         {"repaired", "partial", "no_targets", "failed", "rejected", "error"}
     ),
+    # A page of a program's data, or why it cannot run: never a verdict.
+    "analyze": frozenset({"complete", "partial", "failed"}),
 }
 # Each file rewrite's statuses that answered without a failure.
 REWRITE_SUCCESSES: Mapping[str, frozenset[str]] = {
@@ -289,6 +291,8 @@ def _well_formed(kind: str, status: str, result: dict[str, Any]) -> bool:
         return _answered_error(kind, result)
     if kind in _LISTINGS:
         return isinstance(result.get(_LISTINGS[kind]), list)
+    if kind == "analyze":
+        return isinstance(result.get("error" if status == "failed" else "modules"), (dict, list))
     if kind == "inspect":
         return status not in _INSPECTED or isinstance(result.get("goal_contexts"), list)
     if kind == "suggest":
@@ -378,15 +382,23 @@ def _succeeded(kind: str, result: dict[str, Any]) -> bool:
         # A listing of a file that does not compile yet is still a listing;
         # its status and diagnostics say whether the file compiles.
         return isinstance(result.get(_LISTINGS[kind]), list)
+    if kind == "analyze":
+        return status != "failed"
     if kind in REWRITE_SUCCESSES:
         # Obligations are extracted, not proved; a failed or refused rewrite is not success.
         return status in REWRITE_SUCCESSES[kind]
     return status == "ok"
 
 
+class SplitBatch(dict[str, Any]):
+    """The result of a ``check_files`` a project session ran as several operations, from
+    their own checked results. No response is one, so none passes without its receipt."""
+
+
 @dataclass(frozen=True)
 class OperationOutcome:
-    """A terminal or pending operation, including the unmodified server receipt."""
+    """A terminal or pending operation, including the unmodified server receipt, or a
+    `SplitBatch`."""
 
     operation: dict[str, Any]
 
@@ -399,6 +411,10 @@ class OperationOutcome:
         envelope = self.operation.get("result")
         if not isinstance(envelope, dict):
             return None
+        result = envelope.get("result")
+        answer = result if isinstance(result, dict) else None
+        if isinstance(self.operation, SplitBatch):
+            return answer
         operation_id = self.operation.get("operation_id")
         revision = self.operation.get("revision")
         if (
@@ -413,8 +429,7 @@ class OperationOutcome:
             or envelope["generation"] < 1
         ):
             return None
-        result = envelope.get("result")
-        return result if isinstance(result, dict) else None
+        return answer
 
     def in_source_order(self) -> dict[str, Any]:
         """Order displayed declarations before truncation, keeping the receipt intact."""

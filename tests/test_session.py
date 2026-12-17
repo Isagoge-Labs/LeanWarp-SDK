@@ -28,7 +28,25 @@ from leanwarp_cloud.session import UsageError
 from leanwarp_cloud.sources import MAX_FILE_BYTES
 
 REJECTED = {"status": "rejected", "failure": {"kind": "axioms"}, "diagnostics": []}
+BUSY = {
+    "code": "workspace_busy",
+    "message": "Another operation is running in this workspace. Wait for it or cancel it first.",
+}
 TOOLCHAIN = "leanprover/lean4:v4.26.0"
+
+
+CHECK = {"file": "Main.lean"}
+
+
+def uploaded(content: bytes) -> dict[str, bytes]:
+    """The files of one upload request: each a line with its digest and size, then its
+    bytes."""
+    files = {}
+    while content:
+        line, content = content.split(b"\n", 1)
+        name, size = line.decode().split(" ")
+        files[name], content = content[: int(size)], content[int(size) :]
+    return files
 
 
 class Service:
@@ -46,6 +64,8 @@ class Service:
         self.operation: dict[str, Any] = {}
         self.lose = ""
         self.reject = False
+        # What the next writes meet before the service reads them.
+        self.faults: list[Exception | httpx.Response] = []
         # Refuse the next combined request's submission after committing its update.
         self.reject_submission = False
         self.workspace_count = 0
@@ -65,6 +85,8 @@ class Service:
         self.pending_polls = 0
         self.fail_operation_reads = 0
         self._completion: dict[str, Any] = {}
+        # Where a submitted operation's time went, when the service says.
+        self.timing: dict[str, int] = {}
         # The result a submitted operation completes with, built from its request.
         self.result_for: Any = lambda body: dict(REJECTED)
         # The project's environment, as the service reports it, and what built it.
@@ -164,7 +186,7 @@ class Service:
                 },
             )
         if "/environment-uploads/" in path:
-            self.blobs[path.rsplit("/", 1)[-1]] = request.content
+            self.blobs |= uploaded(request.content)
             return httpx.Response(204)
         if path.endswith("/environments") and request.method == "POST":
             body = json.loads(request.content)
@@ -295,6 +317,12 @@ class Service:
                 }
             )
             return httpx.Response(200, json=value)
+        if self.faults:
+            # Nothing of the request was read.
+            fault = self.faults.pop(0)
+            if isinstance(fault, Exception):
+                raise fault
+            return fault
         # Updates and submissions keep separate idempotency records, as the service does.
         key = path.rsplit("/", 1)[-1] + ":" + request.headers.get("Idempotency-Key", "")
         if key in self.receipts:
@@ -314,6 +342,8 @@ class Service:
                 "max_spend_microusd": self.max_spend_microusd,
             }
         elif path.endswith("/files"):
+            if self.operation.get("state") in ("queued", "running"):
+                return httpx.Response(409, json={"error": BUSY})
             result = self._commit(body)
         elif path.endswith("/run"):
             # The combined request: an update when sources changed, then the submission.
@@ -343,6 +373,7 @@ class Service:
 
     def _commit(self, body: dict[str, Any]) -> dict[str, Any]:
         assert body["expected_revision"] == self.revision
+        before = dict(self.sources)
         if self.base_sha256 is not None:
             base = json.loads(self.blobs[self.base_sha256])["files"]
             # Only a file the base has is deleted, and no file is sent as the base has it.
@@ -357,7 +388,7 @@ class Service:
                 self.sources[name] = None
         for name in body.get("restore_paths", ()):
             del self.sources[name]
-        self.revision += 1
+        self.revision += self.sources != before
         return {"workspace_id": "w", "revision": self.revision}
 
     def _submit(self, body: dict[str, Any]) -> dict[str, Any]:
@@ -370,6 +401,7 @@ class Service:
             "revision": self.revision,
             "base_sha256": self.base_sha256,
             "check_identity": self.worker_identity or self.check_identity,
+            **({"timing": self.timing} if self.timing else {}),
             "result": {
                 "operation_id": f"op-{len(self.receipts)}",
                 "revision": self.revision,
@@ -443,6 +475,31 @@ def test_lost_response_recovers_exact_intent_after_restart(project, kind):
         assert "False" in service.sources["Main.lean"]
 
 
+def test_a_busy_workspace_names_the_projects_own_resent_request(project):
+    root, service, _, session = project
+    session.connect()
+    session.sync()
+    service.pending_polls, service.lose = 2, "/operations"
+    with pytest.raises(LeanWarpTransportError):
+        session.submit("check", {"file": "Main.lean"})
+    (root / "Main.lean").write_text("theorem candidate : True := ⟨⟩\n")
+    # The sync sends the check again first, which then holds the workspace.
+    with pytest.raises(LeanWarpCloudError) as busy:
+        session.sync()
+    own = service.operation["operation_id"]
+    assert busy.value.code == "workspace_busy" and busy.value.details["operation_id"] == own
+    for said in ("own earlier request", f"{own} (check)", "`leanwarp wait`", "`leanwarp cancel`"):
+        assert said in str(busy.value)
+    assert session.wait()["state"] == "completed"
+    # Once it has ended, what runs is another client's: the refusal stays as it came.
+    service.faults = [httpx.Response(409, json={"error": BUSY})]
+    with pytest.raises(LeanWarpCloudError) as busy:
+        session.sync()
+    assert str(busy.value) == BUSY["message"] and not busy.value.details
+    assert service.requests[-1].method != "GET"  # Known to have ended: not read again.
+    assert session.sync()["revision"] == 2
+
+
 def test_changed_sources_deletions_and_proof_rejection_preserve_workspace(project):
     root, service, _, session = project
     session.connect()
@@ -496,6 +553,42 @@ def test_definite_rejection_does_not_poison_next_request(project):
         session.sync()
     session.sync()
     assert service.revision == 1
+
+
+@pytest.mark.parametrize("kind", ["files", "run"])
+@pytest.mark.parametrize("earlier", ["none", "lost", "accepted", "accepted-unchanged"])
+def test_a_request_the_service_stopped_reading_does_not_hold_the_project(project, kind, earlier):
+    """The next command sends the files as they are, unless an earlier attempt of the
+    same request may have started work."""
+    root, service, _, session = project
+    session.connect()
+    send = session.sync if kind == "files" else lambda: session.submit("check", CHECK)
+    if earlier == "accepted-unchanged":
+        # Another checkout sent these files: accepting them again moves no revision.
+        service.sources = {"Main.lean": (root / "Main.lean").read_text()}
+    if earlier == "lost":
+        service.faults.append(httpx.ReadError("connection lost"))
+    if earlier.startswith("accepted"):
+        service.lose = "/" + kind
+    if earlier != "none":
+        with pytest.raises(LeanWarpTransportError):
+            send()
+    (root / "Main.lean").write_text("def edited := 1\n")
+    slow = {"code": "request_body_timeout", "message": "The request body arrived too slowly"}
+    service.faults.append(httpx.Response(408, json={"error": slow}))
+    with pytest.raises(LeanWarpCloudError, match="too slowly") as refused:
+        send()
+    assert refused.value.retryable is True and service.faults == []
+    journal = json.loads(session.path.read_text())
+    if kind == "run" and earlier != "none":
+        # Its work may run, so it stays to be resent, and is then this project's own.
+        assert journal["pending"]["method"] == "run"
+        assert session.recover()["operation_id"] == service.operation["operation_id"]
+    else:
+        assert journal["pending"] is None
+    assert json.loads(session.path.read_text())["revision"] == service.revision
+    session.sync()
+    assert service.sources["Main.lean"] == "def edited := 1\n"
 
 
 def test_plain_files_may_connect_with_retry(project):
@@ -639,6 +732,8 @@ def test_proof_acceptance_requires_matching_runtime_receipt():
     assert OperationOutcome(op).verified
     op["result"]["revision"] = 1
     assert not OperationOutcome(op).verified
+    # Nor does a response pass for a batch this SDK split, which has no receipt.
+    assert not OperationOutcome({**op, "operations": []}).verified
     op["result"]["revision"] = 2
     op["state"] = "cancelled"
     assert not OperationOutcome(op).verified
@@ -2890,16 +2985,53 @@ def test_a_rejection_on_a_removed_workspace_leaves_nothing_to_recover(project, m
     assert json.loads(session.path.read_text())["pending"] is None
 
 
-def test_submissions_carry_the_lakefiles_supported_options(project):
+def test_submissions_carry_the_options_of_the_library_that_holds_the_file(project, monkeypatch):
     root, service, _, session = project
     (root / "lake-manifest.json").write_text('{"version":"1.1.0","name":"p","packages":[]}')
     (root / "lakefile.toml").write_text(
         'name = "p"\n[leanOptions]\nmaxSynthPendingDepth = 3\nwarn.sorry = false\n'
+        '[[lean_lib]]\nname = "Main"\nleanOptions = { autoImplicit = false }\n'
+        '[[lean_lib]]\nname = "Q"\nleanOptions = { autoImplicit = true }\n'
     )
+    for name in ("Q", "Loose"):
+        (root / f"{name}.lean").write_text("theorem bar (x : a) : x = x := rfl\n")
     session.connect()
-    session.submit("check", {"file": "Main.lean"})
+    shared, unsupported = {"maxSynthPendingDepth": 3}, ["warn.sorry"]
+    for kind in ("check", "inspect", "try_tactics", "verify_target", "suggest", "repair_proofs"):
+        for file, options, ignored in (
+            ("Main.lean", {**shared, "autoImplicit": False}, unsupported),
+            ("Q.lean", {**shared, "autoImplicit": True}, unsupported),
+            ("Loose.lean", shared, ["autoImplicit", *unsupported]),
+        ):
+            operation = session.submit(kind, {"file": file})
+            body = json.loads(service.requests[-1].content)
+            assert body["payload"] == {"file": file, "lean_options": options}
+            # The result says what the lakefile sets that it ran without, read again too.
+            for shown in (operation, session.wait(timeout=5), session.status()["operation"]):
+                assert shown["lean_options_ignored"] == ignored
+    # Inline proofs are in no library.
+    batch = session.submit("verify_batch", {"codes": [{"custom_id": "1", "proof": "x"}]})
+    assert json.loads(service.requests[-1].content)["payload"]["lean_options"] == shared
+    assert batch["lean_options_ignored"] == ["autoImplicit", *unsupported]
+    # Those of the lakefile it was sent under, whatever becomes of the file meanwhile.
+    lakefile, sent = (root / "lakefile.toml").read_text(), session.cloud.submit
+
+    def edited(*args: Any, **kwargs: Any) -> Any:
+        answer = sent(*args, **kwargs)
+        (root / "lakefile.toml").write_text(lakefile.replace("warn.", "debug.x = 1\nwarn."))
+        return answer
+
+    with monkeypatch.context() as during:
+        during.setattr(session.cloud, "submit", edited)
+        operation = session.submit("check", {"file": "Main.lean"})
+    (root / "lakefile.toml").write_text(lakefile)
+    assert operation["lean_options_ignored"] == unsupported
+    # The caller's own options are the ones it runs with.
+    session.submit("check", {"file": "Q.lean", "lean_options": {"autoImplicit": False}})
     body = json.loads(service.requests[-1].content)
-    assert body["payload"] == {"file": "Main.lean", "lean_options": {"maxSynthPendingDepth": 3}}
+    assert body["payload"]["lean_options"] == {"autoImplicit": False}
+    # Malformed ones are the service's to refuse.
+    session.submit("check", {"file": "Q.lean", "lean_options": 1})
 
 
 def test_status_names_options_the_service_will_not_apply(project):

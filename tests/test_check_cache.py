@@ -358,7 +358,7 @@ def test_a_key_names_identity_options_and_the_import_closure_it_can_read():
         "Foo'.lean": "theorem foo : True := trivial\n",
         "Far.lean": "import Remote\ntheorem far : True := trivial\n",
         "Reads.lean": 'def data : String := include_str "data.txt"\n',
-        "Mentions.lean": "-- Not IO, only a comment naming it.\ntheorem m : True := trivial\n",
+        "Mentions.lean": 'def mention : String := "IO"\n',
         "UsesReads.lean": "import Reads\ntheorem uses : True := trivial\n",
         "Command.lean": (
             'syntax "#present" : command\n@[command_elab «#present»] def present : '
@@ -374,6 +374,7 @@ def test_a_key_names_identity_options_and_the_import_closure_it_can_read():
     def keys(files=("Leaf.lean",), **changes):
         identity = changes.pop("identity", "identity-1")
         options = changes.pop("options", {"strict": True})
+        lean_options = changes.pop("lean_options", {})
         changed = {**tree, **changes}
         return file_keys(
             identity,
@@ -382,20 +383,111 @@ def test_a_key_names_identity_options_and_the_import_closure_it_can_read():
             changed,
             # The copy here has the revision's digest unless the change says otherwise.
             lambda path: texts[path].encode() if path in texts else None,
+            lean_options=lambda path: lean_options if path == "Leaf.lean" else {},
         )
 
     leaf = keys()["Leaf.lean"]
     assert keys(**{"Other.lean": "1" * 64})["Leaf.lean"] == leaf
-    for changed in ({"identity": "identity-2"}, {"options": {"strict": True, "x": 1}}):
+    for changed in (
+        {"identity": "identity-2"},
+        {"options": {"strict": True, "x": 1}},
+        {"lean_options": {"autoImplicit": False}},
+    ):
         assert keys(**changed)["Leaf.lean"] != leaf
     # A closure file whose copy here is not the revision's, an import the header
     # reader cannot name, and one only the workspace holds: no key at all.
     assert keys(**{"Root.lean": "1" * 64}) == {}
     assert keys(files=("Primed.lean", "Squared.lean", "Far.lean")) == {}
     # A file that could read others while it is checked, or imports one that could:
-    # none either, though a comment is all that names the way. Whole words only.
+    # none either, though a string is all that names the way. Whole words only.
     unkeyed = ("Reads.lean", "Mentions.lean", "UsesReads.lean", "Command.lean")
     assert set(keys(files=(*unkeyed, "Words.lean"))) == {"Words.lean"}
+
+
+def keyed(texts: dict[str, str]) -> set[str]:
+    tree = {path: hashlib.sha256(text.encode()).hexdigest() for path, text in texts.items()}
+    return set(file_keys("same", {}, texts, tree, lambda path: texts[path].encode()))
+
+
+def test_a_word_in_an_import_name_or_a_certain_comment_keeps_no_file_from_a_key():
+    texts = {
+        "Imports.lean": (
+            "/- Not IO. -/\nmodule -- Tactic\npublic import Mathlib.Tactic.Ring\n"
+            "public meta import Lean.Elab.Command -- Elab\nimport all Lean.Elab.Macro\n"
+            "import «System».IO /- IO -/\npublic section\n"
+        ),
+        "Comments.lean": (
+            "-- IO\ntheorem a : True := trivial -- metadata\n"
+            '/- unsafe /- extern -/ b\n-/ /-- Elab, " -- -/ theorem b : True := a\n'
+            "/-! macro -/\n"
+        ),
+        "Strings.lean": (
+            'def a := "-- \\" /-" -- IO\ndef b := s! "a -- \\{" -- IO\ndef «c-d» := \'x\' -- IO\n'
+        ),
+        # In a moment: each mention is not a search of the whole file.
+        "Many.lean": "-- IO, in a file with much commented out\n" * 20_000,
+    }
+    assert keyed(texts) == set(texts)
+
+
+def test_what_lean_could_run_keeps_a_file_from_a_key_however_it_is_written():
+    words = (
+        "unsafe include_str include_bytes bv_check FilePath elab macro Elab Macro IO FS System "
+        "Process Handle readFile readBinFile pathExists isDir readDir walkDir metadata #eval "
+        "run_cmd run_meta run_tac initialize builtin_initialize implemented_by extern simproc "
+        "dsimproc Tactic TacticM MetaM CoreM"
+    )
+    # But for a comment never closed, which it rejects, Lean can read a file in these.
+    read = 'include_str "data.txt"\n'
+    texts = {
+        **{f"Word{n}.lean": f"/-! a -/\n{word} a\n" for n, word in enumerate(words.split())},
+        "String.lean": f'def a := " -- " ++ {read}',
+        "WordInString.lean": 'def a := " -- IO"\n',
+        "Escaped.lean": f'def a := "\\" -- " ++ {read}',
+        "Interpolated.lean": f'def a := s! "{{id " -- "}}" ++ {read}',
+        "InterpolatedToken.lean": (
+            f'notation:max "z}}" => ""\ndef a := s! "{{z}} ++ " -- " ++ {read.strip()}}}"\n'
+        ),
+        "Raw.lean": f'def a := r"\\" ++ " -- " ++ {read}',
+        "RawHashes.lean": f'def a := r#"" -- "# ++ {read}',
+        "Character.lean": f"""def a := ('"', " -- ", {read.strip()})\n""",
+        "QuoteCharacters.lean": f"""def a := ('«', "»", " -- ", {read.strip()})\n""",
+        "EscapedCharacter.lean": f"""def a := ('\\"', " -- ", {read.strip()})\n""",
+        "Name.lean": f"def «a -- b» := {read}",
+        "QuoteInName.lean": f'def «a"b» := (" -- ", {read.strip()})\n',
+        "Token.lean": f'notation:50 a " <-- " b => (a, b)\ndef a := 1 <-- {read}',
+        "QuoteToken.lean": (
+            f'notation:max "q\\"" => (0 : Nat)\ndef a := (q", " -- " ++ {read.strip()})\n'
+        ),
+        "NameToken.lean": (
+            f'notation:max "q«" => (0 : Nat)\ndef a := (q«, " » ", " -- ", {read.strip()})\n'
+        ),
+        "BlockToken.lean": f'notation a " //- " b => (a, b)\ndef a := 1 //- {read}-- -/\n',
+        "GluedComment.lean": f'def a := (1)--"\ndef b := " -- " ++ {read}',
+        "GluedBlock.lean": f'def a := (1)/- " -/\ndef b := " -- " ++ {read}',
+        "Nested.lean": f"/- a /- b -/ c -/ def a := {read}",
+        "Skipped.lean": f"/-/- one comment -/ def a := {read}-- -/\n",
+        "Unclosed.lean": f"/- a\ndef a := {read}",
+        "UnclosedOutside.lean": f"/- a /- b -/\ndef a := {read}",
+        "Verso.lean": f"set_option doc.verso true\n/-- {{lean}}`{read.strip()}` -/\ndef a := 1\n",
+        "VersoModule.lean": f"set_option doc.verso true\n/-! {{lean}}`{read.strip()}` -/\n",
+        "VersoDocument.lean": f'#doc (Manual) "A" =>\nText -- {{lean}}`{read.strip()}`\n',
+        "Jsx.lean": f"open scoped ProofWidgets.Jsx\ndef a := <p>b -- {{{read.strip()}}}</p>\n",
+        "Certificate.lean": (
+            "import Std.Tactic.BVDecide\ntheorem a (x y : BitVec 8) (h : x &&& y = 5#8) : "
+            'y &&& x = 5#8 := by bv_check "proof.lrat"\n'
+        ),
+        # An import hides nothing: the project's file is read itself.
+        "Import.lean": "import String\n",
+        "ImportAll.lean": "module\nimport all String\n",
+        "PublicImport.lean": "module\npublic import String\n",
+        "MetaImport.lean": "module\nmeta import String\n",
+        "PublicMetaImport.lean": "module\npublic meta import String\n",
+        # `all` here is a command of the library imported, not a word of the header.
+        "AllCommand.lean": f"import Lib\nall {read}",
+        "CommentedImport.lean": "/-/- one comment -/ import /- a -/ String -- -/\n",
+    }
+    assert keyed(texts) == set()
 
 
 @pytest.mark.parametrize("value", ["NaN", "1e400", '"\\ud800"'])
@@ -470,9 +562,15 @@ def test_a_new_package_command_can_read_files_even_when_the_base_had_no_readers(
     assert key("1" * 64) == key("2" * 64)
 
 
-def test_a_lake_check_with_no_previous_readers_rechecks_after_a_flag_edit(project, capsys):  # noqa: F811
+# A lakefile that elaborates documentation comments: one could read a file.
+@pytest.mark.parametrize("options", ["", 'leanOptions = { "doc.verso" = true }\n'])
+def test_a_lake_check_with_no_previous_readers_rechecks_after_a_flag_edit(
+    project,  # noqa: F811
+    capsys,
+    options,
+):
     root, service = project
-    (root / "lakefile.toml").write_text('name = "Trial"\n')
+    (root / "lakefile.toml").write_text('name = "Trial"\n' + options)
     (root / "lake-manifest.json").write_text('{"version":"1.1.0","name":"Trial","packages":[]}')
     (root / "Flag.lean").write_text("-- ready\n")
     service.environment["project"] = {
@@ -485,7 +583,7 @@ def test_a_lake_check_with_no_previous_readers_rechecks_after_a_flag_edit(projec
     assert run(root, capsys, "connect")[0] == 0
     (root / "Main.lean").write_text("import Dep\n#validateFlag\n")
     assert run(root, capsys, "check", "--all")[1]["passed"] == 2
-    assert run(root, capsys, "check", "--all")[1]["cached"] == 2
+    assert run(root, capsys, "check", "--all")[1]["cached"] == (0 if options else 2)
     checked(service)
     (root / "Flag.lean").write_text("-- changed\n")
     assert run(root, capsys, "check", "--all")[1]["cached"] == 0

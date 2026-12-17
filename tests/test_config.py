@@ -77,7 +77,7 @@ def test_entry_points_name_their_interface(monkeypatch):
         return Client()
 
     monkeypatch.setattr(cli, "load_client", load)
-    monkeypatch.setattr(cli, "ProjectSession", lambda *_: type("S", (), {"recover": dict})())
+    monkeypatch.setattr(cli, "ProjectSession", lambda *_, **__: type("S", (), {"recover": dict})())
     cli.main(["recover"])
 
     class Server:

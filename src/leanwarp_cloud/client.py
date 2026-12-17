@@ -17,6 +17,7 @@ import re
 import stat
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from concurrent import futures
 from contextlib import contextmanager
@@ -47,6 +48,7 @@ from .environment import (
     project_inputs,
 )
 from .errors import (
+    UNREAD_CODES,
     ConnectTimeout,
     EnvironmentBuildError,
     LeanWarpCloudError,
@@ -70,6 +72,11 @@ from .updates import record as record_releases
 
 # Local wait budget for building a new environment and checking it before attach.
 DEFAULT_CONNECT_TIMEOUT_SECONDS = 4 * 60 * 60
+BUILD_EXAMPLE = (
+    "In December 2026, two small base builds each took 4 to 5 minutes and cost about $0.08, "
+    "and a 209-file build cost about $0.19 (past examples, not an estimate). "
+    "Reusing a ready base has no build charge, and --no-build (build=false in MCP) requires reuse."
+)
 
 _LOG = logging.getLogger("leanwarp")
 # The check a ProjectSession installs for the requests its own command sends.
@@ -103,8 +110,19 @@ _ENVIRONMENT_PAGE = 100
 # The most blobs one upload names.
 _UPLOAD_BATCH = 4096
 _UPLOAD_RECEIPT_BYTES = 512 * 1024 * 1024
-# The most blobs of one upload in flight at once.
+# One request carries this many blobs and this many of their bytes, or one larger blob.
+_UPLOAD_GROUP = 64
+_UPLOAD_GROUP_BYTES = 256 * 1024
+# The most upload requests in flight at once.
 _UPLOAD_CONCURRENCY = 8
+# Requests in flight carry no more small files than the line has shown it carries in
+# this long: the service stops reading most bodies that take longer.
+_UPLOAD_SECONDS = 15.0
+# About what names each file in a request.
+_UPLOAD_LINE_BYTES = 80
+# The slowest line a request's own time allows for, up to the longest the service does.
+_SLOWEST_BYTES_PER_SECOND = 8 * 1024
+_LONGEST_BODY_SECONDS = 270.0
 _MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 # Failures before a connection is made: the request never left the client.
 _NOT_SENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
@@ -136,6 +154,7 @@ OperationKind = Literal[
     "check_files",
     "verify_batch",
     "proof_states",
+    "analyze",
 ]
 OPERATION_KINDS: frozenset[str] = frozenset(get_args(OperationKind))
 #: How long a finished operation is kept before history may remove it to admit new
@@ -361,7 +380,8 @@ class _Exchange:
 
     deadline: float = math.inf
     restarts: int = 0
-    # Told each change in a waited-on build (its phase, or the reads it asks for), and
+    # Before a possible paid build, phase "build_cost" with a dated "build_example".
+    # Then each change in a waited-on build (its phase, or the reads it asks for), and
     # again every _PROGRESS_REPEAT_SECONDS it lasts; and, before any build, once as the
     # project's files start to upload: phase "uploading", with their "files" and "bytes",
     # and the inputs' "notes" (see `ProjectInputs.notes`) where there are any.
@@ -552,7 +572,7 @@ class LeanWarpCloud:
         so a project can be checked before signing up.
 
         Reads, ``stop``, ``cancel``, ``delete`` and writes with an idempotency key are
-        resent after 429, 502, 503, 504 or a transport failure until the caller's
+        resent after 408, 429, 502, 503, 504 or a transport failure until the caller's
         deadline, or a minute without one. ``retries`` further limits how many times;
         0 sends each request once.
         """
@@ -763,23 +783,24 @@ class LeanWarpCloud:
                 absent = set(missing)
                 if not absent <= set(batch):
                     raise LeanWarpCloudError(502, "invalid_response", "unexpected upload")
-                self._send_blobs(
-                    upload, [name for name in batch if name in absent], read, before, names, failed
-                )
+                lacking = {name: size for name, size in batch.items() if name in absent}
+                self._send_blobs(upload, lacking, read, before, names, failed)
         finally:
             _UPLOAD_FAILED.reset(token)
 
     def _send_blobs(
         self,
         upload: str,
-        blobs: Sequence[str],
+        sizes: Mapping[str, int],
         read: Callable[[str], bytes],
         before: Callable[[], None],
         names: Mapping[str, Collection[str]] | None,
         failed: threading.Event,
     ) -> None:
-        """Send one receipt's blobs; returns or raises only once none is in flight, and
-        raises the first failure."""
+        """Send one receipt's blobs, many to a request; returns or raises only once none
+        is in flight, and raises the first failure. Once the service stopped reading one
+        for its slowness, its blobs and all the rest go in one request at a time, from one
+        blob up again."""
 
         def load(name: str) -> bytes:
             # Read only from the folder the connect holds to; a read that fails as it
@@ -792,33 +813,69 @@ class LeanWarpCloud:
                 raise
 
         if names is None:
-            for name in blobs:
-                self._send_blob(upload, name, load(name), before)
+            for name in sizes:
+                self._send_group(upload, [name], load, before)
             return
         errors: list[BaseException] = []
+        limit = _UPLOAD_CONCURRENCY
 
-        def send(name: str) -> None:
+        def send(group: Sequence[str], final: bool) -> bool:
+            """Whether it is done with: sent, or failed for good."""
             try:
-                self._send_blob(upload, name, load(name), before)
+                self._send_group(upload, group, load, before)
             except BaseException as error:
+                if not final and getattr(error, "code", None) == "request_body_timeout":
+                    return False
                 errors.append(error)
                 failed.set()
+            return True
 
-        limit = _UPLOAD_CONCURRENCY
-        sending: dict[futures.Future[None], str] = {}
+        waiting = deque(sizes)
+        sending: dict[futures.Future[bool], list[str]] = {}
+        started = time.monotonic()
+        sent = 0
+        slowed = False
+
+        def take() -> list[str]:
+            """The next request's blobs, in order, or none while they must wait: one blob,
+            and as many more as fit its share of the line. None names another of them or
+            one in flight."""
+            group: list[str] = []
+            if len(sending) >= limit:
+                return group
+            unsent = {name for other in sending.values() for name in other}
+            speed = sent / max(time.monotonic() - started, 0.001)
+            room = min(_UPLOAD_GROUP_BYTES, speed * _UPLOAD_SECONDS / limit)
+            while waiting and len(group) < _UPLOAD_GROUP:
+                name = waiting[0]
+                room -= sizes[name] + _UPLOAD_LINE_BYTES
+                if (group and room < 0) or not unsent.isdisjoint(names.get(name, ())):
+                    break
+                group.append(waiting.popleft())
+                unsent.add(name)
+            return group
+
         with futures.ThreadPoolExecutor(limit, thread_name_prefix="leanwarp-upload") as threads:
             # A thread starts with no context: each send gets the connect's own.
             try:
-                for name in blobs:
-                    needs = names.get(name, ())
-                    while len(sending) >= limit or not set(needs).isdisjoint(sending.values()):
-                        done, _ = futures.wait(sending, return_when=futures.FIRST_COMPLETED)
-                        for future in done:
-                            del sending[future]
-                    if failed.is_set():
-                        break
-                    sending[threads.submit(contextvars.copy_context().run, send, name)] = name
-                futures.wait(sending)
+                while sending or (waiting and not failed.is_set()):
+                    if not failed.is_set() and (group := take()):
+                        run = contextvars.copy_context().run
+                        final = limit == len(group) == 1
+                        sending[threads.submit(run, send, group, final)] = group
+                        continue
+                    done, _ = futures.wait(sending, return_when=futures.FIRST_COMPLETED)
+                    for future in done:
+                        group = sending.pop(future)
+                        if future.result():
+                            sent += sum(sizes[name] for name in group)
+                        else:
+                            limit, slowed = 1, True
+                            waiting.extendleft(reversed(group))
+                    if slowed and not sending:
+                        # What the line carried before says nothing now: one blob goes
+                        # next, and the line is measured anew.
+                        started, sent, slowed = time.monotonic(), 0, False
             except BaseException:
                 # Interrupted here too, nothing more is sent.
                 failed.set()
@@ -826,19 +883,32 @@ class LeanWarpCloud:
         if errors:
             raise errors[0]
 
-    def _send_blob(self, upload: str, name: str, data: bytes, before: Callable[[], None]) -> None:
+    def _send_group(
+        self,
+        upload: str,
+        group: Iterable[str],
+        load: Callable[[str], bytes],
+        before: Callable[[], None],
+    ) -> None:
+        """Send blobs as one request: each a line with its digest and size, then its bytes."""
+        body = bytearray()
+        for name in group:
+            data = load(name)
+            body += f"{name} {len(data)}\n".encode() + data
+        raw = bytes(body)
         for attempt in itertools.count():
             before()
             try:
                 self._request(
                     "PUT",
-                    f"environment-uploads/{quote(upload, safe='')}/blobs/{name}",
-                    raw=data,
+                    f"environment-uploads/{quote(upload, safe='')}/blobs",
+                    raw=raw,
                     retry=True,
+                    slow_is_final=True,
                 )
                 return
             except LeanWarpCloudError as error:
-                # Its stored copy is being removed (it was found lost or
+                # A blob's stored copy is being removed (it was found lost or
                 # unrecorded): the address is free again within seconds.
                 left = _CONNECT_DEADLINE.get() - time.monotonic()
                 if error.code != "upload_busy" or attempt >= _BUSY_RETRIES or left <= 0:
@@ -888,6 +958,7 @@ class LeanWarpCloud:
                     # A confirmation is compared with its own environment instead.
                     message = base_changed(
                         error.details["changed"],
+                        error.details,
                         project=body["project"]["name"],
                         base=body["base"],
                     )
@@ -1169,6 +1240,9 @@ class LeanWarpCloud:
             progress=progress,
             pin=pin,
         )
+        # The first submission can start a paid build even without an upload.
+        if pin.lake and base_action != "reuse":
+            exchange.report({"phase": "build_cost", "build_example": BUILD_EXAMPLE})
         bound = _CONNECT_DEADLINE.set(min(exchange.deadline, _CONNECT_DEADLINE.get()))
         before_first = _BEFORE_FIRST.set(exchange.exempt)
         try:
@@ -1294,7 +1368,7 @@ class LeanWarpCloud:
                     # A confirmation is answered only by that environment: otherwise
                     # it is not found, and nothing is built.
                     if attached is not None and error.code == "base.changed":
-                        changed = _shown(error.details.get("changed", ()))
+                        changed = _shown(error.details.get("changed", ()), error.details)
                         raise reworded(error, f"{_NOT_ATTACHED}. It differs in {changed}") from None
                     if attached is None or (error.status, error.code) != (404, "not_found"):
                         raise
@@ -1412,7 +1486,7 @@ class LeanWarpCloud:
                     if error.code != "base.changed":
                         raise
                     # A build another checkout shared, which read those files otherwise.
-                    changed = _shown(error.details.get("changed", ()))
+                    changed = _shown(error.details.get("changed", ()), error.details)
                     message = (
                         f"the new base was built, but its build read {changed} other than "
                         "this folder has them, so no workspace was created. Make them agree "
@@ -2299,6 +2373,7 @@ class LeanWarpCloud:
         hold_seconds: float = 0,
         retry: bool | None = None,
         gone_is_done: bool = False,
+        slow_is_final: bool = False,
     ) -> dict[str, Any]:
         """Send one request, resending it after a transient failure when that is safe.
 
@@ -2309,8 +2384,10 @@ class LeanWarpCloud:
         no resend starts after the retry window. Each attempt splits its remaining
         budget across connect, response and body reads (see ``_attempt_timeout``).
         ``hold_seconds`` is how long the server may deliberately delay its
-        response; the read timeout allows for it. With ``gone_is_done``, a 404 on
+        response; the read timeout allows for it. Reads and writes allow for the
+        body's size on a slow line. With ``gone_is_done``, a 404 on
         a resend means an earlier attempt took effect and its response was lost.
+        With ``slow_is_final``, a body that arrived too slowly is not sent again here.
         """
         headers = {"Idempotency-Key": idempotency_key} if idempotency_key else {}
         # One request identity always replays the same bytes, even if the caller
@@ -2337,8 +2414,10 @@ class LeanWarpCloud:
         )
         # A query can hold a page cursor; the log needs only the resource.
         resource = path.partition("?")[0]
-        # Whether an earlier attempt may have reached the service: every one except
-        # those that never connected.
+        # How long the service may still be reading the body after it was sent here.
+        body_seconds = min(len(content or b"") / _SLOWEST_BYTES_PER_SECOND, _LONGEST_BODY_SECONDS)
+        # Whether an earlier attempt may have taken effect: every one except those that
+        # never connected or that the service refused unread.
         sent = False
         for attempt in itertools.count():
             for owner, each in _ATTEMPT_CHECKS.get():
@@ -2367,13 +2446,18 @@ class LeanWarpCloud:
                 raise ConnectTimeout()
             failure: LeanWarpCloudError | LeanWarpTransportError
             try:
-                timeout = _attempt_timeout(deadline, hold_seconds, default=self._timeout)
+                patience = self._timeout + body_seconds
+                timeout = _attempt_timeout(
+                    deadline, hold_seconds, default=self._timeout, patience=patience
+                )
                 io_deadline = deadline
                 connect_deadline = _CONNECT_DEADLINE.get()
                 if math.isfinite(connect_deadline) and (attempt or started < connect_deadline):
                     io_deadline = min(connect_deadline, deadline or math.inf)
                     if deadline is None:
-                        timeout = httpx.Timeout(min(self._timeout, max(0.0, io_deadline - started)))
+                        left = max(0.0, io_deadline - started)
+                        slow = min(patience, left)
+                        timeout = httpx.Timeout(min(self._timeout, left), read=slow, write=slow)
                 response = self._send(method, path, content, headers, timeout, io_deadline)
             except httpx.TransportError as transport_error:
                 _log_attempt(method, resource, "transport_error", attempt, started)
@@ -2403,10 +2487,12 @@ class LeanWarpCloud:
                         raise
                 failure = _refusal(response, idempotency_key)
                 failure.resent = sent
-                sent = True
+                sent = sent or failure.code not in UNREAD_CODES
                 if gone_is_done and attempt > 0 and failure.code == "not_found":
                     return {}
-                if not failure.retryable:
+                if not failure.retryable or (
+                    slow_is_final and failure.code == "request_body_timeout"
+                ):
                     raise failure
                 retry_after = failure.retry_after
             if (
@@ -2461,9 +2547,10 @@ class LeanWarpCloud:
 
 
 def _attempt_timeout(
-    deadline: float | None, hold_seconds: float = 0, *, default: float = 30.0
-) -> httpx.Timeout | None:
-    """Limit each blocking network wait to a third of the remaining budget.
+    deadline: float | None, hold_seconds: float, *, default: float, patience: float
+) -> httpx.Timeout:
+    """Limit each blocking network wait to a third of the remaining budget; without a
+    deadline, the body and its response to ``patience``, and every other wait to ``default``.
 
     A read the server holds for ``hold_seconds`` may wait that long for its
     response, within the remaining budget. The default transport also clamps
@@ -2472,9 +2559,8 @@ def _attempt_timeout(
     background request survives expiry.
     """
     if deadline is None:
-        if hold_seconds <= 0:
-            return None
-        return httpx.Timeout(default, read=max(default, hold_seconds + _RESPONSE_MARGIN))
+        held = hold_seconds + _RESPONSE_MARGIN if hold_seconds > 0 else 0
+        return httpx.Timeout(default, read=max(patience, held), write=patience)
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise httpx.TimeoutException("deadline reached")
@@ -2675,23 +2761,34 @@ def _base_refusal(code: str, error: Mapping[str, Any]) -> tuple[str, dict[str, A
     limit, value = error.get("limit"), error.get("value")
     if code == "base.changed" and isinstance(changed, list) and changed:
         names = [str(name) for name in changed]
-        return base_changed(names), {"changed": names}
+        found = {
+            kind: [str(name) for name in error[kind]]
+            for kind in _FOUND
+            if isinstance(error.get(kind), list)
+        }
+        return base_changed(names, found), {"changed": names, **found}
     if isinstance(measure, str) and type(limit) is int and type(value) is int:
         details = {"measure": measure, "limit": limit, "value": value}
         return too_large(code, measure, value, limit), details
     return None
 
 
+# What a base's build found at a path where there was nothing to read.
+_FOUND = {"absent": "not there", "empty": "an empty folder"}
+
+
 def base_changed(
     names: Sequence[str],
+    found: Mapping[str, Collection[str]],
     *,
     project: str | None = None,
     base: str | None = None,
     connected: bool = False,
 ) -> str:
     """What differs from the base, and how to make another. A connect names the
-    ``project`` and ``base`` it asked for; a connected project's own base changed."""
-    shown = _shown(names)
+    ``project`` and ``base`` it asked for; a connected project's own base changed.
+    ``found`` names the paths its build found ``absent`` or an ``empty`` folder."""
+    shown = _shown(names, found)
     if connected:
         return (
             f"changed since the project's base was built: {shown}. Nothing was built or sent. "
@@ -2715,9 +2812,19 @@ def base_changed(
     )
 
 
-def _shown(names: Sequence[str]) -> str:
-    """Up to ten names, and how many more there are."""
-    return ", ".join(names[:10]) + (f" and {len(names) - 10} more" if len(names) > 10 else "")
+def _shown(names: Sequence[str], found: Mapping[str, Collection[str]]) -> str:
+    """Up to ten names, each with what the base's build ``found`` where it found
+    nothing, and how many more there are."""
+    shown = [
+        name
+        + "".join(
+            f" ({what} when the base was built)"
+            for kind, what in _FOUND.items()
+            if name in found.get(kind, ())
+        )
+        for name in names[:10]
+    ]
+    return ", ".join(shown) + (f" and {len(names) - 10} more" if len(names) > 10 else "")
 
 
 def _refusal(response: httpx.Response, idempotency_key: str | None) -> LeanWarpCloudError:

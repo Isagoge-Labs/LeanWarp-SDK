@@ -32,7 +32,9 @@ Authorization: Bearer lw_live_…
    Plain Lean files send `lean_toolchain`, with optional `"mathlib": false` for core Lean alone. A `409 upload_required` asks for the
    named files first: `POST /environment-uploads` with `{"blobs": {sha256:
    size}}` lists the ones missing, and `PUT
-   /environment-uploads/{upload_id}/blobs/{sha256}` sends each. The reply is `200`
+   /environment-uploads/{upload_id}/blobs` sends them, up to 64 files and 8 MiB in a
+   request. Its body is, for each file, a line with the file's SHA-256, a space and its
+   size in bytes, then exactly those bytes. The reply is `200`
    when the environment is ready and `202` while it builds; poll its
    `poll_url`. `GET /versions` lists the supported Lean toolchains.
    Git dependencies are fetched at their pinned commit. A private one must be on
@@ -122,6 +124,13 @@ In a Lake project, a `check` or `check_files` with `strict: false`, `inspect`,
 reuse an older build of an imported file that reads another file as text (such as
 with `include_str`). A strict check, `verify_target` and every other operation never do.
 
+After an edit, a strict check or `verify_target` builds again the imports you changed
+and what imports them. Of the others that differ from the base, it keeps those already
+built on this worker, unless their code, or that of a project file or a package
+built for you that they import, could read another file: `include_str`, `#eval`,
+file access, or its own macros, elaborators or tactics. If the target of a
+`verify` could read one, it keeps none of them.
+
 Files that Lean reads while compiling, such as with `include_str`, are not
 uploaded, so a check that needs one fails with a message saying so.
 
@@ -131,7 +140,7 @@ uploaded, so a check that needs one fails with a message saying so.
 | --- | --- | --- | --- |
 | `GET` | `/versions` | none | Supported Lean toolchains. A key is optional, but one you send must be valid. |
 | `POST` | `/environment-uploads` | write | Name a project's input files by SHA-256 and size; the reply lists those the account does not hold. |
-| `PUT` | `/environment-uploads/{upload_id}/blobs/{sha256}` | write | Send one named file; it is kept only if its bytes have that digest. |
+| `PUT` | `/environment-uploads/{upload_id}/blobs` | write | Send up to 64 named files. They are kept only if every file's bytes have its digest. |
 | `POST` | `/environments` | write and execute | Find or build the environment for a project's inputs: `200` ready, `202` building. Equivalent submissions share one build. |
 | `GET` | `/environments`, `/environments/{environment_id}` | read | Your environments: state, build phase, dependencies and any error with its file or package. |
 | `GET` | `/environments/{environment_id}/base` | read | The listing of the environment's base. |
@@ -204,10 +213,13 @@ start at 1, and columns count characters (Unicode code points).
 | `repair_proofs` | `file`. Optional `tactics` (1 to 32, without `sorry` or `admit`) instead of LeanWarp's default list, `timeout_ms` per attempt (1 to 60000; without it each tactic has its own budget, as for `simplify_proofs`), `max_repairs` (1 to 256, default 16). The operation attempts repairs within its time budget and repair limit; remaining holes can be `skipped`. Each theorem it edits must end complete. An edit that fails LeanWarp's audit is left out: its target is `rejected` with `reason` and, if one decided it, `blocked_by`; the rest is audited again before it is returned. If the whole result is `rejected`, every target that had an edit is `rejected` too, and the `reason` is on the result. The results of both list each target's `attempts` with the `timeout_ms` each had and, when time ran out, what did (`timed_out`: `declaration`, `file` or `operation`); `operation_timed_out` says whether the operation's time ran out. If that was during the attempts, edits found by then are returned only if a check of the whole file passes; during the audit, `status` is `rejected` with reason `recheck_incomplete`, the targets say what was tried, and no file is returned. |
 | `check_files` | `files` (1 to 64 distinct paths), `strict` (default `true`), optional `timeout` seconds of each file's own Lean work (default 60): loading any imports not already loaded and checking the file. Waiting for a worker and LeanWarp's re-check of a strict file (its export of what Lean accepted, then the checker) count only against the operation's time limit, except in a file using `native_decide` (see below). It must fit the operation's budget for its entries (see below). |
 | `verify_batch` | `codes`: 1 to 64 objects `{"custom_id", "proof"}`. Each `custom_id` is unique and 1 to 128 characters, without control characters. Proofs must not be blank. The payload is at most 256 KiB of UTF-8. Also `strict` (default `true`) and optional `timeout` seconds of each proof's own Lean work (default 60), as for `check_files`; for a code with a `target`, of its whole check. It must fit the operation's budget for its entries (see below). The proofs run in the workspace's environment. They may import its packages, such as Mathlib, but not the workspace's own modules. Such a proof is refused without running: `status` `rejected`, `failure.kind` `policy`, `error.code` `unsupported_import`. A code may add `target`: `{"context", "statement", "declaration"}` (see below). |
+| `analyze` | `analyzer` (`{"file": …}`, or `{"builtin": "exports"}`), `modules` and optional `imports` (1 to 64 and up to 64 module names, each exact or `Prefix.*`), optional `timeout` seconds for each module (1 to 300, default 60). To continue, `identity` with `after`, or with `only`: up to 1,000 names to run again. See [Analyses](#analyses). |
 
 Any `payload` may also carry `lean_options`, an object of Lean options applied as
 a lakefile's `leanOptions` would be, such as `{"maxSynthPendingDepth": 3}`. Options
-that could weaken checking are refused.
+that could weaken checking are refused. They apply to every file of the
+operation: the SDK's CLI, MCP server and `ProjectSession` send those of the
+library that holds the file, and an operation for each set of options.
 
 An operation's `timeout_seconds` limits execution to 1–1,800 seconds, every
 account's operation time limit; a longer one is refused. A strict check's re-check
@@ -220,8 +232,8 @@ seconds). Settling the result is allowed 4 seconds beyond the limit. When a
 up to 5 seconds recovers the entries it finished: together these bound how long
 an operation can run and recover past its limit. The default
 depends on the operation. For example, `check` and `inspect` default to 120 seconds,
-`suggest`, `simplify_proofs`, `repair_proofs`, `check_files` and
-`verify_batch` to 600, and `verify_target` to its `timeout` plus 30.
+`suggest`, `simplify_proofs`, `repair_proofs`, `check_files`,
+`verify_batch` and `analyze` to 600, and `verify_target` to its `timeout` plus 30.
 For `try_tactics` with N submitted tactics the default in seconds is
 `min(600, max(120, 30 + ceil((N × timeout_ms + 100) / 1000)))`.
 A per-tactic timeout above 60,000 ms is capped at 60,000 ms before calculating
@@ -332,11 +344,48 @@ and statement count toward the 256 KiB payload.
  "target": {"context": "", "statement": "∀ n : Nat, n + 0 = n", "declaration": "t"}}
 ```
 
+### Analyses
+
+`analyze` runs a Lean program over modules of the workspace's environment and
+returns its records, never a verdict. The
+[reference](../src/leanwarp_cloud/skills/leanwarp/references/usage.md#analyze) says
+how to write one. An answer is a page:
+
+```json
+{"status": "partial", "identity": "3f9a1c20…", "modules_total": 412,
+ "modules_finished": 380, "modules_failed": 1, "next": "MyProject.Bad",
+ "modules": [{"module": "MyProject.Algebra", "status": "ok", "ms": 84, "records": 61},
+             {"module": "MyProject.Bad", "status": "timeout", "ms": 60000, "records": 0,
+              "message": "…"}],
+ "records_gzip": "H4sIA…", "log": "", "metrics": {"load_ms": 5400}}
+```
+
+- `modules` are this page's, in order. `records_gzip` is the base64 of gzipped JSON
+  lines, `{"module": …, "record": …}`: as many for each module, in the same order,
+  as its `records`. A module whose `status` is not `ok` has none.
+- `partial`: send the same request with this `identity` and `next` as `after`.
+  Modules finished beyond the page are kept on the worker for it. `complete`:
+  nothing remains. Read each module's `status`: some may have failed.
+- `only` runs the modules named again. If they take more than one page, send the
+  names that are left.
+- `failed`: nothing ran, and `error` has a `kind` and a `message`. With
+  `analysis_changed`, a source the analysis reads is not what it was when `identity`
+  was given; the answer has the new `identity`: start without `after`.
+
+An analysis that is cancelled, or stopped by its time limit, a spending limit or a
+lack of credit, returns the page it has if its worker can still give it. One whose
+time ends before it has a module to return fails with `operation_timeout`. Once
+its worker has said so, `execution.modules` tells how far an analysis that runs, or
+failed, is: `total`, `finished`, `failed`, and `lost`, the modules that had finished
+and ended with their worker before they were returned.
+LeanWarp doesn't start an analysis again by itself: continue it after the last module
+you have.
+
 ### Releasing results
 
 Stored results count against the account's storage limit until history makes
-room for them, an hour after they finish (a day for `check_files` and
-`verify_batch`). A client that keeps its own copy can
+room for them, an hour after they finish (a day for `check_files`,
+`verify_batch` and `analyze`). A client that keeps its own copy can
 release them sooner: read the result, then `DELETE /operations/{operation_id}`.
 That deletes the finished operation's request and result at once and answers
 `204`; repeating it also answers `204`. A queued or running operation is refused
@@ -501,7 +550,7 @@ LeanWarp keeps a window of finished history, not all of it (see
 [limits](../src/leanwarp_cloud/skills/leanwarp/references/usage.md#credentials-credit-and-limits)).
 A replay returns the original result while it is stored. Unless you explicitly
 delete it, history keeps a finished result for at least an hour (a day for
-`check_files` and `verify_batch`), or a minute with
+`check_files`, `verify_batch` and `analyze`), or a minute with
 [short retention](#releasing-results). After deletion or removal by history,
 replaying the submission returns `operation_expired` for at least 7 days.
 After that, the same key can be accepted as a new request and run again: before
@@ -549,13 +598,14 @@ do next. It may change. Common codes:
 | `project_builds_unavailable` | 503 | The project needs a build, and builds are not available yet. Plain Lean files still run. |
 | `upload_required` | 409 | Send project input hashes and sizes to `POST /environment-uploads`, then upload the missing blobs it lists using `PUT`. |
 | `base_missing` | 404 | The account has no base of this name for the project, and `base_action` is `reuse`. Building one (`base_action: "first"`) is charged from prepaid credit. |
-| `base_changed` | 409 | The dependencies, configuration or files the build read differ from the base's; `changed` names them. Bases are found by `project.name`, so the base may be another project's of that name. Nothing was built. Another `base` name with `base_action: "first"` builds a separate base; `base_action: "new"` replaces this one for every client that uses it. Both are charged from prepaid credit; send the same `libraries` list as in the original request. |
+| `base_changed` | 409 | The dependencies, configuration or files the build read differ from the base's; `changed` names them, and `absent` and `empty` name those where the build found nothing or an empty folder. Bases are found by `project.name`, so the base may be another project's of that name. Nothing was built. Another `base` name with `base_action: "first"` builds a separate base; `base_action: "new"` replaces this one for every client that uses it. Both are charged from prepaid credit; send the same `libraries` list as in the original request. |
 | `base_too_large`, `changes_too_large` | 413 | Over a limit: `measure`, `limit` and `value`. |
 | `inputs_required` | 409 | Submit again with `inputs` for the listed paths outside the project. |
 | `private_host_unsupported` | 422 | A Git dependency is pinned by SSH on a host other than GitHub; private repositories are reached only on GitHub. Use a public HTTPS URL, or move it to GitHub. |
 | `grant_required` | 409 | A private GitHub dependency needs access, connected or reconnected in the dashboard. |
 | `preview_changed` | 409 | The deletion would now affect a different number of workspaces; `affected_workspaces` is the current one. |
 | `project_data_erasing` | 409 | Your project data is being erased; nothing new can be added until that completes. |
+| `request_body_timeout` | 408 | The request's body arrived too slowly, and nothing in it was used. Send it again on a faster connection, or send less at once. |
 | `revision_conflict` | 409 | `expected_revision` is out of date. |
 | `workspace_busy` | 409 or 503 | Another operation is running in the workspace (`reason`: `operation_active`, 409). With 503, `Retry-After` and `reason` `worker_starting` or `worker_stopping`, its worker is starting, or stopping as it is for some seconds after a stop: retry then. |
 | `sealed_configuration_path` | 409 | The upload writes or deletes a path the environment's build depends on (`path`), such as writing a file the lakefile read when the environment was built, or, over a base, deleting one. Leave that path out of `files` and `delete_paths`. With the SDK, a new file can go in `.leanwarpignore`, but a file the base holds must be put back as the base has it, with no ignore rule for it, since ignoring it can send a deletion. To change the file, connect the changed project with `base_action: "new"` and the original `libraries` list. |
@@ -569,7 +619,7 @@ do next. It may change. Common codes:
 
 The four limits above free with time, so they answer `429` with `Retry-After`:
 the seconds until enough records that count can be removed, an hour after each
-finished (a day for a batch) or a minute for short retention, at most an hour (or the whole hour-long window when
+finished (a day for a batch or an analysis) or a minute for short retention, at most an hour (or the whole hour-long window when
 nothing is waiting to leave it; for storage held only by running operations, 30
 seconds). Deleting results you have read frees operation history and storage at
 once. Stored source frees only when you delete files or workspaces, so waiting

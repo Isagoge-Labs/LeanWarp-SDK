@@ -6,7 +6,10 @@ from collections.abc import Mapping
 from typing import Any, TypeVar, cast
 
 #: Responses that mean "not now" rather than "no".
-RETRYABLE_STATUSES = frozenset({429, 502, 503, 504})
+RETRYABLE_STATUSES = frozenset({408, 429, 502, 503, 504})
+#: Refusals the service makes before it has a request's whole body, or reads any of
+#: it: that attempt changed nothing.
+UNREAD_CODES = frozenset({"request_body_timeout", "ingress_busy", "authentication_busy"})
 # Raised for a response the SDK could not trust; sending it again would not help.
 _RESPONSE_FAULTS = frozenset({"invalid_response", "invalid_encoding", "response_too_large"})
 

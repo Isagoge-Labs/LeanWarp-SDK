@@ -67,8 +67,8 @@ class ProjectInputs:
     base: ProjectBase | None = None
     # The Lake project's directory, as these inputs were read from it.
     root: Path | None = None
-    # What its build may fail on that only another project's files show: a path
-    # dependency pinned to other versions (see `_pinned_unlike`).
+    # What its build may fail on: a path dependency pinned to other versions (see
+    # `_pinned_unlike`), or the data files its own files read (see ``over``).
     notes: tuple[str, ...] = ()
 
     @property
@@ -118,6 +118,7 @@ class ProjectInputs:
             self,
             request={**self.request, "project": project, "base": name, "base_action": action},
             base=base,
+            notes=self.notes if base.note is None else (*self.notes, base.note),
         )
 
     @property
@@ -1203,6 +1204,19 @@ def answer_fingerprints(
                 file = os.path.normpath(project / path)
                 fingerprints[path] = _blob_fingerprint(file, commit.repository, commit.blob)
     return fingerprints
+
+
+def found_nothing(saved: Mapping[str, str]) -> dict[str, list[str]]:
+    """The paths where the accepted build found nothing: ``absent``, or an ``empty``
+    folder."""
+    none = {
+        "absent": _sha256(_canonical({"kind": "absent"})),
+        "empty": _sha256(_canonical({"kind": "directory", "entries": []})),
+    }
+    return {
+        kind: [path for path, observed in saved.items() if observed == identity]
+        for kind, identity in none.items()
+    }
 
 
 def changed_observations(root: str | Path, saved: Mapping[str, str]) -> list[str]:

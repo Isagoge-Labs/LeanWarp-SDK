@@ -146,6 +146,8 @@ The agent should first read the resources `leanwarp://guide` and
   `proof_states`, `suggest`, `sorry2lemma`, `have2lemma`, `simplify_proofs`, `repair_proofs`,
   `extract_decls`, `check_files`, `verify_batch`, and `apply` to write a result
   into its file.
+- **Data:** `analyze` runs a Lean program over the project's built modules, and
+  `analysis_records` reads what it returned.
 - **Control:** `wait`, `status`, `cancel`, `stop`, `recover`.
 - **Workspaces and account:** the rest.
 

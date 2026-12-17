@@ -141,6 +141,8 @@ Skip any step that is already done.
 | Move each named `have` into a lemma | `have2lemma FILE`, then `apply` | `have2lemma`, `apply` |
 | Shorten proofs, or fill `sorry`s with standard tactics | `simplify-proofs FILE` or `repair-proofs FILE`, then `apply` | `simplify_proofs`, `repair_proofs`, `apply` |
 | List a file's declarations and their dependencies | `declarations FILE` | `extract_decls` |
+| **Data about many declarations** | | |
+| Run a Lean program over many built modules, such as `Mathlib.Order.*`, or list what each declares | `analyze FILE.lean MODULE …`, `analyze exports MODULE …` | `analyze`, then `analysis_records` |
 | **Final answers** | | |
 | Call a file done: no errors, no `sorry`, no extra axiom | `check FILE` | `check` |
 | Show a proof proves the user's exact statement | `verify FILE --declaration NAME --target STATEMENT` | `verify_target` |
@@ -295,7 +297,14 @@ a batch):
 - `check-files` and `verify-batch`: the batch is `ok`, `failed`, `incomplete`
   or `unchecked_packages`. Retry only the entries whose `failure.retryable` is
   true. Results keep your order, and each entry's `file` (`check-files`) or
-  `custom_id` (`verify-batch`).
+  `custom_id` (`verify-batch`). If `check-files` lists files in `not_sent`, run
+  `wait`, then `check-files` again with those.
+- `lean_options_ignored` names Lean options the project's lakefile sets that the
+  file was checked without: `lake build` may reject a file that passes so.
+- `analyze`: it has no `success`. Read `status`: `complete` (the records are in
+  `path`; `failed` lists modules that gave none), `running` or `interrupted` (run
+  the same command again: it continues), or `failed` (`error.message` says what to
+  change). Its records are your program's data, never a verdict on a proof.
 
 ## Stop
 

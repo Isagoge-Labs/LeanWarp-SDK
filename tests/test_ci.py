@@ -10,13 +10,24 @@ import shutil
 import sys
 import threading
 import time
+import weakref
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import httpx
 import pytest
-from leanwarp_cloud import LeanWarpCloud, ProjectSession, SessionError, UsageError, check_cache, cli
+from leanwarp_cloud import (
+    LeanWarpCloud,
+    LeanWarpTransportError,
+    OperationOutcome,
+    ProjectSession,
+    SessionError,
+    UsageError,
+    check_cache,
+    cli,
+)
 from leanwarp_cloud import session as session_module
 from leanwarp_cloud import sources as sources_module
 from leanwarp_cloud.check_cache import CheckCache
@@ -100,6 +111,27 @@ def project(tmp_path: Path, monkeypatch):
 def run(root: Path, capsys, *arguments: str) -> tuple[int, dict[str, Any]]:
     code = cli.main(["--project", str(root), *arguments])
     return code, json.loads(capsys.readouterr().out.splitlines()[-1])
+
+
+def test_connect_and_a_check_of_changed_files_name_those_that_read_data_files(project, capsys):
+    root, service = project
+    (root / "Data.lean").write_text('def a := include_str "a.txt"\n')
+    assert cli.main(["--project", str(root), "connect"]) == 0
+    connected = capsys.readouterr()
+    note = json.loads(connected.out)["note"]
+    assert "(Data.lean)" in note and connected.err.count(f"leanwarp: {note}\n") == 1
+    for command in (("check", "Main.lean"), ("check", "--all")):
+        (root / "Data.lean").write_text(f'def a := include_str "a.txt" -- {command}\n')
+        for said in (1, 0):
+            submitted = len(service.requests)
+            assert cli.main(["--project", str(root), *command]) == 0
+            output = capsys.readouterr()
+            assert len(service.requests) > submitted
+            # Once the files are sent, they are no longer changed.
+            assert output.err.count("leanwarp: 1 file(s) read a data file") == said
+    (root / "Main.lean").write_text("theorem candidate : True := trivial\n")
+    assert cli.main(["--project", str(root), "check", "Main.lean"]) == 0
+    assert "data file" not in capsys.readouterr().err
 
 
 def test_cli_explains_unchanged_proof_without_changing_result(project, capsys):
@@ -292,6 +324,7 @@ def test_check_all_splits_the_project_into_batches_and_combines_them(project, ca
     root, service = project
     many_files(root, 130)
     service.check_identity = "same"
+    service.timing = {"total_ms": 9, "run_ms": 7, "local_imports_ms": 2, "create_ms": 1}
     run(root, capsys, "connect")
     answer = service.result_for
 
@@ -325,6 +358,9 @@ def test_check_all_splits_the_project_into_batches_and_combines_them(project, ca
     with CheckCache(root / ".leanwarp") as record:
         assert len(record.read()) == 130
     assert all("result" not in operation for operation in report["operations"])
+    # The whole run's time and where it went, and each batch's, as the service gave it.
+    assert report["timing"] == {"total_ms": 27, "run_ms": 21, "local_imports_ms": 6}
+    assert [operation["timing"] for operation in report["operations"]] == [service.timing] * 3
 
 
 @pytest.mark.parametrize("edit", [None, "between", "during", "elsewhere", "before_retry"])
@@ -1580,3 +1616,156 @@ def test_a_batch_the_spending_cap_stopped_shows_the_rows_it_kept(
         ]
     else:
         assert counts == [0, 0, 5] and code == 4 and report["results"] == []
+
+
+def test_a_batch_runs_once_for_each_librarys_options(project, capsys, monkeypatch):
+    root, service = project
+    service.check_identity = "identity-1"
+    service.environment["project"] = {"modules": 5, "built": 5, "readers": 0}
+    (root / "lake-manifest.json").write_text('{"version":"1.1.0","name":"p","packages":[]}')
+    (root / "lakefile.toml").write_text(
+        'name = "p"\n[[lean_lib]]\nname = "P"\nleanOptions = { autoImplicit = false }\n'
+        '[[lean_lib]]\nname = "Q"\nleanOptions = { autoImplicit = true }\n'
+    )
+    for name in ("P", "Q"):
+        (root / name).mkdir()
+        for file in (f"{name}.lean", f"{name}/Bad.lean"):
+            (root / file).write_text("theorem bar (x : a) : x = x := rfl\n")
+    run(root, capsys, "connect")
+
+    def sent() -> list[tuple[list[str], dict[str, Any]]]:
+        """The files and options of each operation submitted since the last call."""
+        payloads = [
+            json.loads(request.content)["payload"]
+            for request in service.requests
+            if request.method == "POST" and request.url.path.endswith(("/run", "/operations"))
+        ]
+        service.requests.clear()
+        return [(payload["files"], payload.get("lean_options", {})) for payload in payloads]
+
+    p, q = {"autoImplicit": False}, {"autoImplicit": True}
+
+    class Files(dict[str, bytes]):
+        """A read's file contents, whose lifetime can be watched."""
+
+    reads, read_inputs = [], session_module.project_inputs
+
+    def reading(*args: Any, **kwargs: Any) -> Any:
+        assert not any(read() for read in reads), "one read's files are held by the next"
+        inputs = read_inputs(*args, **kwargs)
+        files = Files(inputs.blobs)
+        reads.append(weakref.ref(files))
+        return replace(inputs, blobs=files)
+
+    # However long each batch is waited for, and with one read of the project's path
+    # dependencies for the run and two for each batch, never two held at once.
+    for polls, flags in ((0, ["--draft"]), (2, ["--draft"]), (0, []), (2, ["--no-cache"])):
+        service.pending_polls = polls
+        reads.clear()
+        with monkeypatch.context() as during:
+            during.setattr(session_module, "project_inputs", reading)
+            code, report = run(root, capsys, "check", "--all", *flags)
+        assert len(reads) == 1 + 2 * 3
+        assert sent() == [
+            (["Main.lean"], {}),
+            (["P.lean", "P/Bad.lean"], p),
+            (["Q.lean", "Q/Bad.lean"], q),
+        ]
+        assert (code, report["passed"], report["failed"]) == (1, 3, 2)
+        assert {row["file"]: row.get("lean_options_ignored") for row in report["results"]} == {
+            "Main.lean": ["autoImplicit"],
+            **dict.fromkeys(("P.lean", "P/Bad.lean", "Q.lean", "Q/Bad.lean")),
+        }
+
+    # A kept pass names those of the lakefile this run was judged by, too.
+    answers, lakefile = CheckCache.answers, (root / "lakefile.toml").read_text()
+
+    def edited(*args: Any) -> dict[str, dict[str, Any]]:
+        (root / "lakefile.toml").write_text(lakefile.replace("= true", "= true, maxRecDepth = 9"))
+        return answers(*args)
+
+    with monkeypatch.context() as during:
+        during.setattr(CheckCache, "answers", edited)
+        kept = {row["file"]: row for row in run(root, capsys, "check", "--all")[1]["results"]}
+    assert kept["Main.lean"]["cached"] and sent() == []
+    assert kept["Main.lean"]["lean_options_ignored"] == ["autoImplicit"]
+    (root / "lakefile.toml").write_text(lakefile)
+
+    # One set of options is one operation, with the rows of a file in no library noted.
+    assert run(root, capsys, "check-files", "P.lean")[1]["state"] == "completed"
+    _, alone = run(root, capsys, "check-files", "Main.lean")
+    assert alone["result"]["result"]["results"][0]["lean_options_ignored"] == ["autoImplicit"]
+    assert sent() == [(["P.lean"], p), (["Main.lean"], {})]
+    # Several are one result, its rows in the order asked for.
+    asked = ["Q.lean", "P.lean", "Main.lean", "Q/Bad.lean"]
+    code, batch = run(root, capsys, "check-files", *asked)
+    assert sent() == [(["Q.lean", "Q/Bad.lean"], q), (["P.lean"], p), (["Main.lean"], {})]
+    result = batch["result"]["result"]
+    assert (code, batch["success"], batch["decided"], result["status"]) == (
+        1,
+        False,
+        True,
+        "failed",
+    )
+    assert [row["file"] for row in result["results"]] == asked
+    assert (result["passed"], result["failed"], len(batch["operations"])) == (3, 1, 3)
+    assert run(root, capsys, "check-files", "Q.lean", "P.lean")[0] == 0
+    sent()
+    # What one operation would refuse is refused before any part is paid for.
+    many = [f"P/F{index}.lean" for index in range(64)]
+    for refusal, files in (("Missing", ["Missing.lean"]), ("64", many), ("64", ["P.lean"] * 2)):
+        code, refused = run(root, capsys, "check-files", "Q.lean", *files)
+        assert code == 2 and refusal in refused["message"] and sent() == []
+    # A part still running holds back the rest, which the result names.
+    service.pending_polls = 1
+    code, batch = run(root, capsys, "check-files", *asked, "--wait", "0")
+    assert (code, batch["success"], batch["state"]) == (3, None, "queued")
+    assert batch["operation_id"] == service.operation["operation_id"]
+    assert batch["not_sent"] == ["P.lean", "Main.lean"] and len(sent()) == 1
+    assert run(root, capsys, "wait")[0] == 1
+    service.pending_polls = 1
+    code, batch = run(root, capsys, "check-files", *asked, "--block")
+    assert (code, len(batch["operations"])) == (1, 3) and "not_sent" not in batch
+    # One that cannot be read to its end is still running, never the batch's answer.
+    service.pending_polls, wait = 3, ProjectSession.wait
+    failing = iter([LeanWarpTransportError("lost")])
+
+    def unread(self: ProjectSession, **kwargs: Any) -> dict[str, Any]:
+        for error in failing:
+            raise error
+        return wait(self, **kwargs)
+
+    with monkeypatch.context() as during:
+        during.setattr(ProjectSession, "wait", unread)
+        code, batch = run(root, capsys, "check-files", "Q.lean", "P.lean", "--block")
+    assert (code, batch["not_sent"]) == (3, ["P.lean"])
+    run(root, capsys, "wait")
+    # After a lost response, whichever part it was, no part is paid for twice: the same
+    # command again when it was the first, and otherwise the files in `not_sent`.
+    service.lose, before = "/operations", service.batches
+    run(root, capsys, "check-files", "Main.lean", "P.lean")
+    assert service.batches == before + 1
+    submit, parts = service._submit, []
+
+    def losing(body: dict[str, Any]) -> dict[str, Any]:
+        parts.append(body)
+        service.lose = "/operations" if body["payload"]["files"] == ["P.lean"] else ""
+        return submit(body)
+
+    with monkeypatch.context() as during:
+        during.setattr(service, "_submit", losing)
+        code, batch = run(root, capsys, "check-files", "Main.lean", "P.lean")
+    assert (code, batch["not_sent"], len(parts)) == (4, ["P.lean"], 1)
+    assert batch["result"]["result"]["results"][0]["lean_options_ignored"] == ["autoImplicit"]
+    assert run(root, capsys, "check-files", *batch["not_sent"])[0] == 0
+    assert service.batches == before + 2
+    # Python judges it as it judges any operation.
+    with cli.load_client(interface="python") as cloud:
+        session = ProjectSession(cloud, root)
+        batch = session.submit_and_wait(
+            "check_files", {"files": ["Q.lean", "P.lean"]}, wait_seconds=5
+        )
+        own = {"files": ["P.lean"], "lean_options": {"maxRecDepth": 9}}
+        given = session.submit_and_wait("check_files", own, wait_seconds=5)
+    assert OperationOutcome(batch).successful and OperationOutcome(batch).result["passed"] == 2
+    assert given["result"]["result"]["results"][0]["lean_options_ignored"] == ["autoImplicit"]

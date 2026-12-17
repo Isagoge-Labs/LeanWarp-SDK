@@ -15,7 +15,7 @@ from importlib.resources import files
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NoReturn, get_args
 
-from . import __version__, agents
+from . import __version__, agents, analysis
 from .agents import AGENTS, setup
 from .amounts import usd_spending_cap
 from .budget import money_stop
@@ -48,6 +48,7 @@ from .outcome import (
     MAX_FILE_TIMEOUT_SECONDS,
     Judgement,
     OperationOutcome,
+    SplitBatch,
     progress,
     progress_words,
     reported,
@@ -135,7 +136,7 @@ AI agents: run `leanwarp skill` for the full workflow."""
 
 
 def _build_progress(root: Path) -> Callable[[Mapping[str, Any]], None]:
-    """One line on stderr as the project's files start to upload, and one for each
+    """One line on stderr before a possible charge, one as uploads start, and one for each
     thing its build may fail on that it notes then, then one per change
     in the build connect waits on, and every minute while it lasts, with the
     environment's ID, the time waited and the files of the project at ``root`` it
@@ -147,6 +148,9 @@ def _build_progress(root: Path) -> Callable[[Mapping[str, Any]], None]:
     def report(environment: Mapping[str, Any]) -> None:
         nonlocal last
         phase = environment.get("phase") or "queued"
+        if phase == "build_cost":
+            _warn(environment["build_example"])
+            return
         if phase == "uploading":
             line = (
                 f"checking this project's {environment.get('files')} files "
@@ -184,6 +188,14 @@ def _build_progress(root: Path) -> Callable[[Mapping[str, Any]], None]:
     return report
 
 
+def _warn(note: str) -> None:
+    """One line on stderr: a note for whoever watches, so a stream that cannot take it
+    changes nothing."""
+    with contextlib.suppress(OSError, ValueError):
+        sys.stderr.write(f"leanwarp: {note}\n")
+        sys.stderr.flush()
+
+
 def _warn_notes(project: ProjectSession, *, capacity: bool = False) -> Callable[[], None]:
     """One line on stderr during a long check when what new work can spend is less than
     the worker's next hold (see `ProjectSession.spending_note`), and, for ``capacity``,
@@ -200,12 +212,8 @@ def _warn_notes(project: ProjectSession, *, capacity: bool = False) -> Callable[
         except RuntimeError:
             # A read begun once the finished command closed its client.
             return
-        if note is None or settled.is_set():
-            return
-        # A note for whoever watches: a stream that cannot take it changes nothing.
-        with contextlib.suppress(OSError, ValueError):
-            sys.stderr.write(f"leanwarp: {note}\n")
-            sys.stderr.flush()
+        if note is not None and not settled.is_set():
+            _warn(note)
 
     for read in (project.spending_note, *((project.capacity_note,) if capacity else ())):
         threading.Thread(target=warn, args=(read,), name="leanwarp-note", daemon=True).start()
@@ -248,6 +256,21 @@ def _check_progress(counts: Mapping[str, Any]) -> None:
             sys.stderr.write(_STARTUP_NOTE)
         sys.stderr.write(line)
         sys.stderr.flush()
+
+
+def _analysis_progress() -> Callable[[Mapping[str, int]], None]:
+    """One line on stderr each time more modules are finished; stdout keeps the one JSON
+    result."""
+    last = -1
+
+    def told(counts: Mapping[str, int]) -> None:
+        nonlocal last
+        if counts["total"] and counts["finished"] != last:
+            last = counts["finished"]
+            failed = f", {counts['failed']} failed" if counts["failed"] else ""
+            _warn(f"{last} of {counts['total']} modules finished{failed}")
+
+    return told
 
 
 def _warn_left_out_modules(connected: Mapping[str, Any]) -> None:
@@ -717,9 +740,7 @@ def parser() -> argparse.ArgumentParser:
         help="keep a shorter proof only if it saves at least this many bytes (default 1)",
     )
 
-    batch = commands.add_parser(
-        "check-files", help="check several files in one operation (up to 64)"
-    )
+    batch = commands.add_parser("check-files", help="check several files at once (up to 64)")
     batch.add_argument("files", nargs="+", metavar="FILE", help=".lean files in the project")
     batch.add_argument(
         "--draft",
@@ -731,6 +752,52 @@ def parser() -> argparse.ArgumentParser:
         type=_entry_seconds,
         metavar="SECONDS",
         help="seconds of Lean's own work per file, not LeanWarp's re-check, 1 to 300 (default 60)",
+    )
+
+    analyze = commands.add_parser(
+        "analyze",
+        help="run a Lean program over the built modules of the project or its packages, and "
+        "keep its data as JSON Lines; the same command continues one that ended early",
+    )
+    analyze.add_argument(
+        "analyzer",
+        metavar="ANALYZER",
+        help="a .lean file in the project that defines `analyze : Name → MetaM (Array a)`, "
+        "or `exports`: each declaration a module offers",
+    )
+    analyze.add_argument(
+        "modules",
+        metavar="MODULE",
+        nargs="*",
+        help="a module, or every one below a name, such as 'Mathlib.Order.*'",
+    )
+    analyze.add_argument(
+        "--import",
+        action="append",
+        default=[],
+        dest="imports",
+        metavar="MODULE",
+        help="modules the program can look at too, but is not run on (repeatable)",
+    )
+    analyze.add_argument(
+        "--timeout",
+        type=_entry_seconds,
+        metavar="SECONDS",
+        help="seconds each module has, 1 to 300 (default 60)",
+    )
+    analyze.add_argument(
+        "--retry-failed", action="store_true", help="run the modules that failed again"
+    )
+    analyze.add_argument(
+        "--output",
+        type=Path,
+        metavar="DIR",
+        help="keep the data in this folder (default: one below .leanwarp/analyses)",
+    )
+    analyze.add_argument(
+        "--source",
+        action="store_true",
+        help="print LeanWarp's own analyzer instead, to copy and change (no key needed)",
     )
 
     proofs = commands.add_parser(
@@ -1104,8 +1171,11 @@ def _operation(project: ProjectSession, args: argparse.Namespace) -> dict[str, A
             # As asked: the session names the same default, and knows it for a resend.
             timeout_seconds=args.execution_timeout,
             retention=getattr(args, "retention", None),
+            _to_end=args.block,
         )
-        if args.block and not OperationOutcome(operation).terminal:
+        # A split batch has waited for each of its operations.
+        waited = not args.block or isinstance(operation, SplitBatch)
+        if not waited and not OperationOutcome(operation).terminal:
             return project.wait(
                 timeout=block_seconds(limit), operation_id=operation["operation_id"]
             )
@@ -1217,6 +1287,11 @@ def main(argv: list[str] | None = None) -> int:
         root.error("check --every-file applies with --all")
     if args.command == "check" and not args.all and args.no_cache:
         root.error("check --no-cache applies with --all; one file's check never reuses a result")
+    if args.command == "analyze":
+        if args.source != (not args.modules):
+            root.error("analyze takes the modules to run on, or --source to print an analyzer")
+        if args.source and args.analyzer not in analysis.BUILTINS:
+            root.error(f"--source prints one of LeanWarp's own: {', '.join(analysis.BUILTINS)}")
     if args.command == "wait" and args.execution_timeout is not None and not args.block:
         root.error("--execution-timeout on wait needs --block")
     if args.command == "setup" and args.remove and (args.refresh or args.no_mcp):
@@ -1231,6 +1306,9 @@ def main(argv: list[str] | None = None) -> int:
                 .joinpath(f"skills/leanwarp/{document}")
                 .read_text(encoding="utf-8")
             )
+            return 0
+        if args.command == "analyze" and args.source:
+            sys.stdout.write(analysis.source(args.analyzer))
             return 0
         if args.command == "files":
             plan = project_upload_plan(args.project)
@@ -1315,7 +1393,7 @@ def main(argv: list[str] | None = None) -> int:
                     else cloud.account()
                 )
                 return 0
-            project = ProjectSession(cloud, args.project)
+            project = ProjectSession(cloud, args.project, warn=_warn)
             if args.command == "connect":
                 connected = project.connect(
                     max_spend_microusd=args.max_spend,
@@ -1363,6 +1441,23 @@ def main(argv: list[str] | None = None) -> int:
                 _emit(stopped)
                 # Tearing down that left the workspace in place did not finish its job.
                 return 2 if args.delete and not stopped["deleted"] else 0
+            if args.command == "analyze":
+                # It can outlast what is left to spend.
+                notes = _warn_notes(project)
+                try:
+                    analyzed = project.analyze(
+                        args.analyzer,
+                        args.modules,
+                        imports=args.imports,
+                        timeout=args.timeout,
+                        retry_failed=args.retry_failed,
+                        output=args.output,
+                        on_progress=_analysis_progress(),
+                    )
+                finally:
+                    notes()
+                _emit(analyzed.public())
+                return analyzed.exit_code
             if args.command == "check" and args.all:
                 # A whole project's run, draft or strict, can outlast what is left to
                 # spend, and runs several checks at once.

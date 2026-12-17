@@ -23,6 +23,8 @@ from leanwarp_cloud import (
 from leanwarp_cloud import client as client_module
 from leanwarp_cloud.errors import EnvironmentBuildError
 
+from .test_session import uploaded
+
 
 def test_workspace_default_belongs_to_service_and_explicit_profiles_are_preserved() -> None:
     bodies: list[dict] = []
@@ -341,7 +343,7 @@ def test_project_workspace_is_created_in_the_projects_own_environment(
     assert [(method, route) for method, route, _ in requests] == [
         ("POST", "environments"),
         ("POST", "environment-uploads"),
-        *[("PUT", "environment-uploads")] * 4,
+        *[("PUT", "environment-uploads")] * 3,
         ("POST", "environments"),
         ("POST", "workspaces"),
     ]
@@ -352,10 +354,10 @@ def test_project_workspace_is_created_in_the_projects_own_environment(
     }
     document = json.dumps(listing, sort_keys=True, separators=(",", ":")).encode()
     # The project's own files, then their list; one was sent again once it was free.
-    sent = [body for method, _, body in requests if method == "PUT"]
-    assert len(sent) == 4 and set(sent) == {lakefile, source, document}
-    assert sent.index(source) < sent.index(document)
-    submitted = requests[6][2]
+    files, again, last = [uploaded(body) for method, _, body in requests if method == "PUT"]
+    assert files == again and list(files.values()) == [source]
+    assert set(last.values()) == {document, lakefile}
+    submitted = requests[5][2]
     assert isinstance(submitted, dict)
     assert submitted["manifest"] == (example / "lake-manifest.json").read_text()
     assert submitted["lakefile"] == {
@@ -367,7 +369,7 @@ def test_project_workspace_is_created_in_the_projects_own_environment(
         "sha256": hashlib.sha256(document).hexdigest(),
     }
     assert (submitted["base"], submitted["base_action"]) == ("default", "first")
-    assert requests[7][2] == {"environment_id": "e", "max_spend_microusd": 2_000_001}
+    assert requests[6][2] == {"environment_id": "e", "max_spend_microusd": 2_000_001}
 
 
 def test_execution_deadline_is_forwarded_and_retried_independently_of_polling() -> None:
@@ -571,6 +573,24 @@ def test_wait_observes_completion_in_the_final_fraction_of_its_budget(
     assert read_timeouts[-1] < 1
     assert clock.now - started == pytest.approx(expected_elapsed)
     assert clock.now - started < timeout
+
+
+def test_a_large_body_has_the_time_a_slow_line_takes_to_carry_it() -> None:
+    """Written here in an instant, it is still being read at the service for minutes."""
+    timeouts = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        timeouts.append(request.extensions["timeout"])
+        return httpx.Response(200, json={"workspace_id": "w", "revision": 1})
+
+    with LeanWarpCloud(
+        "secret", base_url="https://cloud.example", transport=httpx.MockTransport(handle)
+    ) as api:
+        for size in (1, 1024 * 1024, 4 * 1024 * 1024):
+            api.sync_files("w", expected_revision=0, files={"A.lean": "x" * size})
+    assert [timeout["connect"] for timeout in timeouts] == [30, 30, 30]
+    for wait in ("read", "write"):
+        assert [round(timeout[wait]) for timeout in timeouts] == [30, 158, 300]
 
 
 def test_waiting_asks_the_server_to_hold_each_read_until_the_operation_ends(monkeypatch) -> None:
@@ -848,7 +868,7 @@ def test_a_retry_after_a_lost_stored_input_offers_every_input_again(tmp_path: Pa
         )
     assert ready["state"] == "ready"
     # Each upload is told, the repair's right after the first one's.
-    assert [item["phase"] for item in seen][:2] == ["uploading", "uploading"]
+    assert [item["phase"] for item in seen] == ["build_cost", "uploading", "uploading"]
     # The inputs are offered again (and the missing one sent) after the failed
     # submission, before the build is retried.
     routes = [route for _, route in requests]
@@ -991,6 +1011,12 @@ class SlowUploads:
         self.stored: dict[str, bytes] = {}
         self.before: dict[str, set[str]] = {}
         self.refuse, self.puts, self.requests = refuse, list[str](), list[str]()
+        self.sizes: list[int] = []
+        # How many of the first uploads are cut for slowness, all of them in flight.
+        self.cut = threading.Barrier(1)
+        self.cuts, self.flying = 0, list[int]()
+        # A request of more bytes than this is cut too.
+        self.longest = 10**9
         self.sending = self.most = 0
         self.lock = threading.Lock()
 
@@ -1001,18 +1027,27 @@ class SlowUploads:
             blobs = json.loads(request.content)["blobs"]
             missing = [name for name in blobs if name not in self.stored]
             return httpx.Response(201, json={"upload_id": "u", "missing": missing})
-        name = path.rsplit("/", 1)[1]
+        assert path == "environment-uploads/u/blobs"
+        files = uploaded(request.content)
         with self.lock:
-            self.puts.append(name)
-            self.before[name] = set(self.stored)
+            self.puts += files
+            self.sizes.append(sum(map(len, files.values())))
+            self.before |= {name: set(self.stored) for name in files}
             self.sending += 1
             self.most = max(self.most, self.sending)
+            self.flying.append(self.sending)
+            early = len(self.flying) <= self.cuts
+            cut = early or self.sizes[-1] > self.longest
+        if early:
+            self.cut.wait(10)
         time.sleep(0.02)
         with self.lock:
             self.sending -= 1
-            if name in self.refuse:
-                return httpx.Response(422, json={"error": {"code": f"refused_{name[0]}"}})
-            self.stored[name] = request.content
+            if cut:
+                return httpx.Response(408, json={"error": {"code": "request_body_timeout"}})
+            if refused := sorted(self.refuse & files.keys()):
+                return httpx.Response(422, json={"error": {"code": f"refused_{refused[0][0]}"}})
+            self.stored |= files
         return httpx.Response(204)
 
     def client(self, **options: Any) -> LeanWarpCloud:
@@ -1035,14 +1070,19 @@ def test_blobs_are_sent_several_at_once_and_each_after_all_it_names(
     # A listing of files, a listing that names that listing as a file, and another.
     listings = {names[0]: names[2:20], names[1]: [names[0], names[20]], names[39]: names[21:30]}
     ordered = _upload_order(contents, listings)
-    # One receipt, then receipts that split a listing from what it names.
-    for batch in (4096, 7):
+    # One receipt, then receipts that split a listing from what it names, then requests
+    # of many blobs, which do not hold both either.
+    for batch, group in ((4096, 1), (7, 1), (4096, 64)):
         monkeypatch.setattr(client_module, "_UPLOAD_BATCH", batch)
+        monkeypatch.setattr(client_module, "_UPLOAD_GROUP", group)
         service = SlowUploads()
         with service.client() as api:
             api.upload_project_inputs(ProjectInputs({}, ordered, listings))
         assert service.stored == contents and len(service.puts) == len(contents)
-        assert service.most == min(8, batch)
+        if group == 1:
+            assert service.most == min(8, batch)
+        else:
+            assert len(service.sizes) < len(contents)
         for listing, named in listings.items():
             assert set(named) <= service.before[listing]
     # Inputs that do not say what names what keep their order, one at a time, and each
@@ -1060,9 +1100,74 @@ def test_blobs_are_sent_several_at_once_and_each_after_all_it_names(
     assert (service.puts, service.most, held) == (list(some), 1, [0, 1, 2, 3, 4])
 
 
-def test_a_failed_upload_starts_nothing_more_and_a_resumed_one_resends_nothing() -> None:
+@pytest.mark.parametrize(("files", "size", "requests"), [(200, 3000, 30), (3000, 5000, 100)])
+def test_many_small_files_take_few_requests(files: int, size: int, requests: int) -> None:
+    """Each request is one batch at the service: up to 64 files, or 256 KiB of them."""
     from leanwarp_cloud.environment import ProjectInputs
 
+    blobs = {f"{index:064x}": b"%d" % index * (size // len(str(index))) for index in range(files)}
+    service = SlowUploads()
+    with service.client() as api:
+        api.upload_project_inputs(ProjectInputs({}, blobs, {}))
+    assert len(service.sizes) < requests and len(service.puts) == files
+    assert max(service.sizes) <= 256 * 1024 and service.most <= 8
+
+
+def test_a_slow_line_is_given_one_file_a_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    """As before requests carried many: the service stops reading one that takes long."""
+    import leanwarp_cloud.client as client_module
+    from leanwarp_cloud.environment import ProjectInputs
+
+    blobs = {f"{index:064x}": b"%d" % index * 8_000 for index in range(60)}
+    for seconds, alone in ((client_module._UPLOAD_SECONDS, False), (0.001, True)):
+        monkeypatch.setattr(client_module, "_UPLOAD_SECONDS", seconds)
+        service = SlowUploads()
+        with service.client() as api:
+            api.upload_project_inputs(ProjectInputs({}, blobs, {}))
+        assert (len(service.sizes) == len(blobs), len(service.stored)) == (alone, len(blobs))
+
+
+def test_eight_files_go_at_once_until_the_service_stops_reading_one_for_its_slowness() -> None:
+    from leanwarp_cloud.environment import ProjectInputs
+
+    def upload(*sizes: int, cuts: int, together: int) -> SlowUploads:
+        service = SlowUploads()
+        service.cuts, service.cut = cuts, threading.Barrier(together)
+        blobs = {f"{index:064x}": b"%d" % index * size for index, size in enumerate(sizes)}
+        with service.client() as api:
+            api.upload_project_inputs(ProjectInputs({}, blobs, {}))
+        assert service.stored == blobs
+        return service
+
+    for size in (300_000, 5_000):
+        service = upload(*[size] * 9, cuts=8, together=8)
+        assert service.sizes[:8] == [size] * 8 and set(service.flying[8:]) == {1}
+    with pytest.raises(LeanWarpCloudError, match="HTTP 408"):
+        upload(300_000, cuts=2, together=1)
+
+
+def test_a_line_that_slows_is_measured_anew_from_one_file() -> None:
+    from leanwarp_cloud.environment import ProjectInputs
+
+    blobs = {f"{index:064x}": b"%d" % (index % 10) * 5_000 for index in range(30)}
+    service = SlowUploads()
+    service.longest = 5_000
+    with service.client() as api:
+        api.upload_project_inputs(ProjectInputs({}, blobs, {}))
+    assert service.stored == blobs and max(service.sizes) > 5_000
+    # Once requests go one at a time, one file follows each that was cut.
+    alone = service.sizes[max(at for at, beside in enumerate(service.flying) if beside > 1) + 1 :]
+    assert len(alone) > 8 and all(5_000 in pair for pair in itertools.pairwise(alone))
+    # And many go together again once one got through.
+    assert max(alone) > 5_000
+
+
+def test_a_failed_upload_starts_nothing_more_and_a_resumed_one_resends_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from leanwarp_cloud.environment import ProjectInputs
+
+    monkeypatch.setattr("leanwarp_cloud.client._UPLOAD_GROUP", 1)
     files = {f"{index:064x}": b"%d" % index for index in range(1, 30)}
     listing = "f" * 64
     inputs = ProjectInputs({}, {**files, listing: b"all"}, {listing: list(files)})
@@ -1083,11 +1188,12 @@ def test_a_failed_upload_starts_nothing_more_and_a_resumed_one_resends_nothing()
 
 @pytest.mark.parametrize("seconds", [20, 0.2])
 def test_every_concurrent_blob_keeps_the_connects_deadline_and_stops_with_a_failure(
-    seconds: float,
+    seconds: float, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import leanwarp_cloud.client as client_module
     from leanwarp_cloud.environment import ProjectInputs
 
+    monkeypatch.setattr(client_module, "_UPLOAD_GROUP", 1)
     blobs = {f"{index:064x}": b"x" for index in range(6)}
     began = time.monotonic()
     deadlines: list[object] = []
@@ -1096,11 +1202,12 @@ def test_every_concurrent_blob_keeps_the_connects_deadline_and_stops_with_a_fail
         if request.method == "POST":
             return httpx.Response(201, json={"upload_id": "u", "missing": list(blobs)})
         deadlines.append(request.extensions["leanwarp_deadline"])
-        if request.url.path.endswith("0") and seconds == 20:
+        (name,) = uploaded(request.content)
+        if name.endswith("0") and seconds == 20:
             time.sleep(0.1)
             return httpx.Response(422, json={"error": {"code": "refused"}})
         # Asked to send again later: by the service, or while an address is erased.
-        if request.url.path.endswith("5"):
+        if name.endswith("5"):
             return httpx.Response(409, json={"error": {"code": "upload_busy"}})
         return httpx.Response(503, headers={"Retry-After": "5"}, json={"error": {}})
 
@@ -1157,17 +1264,18 @@ def test_a_blob_whose_thread_waits_is_not_sent_after_a_failure_or_the_deadline(
 
     held, other = "0" * 64, "1" * 64
     service = SlowUploads(frozenset({other} if stop == "failure" else ()))
-    send_blob = LeanWarpCloud._send_blob
+    monkeypatch.setattr(client_module, "_UPLOAD_GROUP", 1)
+    send_group = LeanWarpCloud._send_group
 
-    def waiting(self: Any, upload: str, name: str, data: bytes, before: Any) -> None:
+    def waiting(self: Any, upload: str, group: Any, load: Any, before: Any) -> None:
         def checked() -> None:
             before()
-            if name == held:
+            if held in group:
                 time.sleep(0.5)
 
-        send_blob(self, upload, name, data, checked)
+        send_group(self, upload, group, load, checked)
 
-    monkeypatch.setattr(LeanWarpCloud, "_send_blob", waiting)
+    monkeypatch.setattr(LeanWarpCloud, "_send_group", waiting)
     bound = client_module._CONNECT_DEADLINE.set(
         time.monotonic() + (20 if stop == "failure" else 0.3)
     )
@@ -1230,7 +1338,7 @@ def test_after_a_lost_input_a_reused_committed_answer_carries_its_commits_bytes(
             return httpx.Response(201, json={"upload_id": "u", "expires_at": "x",
                                              "missing": sorted(blobs)})  # fmt: skip
         if path.startswith("environment-uploads/"):
-            puts.append(path.rsplit("/", 1)[1])
+            puts.extend(uploaded(request.content))
             return httpx.Response(204)
         sent.append(json.loads(request.content)["answers"])
         return httpx.Response(202, json={"environment_id": "e", "state": "building"})

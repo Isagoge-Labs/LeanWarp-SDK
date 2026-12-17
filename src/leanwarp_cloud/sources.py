@@ -40,6 +40,7 @@ from .environment import (
     _snapshot,
 )
 from .errors import LeanWarpError, ProjectError, SessionError, UsageError
+from .lean_text import block_comment_end, names_in_code
 from .project import (
     _EXCLUDED,
     _IGNORE_FILE_BYTES,
@@ -186,6 +187,8 @@ class ProjectBase:
     root: Path
     name: str
     listing: Listing
+    # What its build cannot do (see `data_file_note`).
+    note: str | None = None
 
     def sizes(self) -> dict[str, int]:
         """Every blob a build of this base needs; the listing after the files it names."""
@@ -263,6 +266,8 @@ class Sources:
     # left out, among ``ignorable``, every import read whose file a rule leaves out.
     left_out: list[tuple[str, str, str]] = field(default_factory=list)
     ignorable: list[tuple[str, str, str]] = field(default_factory=list)
+    # The files that read a data file while they compile (see `data_file_note`).
+    data_readers: set[str] = field(default_factory=set)
     # Each file read, as its status was then, and when the read that last found it so
     # began (by default, ``started``, this read's), and the ignore files it followed:
     # what a later read of an unchanged project reuses.
@@ -369,6 +374,10 @@ def read_sources(
             sources.codes[problem] = "base.too_large"
         if problem is None and (problem := _path_problem(relative, whole, based, skipped)) is None:
             problem = _add(sources, relative, raw, base, ignored_by, every_import=every_import)
+            if b"include_" in raw and names_in_code(
+                _READS_DATA, raw.decode("utf-8", "replace"), doubt=False
+            ):
+                sources.data_readers.add(relative)
             if capture is not None and len(raw) <= room:
                 capture[relative] = raw
                 room -= len(raw)
@@ -526,6 +535,8 @@ def _kept(
     seen[relative] = identity
     sources.files[relative] = entry
     sources.ignorable.extend(imported)
+    if relative in previous.data_readers:
+        sources.data_readers.add(relative)
     sources.left_out.extend(item for item in imported if (sources.root / item[2]).is_file())
     if relative in previous.changes:
         _change(sources, relative, digest, previous.texts.get(relative))
@@ -542,7 +553,31 @@ def project_base(
     sources.refuse_problems()
     listing = Listing(sources.files)
     listing.refuse_oversize()
-    return ProjectBase(sources.root, name, listing)
+    return ProjectBase(sources.root, name, listing, data_file_note(sources.data_readers))
+
+
+# An `include_str` or `include_bytes` of anything but a .lean file, which is uploaded:
+# its literal path's last part says which.
+_READS_DATA = re.compile(
+    r"(?<![\w.'«])include_(?:str|bytes)(?![\w.'!?»])"
+    r"(?!\s*(?:\(\s*)?(?:\"[^\"\n]*\"\s*/\s*)*\"[^\"\n]*\.lean\")"
+)
+_NAMED_READERS = 3
+
+
+def data_file_note(readers: Collection[str]) -> str | None:
+    """A warning that names the first few of these files, which read data files LeanWarp
+    does not upload; None for none."""
+    if not readers:
+        return None
+    named = ", ".join(sorted(readers)[:_NAMED_READERS])
+    more = len(readers) - _NAMED_READERS
+    return (
+        f"{len(readers)} file(s) read a data file with include_str or include_bytes ({named}"
+        f"{f' and {more} more' if more > 0 else ''}). Data files are not supported yet: "
+        "LeanWarp uploads only .lean files, so checking these fails. Put the data in a "
+        ".lean file instead"
+    )
 
 
 def _dependency_directories(project: Path) -> frozenset[str]:
@@ -895,6 +930,8 @@ class UploadPlan:
     project_files: int
     total_bytes: int
     limits: dict[str, int]
+    # Which upload those limits are for.
+    limits_for: str
     ignored: int
     ignore_files: tuple[str, ...]
     problems: tuple[str, ...]
@@ -913,6 +950,7 @@ class UploadPlan:
             "project_files": self.project_files,
             "total_bytes": self.total_bytes,
             "limits": {
+                "for": self.limits_for,
                 **self.limits,
                 **({} if self.max_total_bytes is None else {"asked_bytes": self.max_total_bytes}),
                 **(
@@ -961,10 +999,14 @@ def plan_upload(
         changed = list(sources.files)
         total = sum(size for _, size in sources.files.values())
         limits = {"files": MAX_BASE_FILES, "bytes": MAX_BASE_BYTES, "file_bytes": MAX_FILE_BYTES}
+        limits_for = "every file of the project, which the first connect sends for its base"
         check: Callable[[], None] = listing.refuse_oversize
     else:
         total = sources.stored_bytes
         limits = {"files": MAX_CHANGED_PATHS, "bytes": MAX_CHANGED_BYTES}
+        limits_for = (
+            "the project's files" if base is None else "the files that differ from the base"
+        )
         check = sources.refuse_oversize
     try:
         check()
@@ -981,6 +1023,7 @@ def plan_upload(
         project_files=len(sources.files),
         total_bytes=total,
         limits=limits,
+        limits_for=limits_for,
         ignored=sources.ignored + ignored_below,
         ignore_files=sources.ignore_files,
         problems=tuple(problems),
@@ -1040,10 +1083,12 @@ def _header_imports(source: str) -> list[tuple[str, ...]]:
     return read_header(source)[0]
 
 
-def read_header(source: str) -> tuple[list[tuple[str, ...]], bool]:
-    """The imports `_header_imports` reads, and whether those are all the header's:
-    false when an import was skipped, as one this cannot name."""
+def read_header(source: str) -> tuple[list[tuple[str, ...]], bool, int]:
+    """The imports `_header_imports` reads, whether those are all the header's (false
+    when an import was skipped, as one this cannot name), and where the last one's
+    name ends."""
     modules: list[tuple[str, ...]] = []
+    imports_end = 0
     complete = True
     importing = False
     position = 0
@@ -1056,17 +1101,8 @@ def read_header(source: str) -> tuple[list[tuple[str, ...]], bool]:
             position = len(source) if end < 0 else end + 1
             continue
         if source.startswith("/-", position):
-            depth = 1
-            position += 2
-            while position < len(source) and depth:
-                if source.startswith("/-", position):
-                    depth += 1
-                    position += 2
-                elif source.startswith("-/", position):
-                    depth -= 1
-                    position += 2
-                else:
-                    position += 1
+            end = block_comment_end(source, position)
+            position = len(source) if end < 0 else end
             continue
         token = _HEADER_TOKEN.match(source, position)
         if token is None:
@@ -1074,10 +1110,12 @@ def read_header(source: str) -> tuple[list[tuple[str, ...]], bool]:
             break
         word = token.group()
         position = token.end()
-        if word in _HEADER_WORDS:
+        # `all` follows `import`; anywhere else it is a library's command.
+        if word in _HEADER_WORDS and (importing or word != "all"):
             importing = word in {"import", "all"}
         elif importing and _HEADER_IDENTIFIER.fullmatch(word):
             importing = False
+            imports_end = position
             if position < len(source) and not (
                 source[position].isspace() or source.startswith(("--", "/-"), position)
             ):
@@ -1102,7 +1140,7 @@ def read_header(source: str) -> tuple[list[tuple[str, ...]], bool]:
         else:
             complete = complete and not importing
             break
-    return modules, complete and not importing
+    return modules, complete and not importing, imports_end
 
 
 def _omitted(path: str, ignored_by: Callable[[str], bool]) -> bool:

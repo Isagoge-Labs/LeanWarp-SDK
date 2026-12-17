@@ -2,6 +2,65 @@
 
 Update an installed SDK with `leanwarp update`.
 
+## 0.2.19
+
+- LeanWarp requires 0.2.18: older SDKs are refused new work with
+  `sdk_upgrade_required`; run `leanwarp update`.
+- A first connect uploads many files in each request, so a large project uploads in
+  seconds to minutes instead of one file at a time.
+- A large sync on a slow connection gets through: the time a request has to arrive
+  grows with what has arrived. One that is still too slow is refused with
+  `request_body_timeout` (408, retryable), and the next command sends your files as
+  they are then. It kept resending the old request before.
+- A file or proof that used its whole time limit says how long Lean worked on it, that
+  starting the worker and building imports did not count, and how to give it more. Its
+  `elapsed_ms` and `timing` show that time; they showed it as waiting.
+- `base.changed` says where the base's build found no file, or an empty folder.
+- `files` says which upload its limits are for (`limits.for`).
+- `doctor` no longer lists every Lean version LeanWarp serves; `versions` does.
+- `check --all` shows its time: `timing` on each of its `operations`, and their sum
+  for the whole run.
+- `workspace_busy` names the operation when it is the project's own earlier request,
+  such as one just sent again, and says how to wait for it or cancel it.
+- A Lean message is kept whole when its JSON fits in 8 KiB; one over 4 KiB was cut in
+  its middle. A longer one is still cut to 4 KiB.
+- `leanwarp analyze` (Python `ProjectSession.analyze()`, MCP `analyze` and
+  `analysis_records`) runs a Lean program over the project's built modules, or its
+  packages', one module at a time, and keeps the records it returns as JSON Lines
+  under `.leanwarp/analyses`. `exports`, LeanWarp's own, lists what each module
+  declares; `leanwarp analyze exports --source` prints it to start from. A module
+  that fails does not stop the others, and the same command continues an analysis
+  that ended early.
+- `connect`, and a command that sends changed files, such as `check`, name the
+  project's files that read a data file with `include_str` or `include_bytes`
+  before any paid work starts. Data files are not supported yet: put the data in
+  a `.lean` file. The warning changes no result. `connect` gives it in `note`,
+  and a check on stderr; Python takes a check's with `ProjectSession(warn=…)`.
+- `check --all` can reuse a pass of more files: a word such as `metadata` or
+  `Tactic` in a comment or in an imported module's name no longer keeps a file,
+  and every file that imports it, from being recorded. The words still count in
+  code and strings, wherever a comment mark could be read another way, and in
+  documentation comments of files that use Verso. A project whose lakefile mentions
+  Verso records no pass. A file that uses `bv_check`, which reads its proof from
+  another file, is never recorded.
+- Every command checks a file with the Lean options of the library or executable
+  that holds it, as `lake build` does. An option your libraries did not share,
+  such as `autoImplicit = false` in one of them, was dropped for every file, so a
+  check could accept a file that `lake build` rejects. `check-files` (MCP
+  `check_files`, Python `submit_and_wait`) and `check --all` run files whose
+  options differ as separate operations; `check-files` still gives one result,
+  with `operations` naming each one and `not_sent` the files a part that is still
+  running or was stopped held back. Python's `submit`, which starts one operation,
+  refuses such a batch. A file in no library, in several with different options, or
+  whose library the lakefile does not name plainly gets only the options they all
+  share. A result names the options a file was checked without in
+  `lean_options_ignored`, and `status` gives each library's under
+  `library_lean_options`.
+- A `/-/- … -/` comment in a file's header no longer hides the imports after it, so
+  `check --all` no longer reuses a pass after one of those imports changed.
+- `connect` says, before a base build that may be charged, what past builds took and
+  cost; MCP's `connect` answer gives it as `build_example`.
+
 ## 0.2.18
 
 - `resources` (CLI and MCP) shows the worker's starting allocation, starting

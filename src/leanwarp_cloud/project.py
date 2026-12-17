@@ -8,11 +8,12 @@ from __future__ import annotations
 
 import json
 import os
+import posixpath
 import re
 import stat
 from collections import Counter
-from collections.abc import Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -73,11 +74,25 @@ _LAKEFILE_DEFINITION = re.compile(
     re.DOTALL,
 )
 _LAKEFILE_FIELD = re.compile(
-    r"^([ \t]+)(leanOptions|moreLeanArgs|weakLeanArgs)\s*:=(.*)$", re.MULTILINE
+    r"^([ \t]+)(leanOptions|moreLeanArgs|weakLeanArgs|srcDir|roots|globs|root)\s*:=(.*)$",
+    re.MULTILINE,
 )
 # A literal list of string placeholders, the only Lean arguments read.
 _LAKEFILE_STRINGS = re.compile(r'#\[\s*(?:"[0-9]+"\s*(?:,\s*"[0-9]+"\s*)*)?\]')
 _LEAN_ARGUMENTS = ("moreLeanArgs", "weakLeanArgs")
+# The fields that say which modules a target holds.
+_HOLDING_FIELDS = ("srcDir", "roots", "globs", "root")
+# A quoted name with a dot in it names no file this reader can tell.
+_LAKEFILE_NAME = re.compile(r"\s+(?:«([^».]+)»|([^\W\d][\w.'!?]*))(?=\s|$)")
+# A module, or a glob of them, as a `lakefile.toml` writes it: `A.B`, `A.+` (the modules
+# below `A`) or `A.*` (`A` too). One whose name is no identifier has no dots.
+_MODULE_GLOB = re.compile(r"((?:[^\W\d][\w'!?]*\.)*[^\W\d][\w'!?]*|[^.«»]+)(\.[+*])?")
+# The same as a `lakefile.lean` writes it.
+_LAKEFILE_GLOB = re.compile(
+    r"(?:(?:Glob)?\.(one|submodules|andSubmodules)\s+)?"
+    r"`((?:[^\W\d][\w'!?]*\.)*[^\W\d][\w'!?]*)(\.[+*])?"
+)
+_GLOB_SUFFIX = {"one": "", "submodules": ".+", "andSubmodules": ".*"}
 
 
 def _has_lean_files(project: Path) -> bool:
@@ -107,14 +122,101 @@ def _has_lean_files(project: Path) -> bool:
 
 
 @dataclass(frozen=True)
+class _Glob:
+    """Modules by name: the one named, those below it, or both."""
+
+    name: tuple[str, ...]
+    itself: bool
+    below: bool
+
+    def selects(self, module: tuple[str, ...]) -> bool:
+        if module == self.name:
+            return self.itself
+        return self.below and module[: len(self.name)] == self.name
+
+
+@dataclass(frozen=True)
+class _Target:
+    """A library or executable, which Lake builds with its own options."""
+
+    name: str
+    options: ProjectLeanOptions
+    # Its source directory, as a prefix of its files' paths, and the modules it holds
+    # below it; None when the lakefile does not say plainly, so it may hold any file.
+    modules: tuple[str, tuple[_Glob, ...]] | None
+    executable: bool = False
+
+    def may_hold(self, path: str) -> bool:
+        if self.modules is None:
+            return True
+        directory, globs = self.modules
+        if not path.startswith(directory):
+            return False
+        module = tuple(path[len(directory) :].removesuffix(".lean").split("/"))
+        return any(glob.selects(module) for glob in globs)
+
+
+@dataclass(frozen=True)
 class ProjectLeanOptions:
-    """The Lean options a lakefile sets: those LeanWarp applies, and the names it does not."""
+    """The Lean options a lakefile sets: those LeanWarp applies, and the names it does not.
+
+    They are those every library and executable builds with, for a file that none of
+    them holds; ``of`` gives a file's own."""
 
     applied: dict[str, bool | int | str]
     ignored: tuple[str, ...]
+    # The libraries and executables, where they build with different options.
+    targets: tuple[_Target, ...] = ()
+
+    def of(self, path: object) -> ProjectLeanOptions:
+        """The options to check the file at ``path`` with: those of the library that
+        holds it, as Lake builds it. These, for a file in none, or that several might hold
+        which build with different options, and for a proof in no file."""
+        if not isinstance(path, str):
+            return self
+        held = [target for target in self.targets if target.may_hold(path)]
+        known = any(target.modules is not None for target in held)
+        alike = len({target.options.identity for target in held}) == 1
+        return held[0].options if known and alike else self
+
+    def of_libraries(self) -> ProjectLeanOptions:
+        """The options every library builds with at the same value, whatever an
+        executable does: those for work on modules of several."""
+        own = [target.options for target in self.targets if not target.executable]
+        if not own:
+            return self
+        first, *others = own
+        applied = {
+            name: value
+            for name, value in first.applied.items()
+            if all(json.dumps(value) == json.dumps(it.applied.get(name)) for it in others)
+        }
+        named = {name for it in own for name in (*it.applied, *it.ignored)}
+        return ProjectLeanOptions(applied, tuple(sorted(named - applied.keys())))
+
+    def groups(self, paths: Sequence[str]) -> list[list[str]]:
+        """``paths`` by the options each is checked with, in order: one operation
+        checks files with one set."""
+        groups: dict[str, list[str]] = {}
+        for path in paths:
+            groups.setdefault(json.dumps(self.of(path).applied, sort_keys=True), []).append(path)
+        return list(groups.values())
+
+    @property
+    def identity(self) -> str:
+        """Equal only for the same options: as JSON, where `1` is not `true`."""
+        return json.dumps([self.applied, self.ignored], sort_keys=True)
 
     def public(self) -> dict[str, Any]:
-        return {"lean_options": self.applied, "lean_options_ignored": list(self.ignored)}
+        return {
+            "lean_options": self.applied,
+            "lean_options_ignored": list(self.ignored),
+            **(
+                {"library_lean_options": {t.name: t.options.public() for t in self.targets}}
+                if self.targets
+                else {}
+            ),
+        }
 
 
 def _lakefile_bytes(project: Path, name: str) -> bytes | None:
@@ -158,8 +260,47 @@ def _option_assignments(value: Any) -> Iterator[tuple[str, Any]]:
 
 
 # A lakefile's options: the package's, each Lean target's (a library or an executable,
-# which Lake builds with its own), and whether all could be read.
-_LakefileOptions = tuple[list[tuple[str, Any]], list[list[tuple[str, Any]]], bool]
+# which Lake builds with its own), and whether all could be read. Each comes with the
+# fields that name it and its modules, as a `lakefile.toml` gives them.
+_Declared = tuple[list[tuple[str, Any]], Mapping[str, Any]]
+_LakefileOptions = tuple[_Declared, list[_Declared], bool]
+
+
+def _held_modules(
+    package: Mapping[str, Any], target: Mapping[str, Any]
+) -> tuple[str, tuple[_Glob, ...]] | None:
+    """The modules Lake takes the ``target`` of ``package`` to hold, below its source
+    directory; None if a field that says so cannot be read."""
+
+    def listed(value: Any) -> list[Any]:
+        return value if isinstance(value, list) else [value]
+
+    if target["executable"]:
+        # An executable holds its root alone.
+        roots, globs = [], listed(target.get("root", target.get("name")))
+    else:
+        roots = listed(target.get("roots", target.get("name")))
+        globs = listed(target.get("globs", roots))
+    directories = [package.get("srcDir", "."), target.get("srcDir", ".")]
+    if not all(isinstance(value, str) for value in (*roots, *globs, *directories)):
+        return None
+    directory = posixpath.normpath(posixpath.join(*directories))
+    named = [_MODULE_GLOB.fullmatch(value) for value in (*roots, *globs)]
+    if directory.startswith("/") or None in named:
+        return None
+    parsed = [
+        _Glob(tuple(match[1].split(".")), match[2] != ".+", match[2] is not None)
+        for match in named
+        if match is not None
+    ]
+    selected = parsed[len(roots) :]
+    # A library also holds what is below a root its globs select.
+    below = [
+        _Glob(root.name, True, True)
+        for root in parsed[: len(roots)]
+        if any(glob.selects(root.name) for glob in selected)
+    ]
+    return "" if directory == "." else f"{directory}/", (*selected, *below)
 
 
 def _sets_options_by_argument(arguments: object) -> bool:
@@ -174,9 +315,9 @@ def _toml_options(text: str) -> _LakefileOptions:
     try:
         lakefile = _toml.loads(text)
     except _toml.TOMLDecodeError:
-        return [], [], True
+        return ([], {}), [], True
     libraries = [
-        target
+        {**target, "executable": kind == "lean_exe"}
         for kind in ("lean_lib", "lean_exe")
         if isinstance(listed := lakefile.get(kind), list)
         for target in listed
@@ -188,8 +329,8 @@ def _toml_options(text: str) -> _LakefileOptions:
         for key in _LEAN_ARGUMENTS
     )
     return (
-        list(_option_assignments(lakefile.get("leanOptions"))),
-        [list(_option_assignments(library.get("leanOptions"))) for library in libraries],
+        (list(_option_assignments(lakefile.get("leanOptions"))), lakefile),
+        [(list(_option_assignments(library.get("leanOptions"))), library) for library in libraries],
         readable,
     )
 
@@ -294,6 +435,24 @@ def _lean_option_list(
     return found
 
 
+def _lean_modules(field: str, expression: str, strings: Sequence[str]) -> Any:
+    """A field that says which modules a target holds, as a `lakefile.toml` writes it;
+    None if it is not written plainly."""
+    if field == "srcDir":
+        literal = re.fullmatch(r'"([0-9]+)"', expression)
+        return None if literal is None else strings[int(literal[1])]
+    listed = expression.startswith("#[") and expression.endswith("]")
+    items = _top_level_parts(expression[2:-1], ",") if listed else [expression]
+    globs = [_LAKEFILE_GLOB.fullmatch(item.strip()) for item in items if item.strip()]
+    if None in globs:
+        return None
+    return [
+        match[2] + (_GLOB_SUFFIX[match[1]] if match[1] else match[3] or "")
+        for match in globs
+        if match is not None
+    ]
+
+
 def _lean_options(text: str) -> _LakefileOptions:
     """The options a Lean lakefile's package and targets set, read without running it.
 
@@ -306,7 +465,7 @@ def _lean_options(text: str) -> _LakefileOptions:
     """
     skeleton = _lean_skeleton(text.replace("\r\n", "\n"))
     if skeleton is None:
-        return [], [], False
+        return ([], {}), [], False
     source, strings = skeleton
     declarations: list[str] = []
     for line in source.splitlines(keepends=True):
@@ -338,8 +497,8 @@ def _lean_options(text: str) -> _LakefileOptions:
 
         return definition
 
-    package: list[tuple[str, Any]] = []
-    libraries: list[list[tuple[str, Any]]] = []
+    package: _Declared = [], {}
+    libraries: list[_Declared] = []
     fields = targets = 0
     readable = True
     for index, declaration in enumerate(declarations):
@@ -356,9 +515,13 @@ def _lean_options(text: str) -> _LakefileOptions:
             continue
         targets += 1
         options: list[tuple[str, Any]] = []
+        named_as = _LAKEFILE_NAME.match(declaration, target.end())
+        held: dict[str, Any] = {
+            "name": None if named_as is None else named_as[1] or named_as[2],
+            "executable": target[1] == "lean_exe",
+        }
         lines = declaration.splitlines()
         for field in _LAKEFILE_FIELD.finditer(declaration):
-            fields += 1
             indent = len(field[1])
             value, depth = [field[3]], _bracket_depth(field[3])
             for line in lines[declaration[: field.start()].count("\n") + 1 :]:
@@ -367,6 +530,10 @@ def _lean_options(text: str) -> _LakefileOptions:
                 value.append(line)
                 depth += _bracket_depth(line)
             expression = " ".join(value).strip()
+            if field[2] in _HOLDING_FIELDS:
+                held[field[2]] = _lean_modules(field[2], expression, strings)
+                continue
+            fields += 1
             if field[2] != "leanOptions":
                 literal = _LAKEFILE_STRINGS.fullmatch(expression) is not None
                 readable = (
@@ -380,10 +547,14 @@ def _lean_options(text: str) -> _LakefileOptions:
             listed = _lean_option_list(expression, before(index), strings)
             readable = readable and listed is not None
             options += listed or []
+        # One written otherwise than as an indented field was not read above.
+        for name in _HOLDING_FIELDS:
+            if len(re.findall(rf"\b{name}\b", declaration)) != (name in held):
+                held[name] = None
         if target[1] == "package":
-            package += options
+            package = [*package[0], *options], {**package[1], **held}
         else:
-            libraries.append(options)
+            libraries.append((options, held))
     # Every target and every field that can set an option must be one read above:
     # an indented declaration or an inline field would otherwise go unseen.
     readable = (
@@ -413,10 +584,11 @@ def project_lean_options(root: str | Path) -> ProjectLeanOptions:
     options this cannot see.
 
     Lake builds each library and executable with the package's options and then
-    its own, the later value of an option winning. LeanWarp checks every file with
-    one set of options, so it applies an option only where every target builds with the same
-    value. Any other option is reported, and if any option the lakefile sets cannot
-    be read, none is applied: an unread override could change any of them.
+    its own, the later value of an option winning, so a file in one is checked with those
+    (`ProjectLeanOptions.of`). Any other file is checked only with the options every
+    target builds with at the same value; the rest are reported. If any option the
+    lakefile sets cannot be read, none is applied: an unread override could change any
+    of them.
     """
     project = Path(root)
     # The lakefile Lake selects: a link that leads nowhere is none.
@@ -438,18 +610,38 @@ def lakefile_lean_options(name: str, raw: bytes | None) -> ProjectLeanOptions:
     except RecursionError:
         # Definitions nested deeper than this reader follows.
         return ProjectLeanOptions({}, ("leanOptions",))
-    scopes = [dict(package + library) for library in libraries] or [dict(package)]
-    named = set().union(*scopes)
-    applied = {
-        name: scopes[0][name]
-        for name in named
-        if complete
-        and all(name in scope for scope in scopes)
-        and len({json.dumps(scope[name]) for scope in scopes}) == 1
-        and _supported_lean_option(name, scopes[0][name])
-    }
-    ignored = named - set(applied) | (set() if complete else {"leanOptions"})
-    return ProjectLeanOptions(applied, tuple(sorted(ignored)))
+    scopes = [dict(package[0] + options) for options, _ in libraries] or [dict(package[0])]
+
+    def reported(applied: Iterable[str], scope: Mapping[str, Any]) -> ProjectLeanOptions:
+        kept = {
+            name: scope[name]
+            for name in applied
+            if complete and _supported_lean_option(name, scope[name])
+        }
+        ignored = scope.keys() - kept.keys() | (set() if complete else {"leanOptions"})
+        return ProjectLeanOptions(kept, tuple(sorted(ignored)))
+
+    shared = reported(
+        [
+            name
+            for name in scopes[0]
+            if all(name in scope for scope in scopes)
+            and len({json.dumps(scope[name]) for scope in scopes}) == 1
+        ],
+        {name: value for scope in reversed(scopes) for name, value in scope.items()},
+    )
+    targets = [
+        _Target(
+            str(held.get("name")),
+            reported(scope, scope),
+            _held_modules(package[1], held),
+            held["executable"],
+        )
+        for scope, (_, held) in zip(scopes, libraries, strict=False)
+    ]
+    if not complete or len({target.options.identity for target in targets}) <= 1:
+        return shared
+    return replace(shared, targets=tuple(targets))
 
 
 def listed_toolchains(versions: Mapping[str, Any], *, require_mathlib: bool = False) -> list[str]:

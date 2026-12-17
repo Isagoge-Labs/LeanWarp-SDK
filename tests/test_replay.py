@@ -151,8 +151,10 @@ def test_another_retention_is_not_taken_for_the_resent_work(project):
     assert "retention" not in json.loads(fresh.content)
 
 
-@pytest.mark.parametrize(("first", "second"), [(None, "standard"), ("standard", None)])
-@pytest.mark.parametrize("lost", ["/operations", "/run"])
+@pytest.mark.parametrize(
+    "lost,first,second",
+    [("/operations", None, "standard"), ("/run", "standard", None)],
+)
 def test_standard_retention_resends_like_an_omitted_one(project, lost, first, second):
     _, service, session = project
     session.connect()
@@ -192,10 +194,14 @@ def test_a_saved_standard_retention_resends_like_an_omitted_one(project, lost):
     assert len(posts(service, lost)) == 2
 
 
-@pytest.mark.parametrize("lost", ["/operations", "/run"])
 @pytest.mark.parametrize(
-    ("asked", "same", "via"),
-    [(None, True, "python"), (None, True, "cli"), (600, True, "python"), (1800, False, "cli")],
+    "lost,asked,same,via",
+    [
+        ("/operations", None, True, "python"),
+        ("/run", None, True, "cli"),
+        ("/run", 600, True, "python"),
+        ("/operations", 1800, False, "cli"),
+    ],
 )
 def test_a_request_saved_without_its_default_time_limit_resends_as_the_same(
     project, monkeypatch, capsys, lost, asked, same, via

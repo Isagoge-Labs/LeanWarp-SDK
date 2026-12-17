@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import inspect
+import json
 import threading
 from collections.abc import Awaitable, Callable, Mapping
 from functools import partial, wraps
 from importlib.resources import files
+from itertools import islice
 from typing import Annotated, Any, Literal, ParamSpec, TypeVar, cast, get_args
 
 from pydantic import Field
 
 from . import agents
+from .analysis import find
 from .budget import money_stop
 from .client import (
     FEEDBACK_KINDS,
@@ -158,7 +161,9 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
             "when the check passed, "
             "the proof was verified or the tool did its job (a suggestion closed its hole, a "
             "listing completed), false when it did not, and null while the work runs: then "
-            "call wait with that operation_id, never resubmit. decided is false when there was "
+            "call wait with that operation_id, never resubmit. analyze is the exception: it has "
+            "status instead, and is called again with the same arguments, not waited for. "
+            "decided is false when there was "
             "no verdict (status timeout, infrastructure_failure or not_checked, or a failed "
             "operation): retry it, when retryable, instead of changing the proof (failure.kind "
             "incomplete_reading is the exception: remove the #exit or the import after the "
@@ -216,6 +221,7 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
             "environment_id": environment.get("environment_id"),
             "phase": environment.get("phase"),
             "input_requests": list(environment.get("input_requests") or ()),
+            **({"build_example": job["build_example"]} if "build_example" in job else {}),
             **({"notes": list(job["notes"])} if job.get("notes") else {}),
             "message": "LeanWarp is building this project's environment and this server "
             "answers what the build asks; call connect again to keep waiting",
@@ -245,7 +251,10 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
             job: dict[str, Any] = {"arguments": effective}
 
             def progress(environment: Mapping[str, Any]) -> None:
-                # Only the upload's progress carries notes; they outlast it.
+                # Only upload warnings belong on the final result or error.
+                if environment.get("phase") == "build_cost":
+                    job["build_example"] = environment["build_example"]
+                    return
                 job.update(progress=environment, notes=environment.get("notes") or job.get("notes"))
 
             def run() -> None:
@@ -404,6 +413,7 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
         build: bool | None = None,
     ) -> dict[str, Any]:
         """Connect this project. A new environment build uses prepaid credit.
+        Before connecting, see doctor's build_example for past costs and times.
 
         A Lake project's own files are built with it once, as its base: the first
         connect builds the base named default, later ones use it, and the workspace
@@ -886,7 +896,7 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
         wait_seconds: float = DEFAULT_WAIT_SECONDS,
         detail: Detail = "compact",
     ) -> dict[str, Any]:
-        """Check up to 64 files in one operation; success is true only if every file passed.
+        """Check up to 64 files in one call; success is true only if every file passed.
 
         Strict by default: sorry, errors and non-standard axioms fail a file. draft
         accepts files that compile; timeout bounds each file's own Lean work in seconds
@@ -898,8 +908,9 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
         retryable is the proof's own; failure.kind incomplete_reading means remove
         the #exit or late import). The batch is ok, failed (a file was refused),
         incomplete, or unchecked_packages (every file checked, some over unchecked
-        packages).
-        May use credit.
+        packages). Files of libraries with different Lean options run as separate
+        operations; after one still running at wait_seconds, call wait, then this again
+        with the files in not_sent. May use credit.
         """
         payload: dict[str, Any] = {"files": files, "strict": not draft}
         if timeout is not None:
@@ -939,6 +950,66 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
         if timeout is not None:
             payload["timeout"] = timeout
         return operate("verify_batch", payload, wait_seconds=wait_seconds, detail=detail)
+
+    @server.tool(annotations=write)
+    @safe_tool
+    def analyze(
+        analyzer: str,
+        modules: list[str],
+        imports: list[str] | None = None,
+        timeout: Annotated[int, Field(ge=1, le=300)] | None = None,
+        retry_failed: bool = False,
+        wait_seconds: Annotated[float, Field(ge=0, le=MAX_INLINE_WAIT_SECONDS)] = (
+            DEFAULT_WAIT_SECONDS
+        ),
+    ) -> dict[str, Any]:
+        """Run a Lean program over the project's built modules and keep its data here.
+
+        For questions about many declarations at once: which lemmas lack a docstring,
+        what each proof uses. analyzer is "exports" (each declaration a module offers:
+        name, kind, signature, lines and docstring) or a .lean file of the project that
+        defines `analyze : Name → MetaM (Array a)`, called once with each module's name.
+        modules are names or patterns such as Mathlib.Order.*, of the project or its
+        packages; imports are others the program can look at. timeout is each module's
+        seconds (60).
+
+        Read status: complete, running, interrupted (message says why) or failed (error
+        says what to change). While it is running or interrupted, call analyze again with
+        the same arguments: it goes on, and nothing already returned runs again.
+        modules.failed counts the modules the program failed on; retry_failed runs those
+        again. samples has the first three records; read the rest with analysis_records(analysis)
+        or from the JSON Lines file at path. This is the program's data, never a verdict
+        on a proof. May use credit.
+        """
+        done = session().analyze(
+            analyzer,
+            modules,
+            imports=imports or (),
+            timeout=timeout,
+            retry_failed=retry_failed,
+            wait_seconds=wait_seconds,
+        )
+        shown = done.public(failed=10)
+        samples = (_cut({"module": module, "record": record}) for module, record in done.records())
+        return {**shown, "log": done.log[-2000:], "samples": list(islice(samples, 3))}
+
+    @server.tool(annotations=read)
+    @safe_tool
+    def analysis_records(
+        analysis: str,
+        module: str | None = None,
+        contains: str | None = None,
+        cursor: int = 0,
+        limit: int = 20,
+    ) -> dict[str, Any]:
+        """Records of an analysis already kept on this machine, at most 16 KiB a call.
+
+        analysis is the name analyze gave. module keeps one module's records, contains
+        those whose JSON has that text. Call again with next_cursor as cursor until it is
+        null. A record too large for an answer has only its beginning, in cut: read the
+        file at analyze's path for all of it. Free, and sends nothing to LeanWarp.
+        """
+        return find(root, analysis, module=module, contains=contains, cursor=cursor, limit=limit)
 
     # It rewrites one of the user's source files, so clients should confirm it.
     @server.tool(
@@ -989,8 +1060,9 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
 
         Any other tool that writes resends it first, so this is needed only to see
         the outcome on its own. An operation_id means the submission was recovered:
-        wait instead of resubmitting. A workspace and revision only confirm create or
-        sync: then run the intended operation.
+        wait instead of resubmitting, or for an analysis call analyze again. A
+        workspace and revision only confirm create or sync: then run the intended
+        operation.
         """
         result = session().recover()
         return shown(result, detail) if "operation_id" in result else _summarized(result)
@@ -1130,6 +1202,12 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
         return session().delete(workspace_id)
 
     return server
+
+
+def _cut(record: dict[str, Any]) -> dict[str, Any]:
+    """A sample record, or the beginning of its JSON when it is long."""
+    text = json.dumps(record["record"], ensure_ascii=False)
+    return record if len(text) <= 500 else {"module": record["module"], "cut": text[:500]}
 
 
 def _summarized(status: dict[str, Any]) -> dict[str, Any]:

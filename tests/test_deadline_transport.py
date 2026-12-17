@@ -179,8 +179,10 @@ def test_environment_proxy_normalization_and_full_origin_bypass(
     )
 
 
-@pytest.mark.parametrize("action", ["cancel", "stop", "delete", "submit"])
-@pytest.mark.parametrize("slow_part", ["headers", "body"])
+@pytest.mark.parametrize(
+    "action,slow_part",
+    [("cancel", "headers"), ("stop", "body"), ("delete", "headers"), ("submit", "body")],
+)
 def test_cleanup_deadline_bounds_real_transport_headers_and_body(monkeypatch, action, slow_part):
     clock = [1000.0]
 

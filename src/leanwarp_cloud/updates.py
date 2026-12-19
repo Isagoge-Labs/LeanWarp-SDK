@@ -206,7 +206,7 @@ def update(*, run: Run = _run) -> dict[str, Any]:
         **report,
         "status": "updated",
         "skills_refreshed": skills,
-        "next": "MCP servers using this installation from 0.2.13 pick up compatible updates "
-        "between calls. Restart a server running 0.2.12 or earlier once. For a separate "
-        "uvx installation, update the client configuration and relaunch it.",
+        "next": "MCP servers using this installation pick up compatible updates between "
+        "calls. For a separate uvx installation, update the client configuration and "
+        "relaunch it.",
     }

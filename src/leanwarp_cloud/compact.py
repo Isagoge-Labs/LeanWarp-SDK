@@ -39,8 +39,9 @@ VERDICT_FIELDS = (
     # A batch split by its files' Lean options: each operation, and the files not sent.
     "operations",
     "not_sent",
-    # The lakefile's Lean options it ran without.
+    # The lakefile's Lean options it ran without, and why when it ran with none.
     "lean_options_ignored",
+    "lean_options_note",
     # Where a check that used all its time can have longer.
     "hint",
 )

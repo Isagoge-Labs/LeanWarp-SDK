@@ -324,15 +324,24 @@ def test_check_files_names_each_file_the_workspace_will_not_hold(lake):
     with pytest.raises(ProjectError) as refused:
         session.submit("check_files", {"files": files})
     assert str(refused.value).startswith(
-        "not a file of this project: P/A.lean, P/Nope.lean, P/Ignored.lean."
+        "not a file of this project: P/A.lean (not in this folder either), P/Nope.lean (not "
+        "in this folder either), P/Ignored.lean."
     )
     assert not any(request.method != "GET" for request in service.requests[sent:])
+    # One file's operation is refused so too, with the closest name when one is close.
+    with pytest.raises(
+        ProjectError, match=r"P/Bx\.lean \(not in this folder either; did you mean P/B\.lean\?\)"
+    ):
+        session.submit("check", {"file": "P/Bx.lean"})
     session.submit("check_files", {"files": ["P/B.lean", "P/Theirs.lean"]})
     # A file added since the base and synced, then removed here: the sync takes it away.
     (root / "P/Added.lean").write_text("def a2 := 1\n")
     session.submit("check_files", {"files": ["P/Added.lean"]})
     (root / "P/Added.lean").unlink()
-    with pytest.raises(ProjectError, match=r"^not a file of this project: P/Added\.lean\."):
+    with pytest.raises(
+        ProjectError,
+        match=r"^not a file of this project: P/Added\.lean \(not in this folder either\)\.",
+    ):
         session.submit("check_files", {"files": ["P/Added.lean"]})
 
 
@@ -544,6 +553,12 @@ def test_check_all_vouches_only_for_batches_run_on_its_base(lake, monkeypatch):
     monkeypatch.setattr(session, "submit_and_wait", conflicting)
     report = session.check_all()
     assert (report["passed"], report["not_checked"], len(report["operations"])) == (1, 3, 1)
+    # Counted without the file no run checks, which `cannot_check` names.
+    assert report["cannot_check"] == ["scripts/run-it.lean"]
+    assert report["stopped"].startswith(
+        "a project file changed since this check began, so it checked no more batches: 2 "
+        "file(s) were not checked."
+    )
 
     # ... and another folder took the project's path as the refusal came back.
     def refused(*args: Any, **kwargs: Any) -> dict[str, Any]:
@@ -1846,6 +1861,12 @@ def test_changes_at_each_limit_and_one_over(lake, measure):
     assert error.value.code == "changes.too_large"
     assert service.requests == []
     assert session.doctor()["compatible"] is False
+    # A service that allows one more names it in a workspace's read, as `status` gets.
+    service.change_limits = {"paths": 1025, "bytes": (4 << 20) + 1}
+    session.status()
+    assert project_upload_plan(root).limits == {"files": 1025, "bytes": (4 << 20) + 1}
+    session.sync()
+    assert len(service.sources) == (1025 if measure == "changed paths" else 1)
 
 
 @pytest.mark.parametrize(

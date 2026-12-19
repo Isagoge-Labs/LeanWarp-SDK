@@ -60,7 +60,7 @@ repair or simplification edits complete, with no axiom beyond Lean's own.
 
 ## Set up in three steps
 
-New connections require LeanWarp SDK 0.2.18 or later.
+New connections require LeanWarp SDK 0.2.19 or later.
 
 **1. Install.** In a terminal, with [uv](https://docs.astral.sh/uv/getting-started/installation/):
 
@@ -380,7 +380,7 @@ worker runs, including idle time.
 Otherwise, the listed minute rate applies for the time the worker runs. Existing
 workspaces keep their saved billing terms.
 
-Connecting starts your project's worker, except in CI or with
+Connecting usually starts your project's worker, except in CI or with
 `LEANWARP_EARLY_START=off`. Shared checks use that worker. A verification that
 needs a worker of its own stops the unused one first. A shared worker stays warm
 between calls and stops when left unused. Run `leanwarp stop` when finished;
@@ -396,7 +396,7 @@ setup for your team, email contact@isagoge.in or tell us with `leanwarp feedback
 | Term | Meaning |
 | --- | --- |
 | Environment | The Lean toolchain and libraries a workspace uses. Plain Lean files use a ready environment with Mathlib, or core Lean alone with `--no-mathlib`. |
-| Workspace | Your project's files on LeanWarp. One per project. |
+| Workspace | Your project's files on LeanWarp. One per folder, so each Git worktree has its own. |
 | Worker | The machine that runs Lean for a workspace. It starts when you connect or run an operation, and stays warm. |
 | Operation | One request, such as a check or a verification, and its result. |
 | Revision | A numbered version of the workspace's files. Each result names the one it checked. |

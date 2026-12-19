@@ -72,11 +72,23 @@ from .updates import record as record_releases
 
 # Local wait budget for building a new environment and checking it before attach.
 DEFAULT_CONNECT_TIMEOUT_SECONDS = 4 * 60 * 60
-BUILD_EXAMPLE = (
-    "In December 2026, two small base builds each took 4 to 5 minutes and cost about $0.08, "
-    "and a 209-file build cost about $0.19 (past examples, not an estimate). "
-    "Reusing a ready base has no build charge, and --no-build (build=false in MCP) requires reuse."
-)
+# The most Lean files of any past base build `build_example` cites.
+_EXAMPLE_FILES = 209
+
+
+def build_example(files: int, size: int) -> str:
+    """What a base build of a project of ``files`` Lean files and ``size`` bytes is
+    charged for, how that grows, and how past builds compare: never an estimate."""
+    counted = f"{files:,} Lean file{'' if files == 1 else 's'} ({size / 1e6:.1f} MB)"
+    larger = " None was as large as this project." if files > _EXAMPLE_FILES else ""
+    return (
+        f"This project has {counted}. A base build is charged for its worker's time, which "
+        "grows with the number and size of the modules it builds. In December 2026, base "
+        f"builds of 1 to {_EXAMPLE_FILES} files took 1.5 to 5 minutes (past examples, not an "
+        f"estimate).{larger} Reusing a ready base has no build charge, and --no-build "
+        "(build=false in MCP) requires reuse."
+    )
+
 
 _LOG = logging.getLogger("leanwarp")
 # The check a ProjectSession installs for the requests its own command sends.
@@ -380,6 +392,8 @@ class _Exchange:
 
     deadline: float = math.inf
     restarts: int = 0
+    # Whether a base build is still to be told of (see `building`).
+    build_cost: bool = False
     # Before a possible paid build, phase "build_cost" with a dated "build_example".
     # Then each change in a waited-on build (its phase, or the reads it asks for), and
     # again every _PROGRESS_REPEAT_SECONDS it lasts; and, before any build, once as the
@@ -406,6 +420,9 @@ class _Exchange:
     pin: Pin | None = None
     # Once a build this connect waited on is ready: it is kept, whatever is refused after.
     ready: bool = False
+    # The connect makes a workspace in the environment: the service refuses a build
+    # first if the account has no room for one.
+    new_workspace: bool = False
 
     @property
     def project(self) -> Path | None:
@@ -506,6 +523,17 @@ class _Exchange:
         self._seen = None
         notes = {"notes": inputs.notes} if inputs.notes else {}
         self.report({"phase": "uploading", "files": files, "bytes": sum(sizes.values()), **notes})
+
+    def building(self, inputs: ProjectInputs) -> None:
+        """Before a connect's first submission, which can start a paid base build even
+        without an upload: what a build of these inputs' files is charged for (see
+        `build_example`). Told once, and only when ``build_cost`` asks for it."""
+        if self.build_cost and inputs.base is not None:
+            self.build_cost = False
+            sizes = [size for _, size in inputs.base.listing.files.values()]
+            self.report(
+                {"phase": "build_cost", "build_example": build_example(len(sizes), sum(sizes))}
+            )
 
     def report(self, environment: Mapping[str, Any]) -> None:
         """Tell the observer of a change, once, and of a build still unchanged, every
@@ -930,7 +958,9 @@ class LeanWarpCloud:
         self, inputs: ProjectInputs, root: str | Path | None, exchange: _Exchange
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         """The environment, and the answers this submission gave about the project."""
-        body = inputs.request
+        # Only a Lake project builds: plain files are ready at once, with nothing to refuse.
+        new_workspace = exchange.new_workspace and not inputs.plain
+        body = {**inputs.request, "new_workspace": True} if new_workspace else inputs.request
         uploaded = False
         while True:
             # Every request after the connect's first counts against its deadline.
@@ -1173,6 +1203,7 @@ class LeanWarpCloud:
         lake: str | Path | Pin | Literal[False] | None = None,
         attached: Mapping[str, Any] | None = None,
         lakefile_like: bytes | None = None,
+        new_workspace: bool = False,
     ) -> dict[str, Any]:
         """The ready environment for the project at ``root``, waiting while it builds.
 
@@ -1193,6 +1224,9 @@ class LeanWarpCloud:
         is accepted, if the project's configuration is the one it was built with, over
         its own base whatever the project's files are now. Nothing is built, and no
         base name moves, so ``base_action`` must be ``reuse``.
+
+        With ``new_workspace``, the caller will make a workspace in the environment:
+        an account with no room for one is refused before anything is built.
         """
         if BASE_NAME.fullmatch(base) is None:
             raise UsageError("a base name is 1 to 64 letters, digits, dots, hyphens or underscores")
@@ -1239,10 +1273,9 @@ class LeanWarpCloud:
             deadline=time.monotonic() + timeout,
             progress=progress,
             pin=pin,
+            build_cost=pin.lake and base_action != "reuse",
+            new_workspace=new_workspace,
         )
-        # The first submission can start a paid build even without an upload.
-        if pin.lake and base_action != "reuse":
-            exchange.report({"phase": "build_cost", "build_example": BUILD_EXAMPLE})
         bound = _CONNECT_DEADLINE.set(min(exchange.deadline, _CONNECT_DEADLINE.get()))
         before_first = _BEFORE_FIRST.set(exchange.exempt)
         try:
@@ -1354,6 +1387,7 @@ class LeanWarpCloud:
                 resumed = None
                 inputs = _over(read_now, own, exchange.pin, attached)
             if resumed is None:
+                exchange.building(inputs)
                 try:
                     try:
                         environment, answered = self._submit(inputs, root, exchange)
@@ -1539,7 +1573,12 @@ class LeanWarpCloud:
         project = lake_root(root)
         pin = (Pin.of(root, lake=False) if project is None else Pin.at(project)).via(root)
         environment = self.connect_environment(
-            root, libraries=libraries, base=base, base_action=base_action, lake=pin
+            root,
+            libraries=libraries,
+            base=base,
+            base_action=base_action,
+            lake=pin,
+            new_workspace=True,
         )
 
         # Every attempt, the first included, checks the folder and where the

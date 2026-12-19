@@ -17,7 +17,7 @@ import stat
 import time
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from functools import cached_property
 from pathlib import Path
 from typing import Any
@@ -55,10 +55,38 @@ MAX_FILE_BYTES = 8 * 1024 * 1024
 MAX_BASE_FILES = 4096
 MAX_BASE_BYTES = 128 * 1024 * 1024
 MAX_LISTING_BYTES = 1536 * 1024
-#: What one workspace may change, as its stored JSON.
-MAX_CHANGED_PATHS = 1024
-MAX_CHANGED_BYTES = 4 * 1024 * 1024
 MAX_PATH_LENGTH = 1024
+# Each name in a path, in UTF-8 bytes, and a checked file's whole path, in characters.
+MAX_PATH_PART_BYTES = 255
+MAX_MODULE_PATH = 240
+
+
+@dataclass(frozen=True)
+class ChangeLimits:
+    """What one workspace may hold over its base, or as plain files: paths, deleted ones
+    included, and bytes as it stores them. The defaults are this release's; a
+    workspace's read names the service's own (`change_limits`)."""
+
+    paths: int = 1024
+    bytes: int = 4 * 1024 * 1024
+
+    @classmethod
+    def served(cls, value: object) -> ChangeLimits:
+        """The limits a workspace's read names: this release's for any it names no
+        positive whole number for."""
+        named = value if isinstance(value, dict) else {}
+        return cls(
+            **{
+                limit.name: given
+                for limit in fields(cls)
+                if type(given := named.get(limit.name)) is int and given > 0
+            }
+        )
+
+
+#: This release's limits, for a service that names none.
+DEFAULT_CHANGE_LIMITS = ChangeLimits()
+
 
 #: The base a connect uses unless it names another.
 DEFAULT_BASE = "default"
@@ -86,13 +114,23 @@ def new_base_choices(base: str | None = None) -> str:
     )
 
 
-def too_large(code: str, measure: str, value: int, limit: int) -> str:
-    """What a base or a workspace's changes are over, and what to do about it."""
+def too_large(code: str, measure: str, value: int, limit: int, *, plain: bool = False) -> str:
+    """What a base or a workspace's changes are over, and what to do about it: for
+    ``plain`` files, which have no base, only what they can do."""
     shown = f"{measure}: {value:,}, and the limit is {limit:,}"
     if code == "base.too_large":
         return (
             f"the project is larger than a base may be ({shown}). Leave files it does not "
             "need out in .leanwarpignore, or contact contact@isagoge.in"
+        )
+    if measure == "bytes of changes":
+        shown += "; files are stored as JSON text, where a line break or a quote takes two bytes"
+    if plain:
+        return (
+            f"these plain files are more than one workspace holds ({shown}). Leave those "
+            "you do not need out in .leanwarpignore, or move some to another folder, which "
+            "connects to a workspace of its own. For a larger limit, contact "
+            "contact@isagoge.in"
         )
     return (
         f"too many changes for one workspace ({shown}). In a Lake project, a base built "
@@ -275,13 +313,14 @@ class Sources:
     verified: dict[str, int] = field(default_factory=dict)
     started: int = 0
     ignore_texts: dict[str, bytes] = field(default_factory=dict)
+    change_limits: ChangeLimits = DEFAULT_CHANGE_LIMITS
 
     def oversize(self) -> tuple[str, int, int] | None:
         """The measure the changes are over a workspace's limit in, if any."""
-        if len(self.changes) > MAX_CHANGED_PATHS:
-            return "changed paths", len(self.changes), MAX_CHANGED_PATHS
-        if self.stored_bytes > MAX_CHANGED_BYTES:
-            return "bytes of changes", self.stored_bytes, MAX_CHANGED_BYTES
+        if len(self.changes) > self.change_limits.paths:
+            return "changed paths", len(self.changes), self.change_limits.paths
+        if self.stored_bytes > self.change_limits.bytes:
+            return "bytes of changes", self.stored_bytes, self.change_limits.bytes
         return None
 
     def refuse_problems(self) -> None:
@@ -290,7 +329,10 @@ class Sources:
 
     def refuse_oversize(self) -> None:
         if (over := self.oversize()) is not None:
-            raise ProjectError(too_large("changes.too_large", *over), code="changes.too_large")
+            raise ProjectError(
+                too_large("changes.too_large", *over, plain=not self.whole),
+                code="changes.too_large",
+            )
 
 
 def read_sources(
@@ -303,6 +345,7 @@ def read_sources(
     lake: bool | None = None,
     previous: Sources | None = None,
     capture: dict[str, bytes] | None = None,
+    change_limits: ChangeLimits = DEFAULT_CHANGE_LIMITS,
 ) -> Sources:
     """The project's Lean files, as one snapshot: a second pass over them finds each
     as the first read it, or the one that changed is refused by name (``confirm``
@@ -316,7 +359,8 @@ def read_sources(
     says whether it is a Lake project, as its inputs were read; by default, whether it
     has a lakefile now. ``previous`` is an earlier read with the same arguments: it is
     returned as it is while every file is as it was then (see `_unchanged`), and
-    otherwise each file still as it was keeps its record, unread (see `_kept`)."""
+    otherwise each file still as it was keeps its record, unread (see `_kept`).
+    ``change_limits`` bound the changes, and the texts kept of them."""
     project = Path(root).resolve(strict=True)
     if not project.is_dir():
         raise ProjectError(f"{project} is not a directory")
@@ -334,7 +378,9 @@ def read_sources(
         skipped = _dependency_directories(project) if whole else frozenset()
     ignore = _ignore_texts(project)
     ignored_by = _ignore_matcher(ignore)
-    if previous is not None and not _comparable(previous, project, whole, skipped, ignore):
+    if previous is not None and not _comparable(
+        previous, project, whole, skipped, ignore, change_limits
+    ):
         previous = None
     if previous is not None and _unchanged(
         previous, project, whole, skipped, ignore, ignored_by, supplied
@@ -345,7 +391,12 @@ def read_sources(
     for entry in previous.ignorable if previous is not None else ():
         imported.setdefault(entry[0], []).append(entry)
     sources = Sources(
-        project, whole, ignore_files=tuple(ignore), skipped=skipped, ignore_texts=ignore
+        project,
+        whole,
+        ignore_files=tuple(ignore),
+        skipped=skipped,
+        ignore_texts=ignore,
+        change_limits=change_limits,
     )
     # A base is made of these files (none given) or they change one (its files or its
     # directories given); a workspace connected without one (an empty base, no
@@ -356,7 +407,7 @@ def read_sources(
     seen: dict[str, Identity] = {}
     # Let check_all parse imports from the scan itself. Keep at most one
     # workspace of bytes, even over a much larger base.
-    room = MAX_CHANGED_BYTES
+    room = change_limits.bytes
     # An unchanged file is not read for imports, unless a rule leaves out one of the
     # base's files: an unchanged file may import it.
     every_import = any(_omitted(path, ignored_by) for path in base or ())
@@ -498,12 +549,14 @@ def _comparable(
     whole: bool,
     skipped: Collection[str],
     ignore: Mapping[str, bytes],
+    change_limits: ChangeLimits,
 ) -> bool:
     """Whether ``previous`` is a whole read of this project under the same rules."""
     return (
         not previous.problems
         and bool(previous.started)
-        and (previous.root, previous.whole, previous.skipped) == (project, whole, skipped)
+        and (previous.root, previous.whole, previous.skipped, previous.change_limits)
+        == (project, whole, skipped, change_limits)
         and previous.ignore_texts == ignore
     )
 
@@ -797,11 +850,12 @@ def _path_problem(
         not 0 < size <= MAX_PATH_LENGTH
         or re.search(r"[\x00-\x1f\x7f\\]", relative)
         # Each name as a file system holds it.
-        or any(len(part.encode("utf-8")) > 255 for part in relative.split("/"))
+        or any(len(part.encode("utf-8")) > MAX_PATH_PART_BYTES for part in relative.split("/"))
     ):
         return (
             f"{relative!r} cannot be uploaded: a path is UTF-8 without control characters "
-            f"or backslashes, at most {MAX_PATH_LENGTH} bytes, each name in it at most 255. "
+            f"or backslashes, at most {MAX_PATH_LENGTH} bytes, each name in it at most "
+            f"{MAX_PATH_PART_BYTES}. "
             "Rename it, or exclude it in .leanwarpignore"
         )
     top, _, rest = relative.partition("/")
@@ -824,7 +878,8 @@ def _path_problem(
     if not whole and module_path_problem(relative) is not None:
         return (
             f"{relative} cannot be uploaded: outside a Lake project, each file is a Lean "
-            "module path of ASCII letters, digits and underscores, at most 240 characters, "
+            f"module path of ASCII letters, digits and underscores, at most {MAX_MODULE_PATH} "
+            "characters, "
             "under no module root reserved for Lean and its libraries. Rename it, or exclude "
             "it in .leanwarpignore"
         )
@@ -926,8 +981,10 @@ class UploadPlan:
     sizes: dict[str, int]
     # The base's files the project does not have.
     deleted: tuple[str, ...]
-    # Every Lean file of the project, whether or not it differs from the base.
+    # Every Lean file of the project, whether or not it differs from the base, and
+    # their bytes.
     project_files: int
+    project_bytes: int
     total_bytes: int
     limits: dict[str, int]
     # Which upload those limits are for.
@@ -973,6 +1030,7 @@ def plan_upload(
     base: Mapping[str, str] | None = None,
     directories: Collection[str] | None = None,
     lake: bool | None = None,
+    change_limits: ChangeLimits = DEFAULT_CHANGE_LIMITS,
 ) -> UploadPlan:
     """Preview every selected file and problem, without retaining file contents.
 
@@ -982,7 +1040,7 @@ def plan_upload(
     files of path dependencies in ``directories`` (by default, those the lock names).
     ``max_file_bytes`` and ``max_total_bytes`` bound the files more tightly than the
     service does. ``lake`` says whether it is a Lake project; by default, whether it
-    has a lakefile now.
+    has a lakefile now. ``change_limits`` are the service's, if known.
     """
     sources = read_sources(
         root,
@@ -991,6 +1049,7 @@ def plan_upload(
         confirm=False,
         directories=directories,
         lake=lake,
+        change_limits=change_limits,
     )
     problems = list(sources.problems)
     changed = [path for path, digest in sources.changes.items() if digest is not None]
@@ -1003,7 +1062,7 @@ def plan_upload(
         check: Callable[[], None] = listing.refuse_oversize
     else:
         total = sources.stored_bytes
-        limits = {"files": MAX_CHANGED_PATHS, "bytes": MAX_CHANGED_BYTES}
+        limits = {"files": change_limits.paths, "bytes": change_limits.bytes}
         limits_for = (
             "the project's files" if base is None else "the files that differ from the base"
         )
@@ -1021,6 +1080,7 @@ def plan_upload(
         sizes=sizes,
         deleted=tuple(path for path, digest in sources.changes.items() if digest is None),
         project_files=len(sources.files),
+        project_bytes=sum(size for _, size in sources.files.values()),
         total_bytes=total,
         limits=limits,
         limits_for=limits_for,
@@ -1053,11 +1113,12 @@ def module_path_problem(relative: str, source_dirs: Collection[str] = ()) -> str
             module_path_problem(relative[len(directory) + 1 :]) is None
         ):
             return None
-    if len(relative) <= 240 and _MODULE_PATH.fullmatch(relative) is not None:
+    if len(relative) <= MAX_MODULE_PATH and _MODULE_PATH.fullmatch(relative) is not None:
         return None
     return (
         f"{relative} cannot be checked: a checked file is a Lean module path of ASCII letters, "
-        "digits and underscores, at most 240 characters, from the project's folder or from "
+        f"digits and underscores, at most {MAX_MODULE_PATH} characters, from the project's "
+        "folder or from "
         "a library's source directory (its `srcDir`) as the project's build reported it"
     )
 

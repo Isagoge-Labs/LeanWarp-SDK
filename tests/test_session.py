@@ -81,6 +81,7 @@ class Service:
         self.account_available: int | None = None
         # What the workspace's worker reserves when it starts, when the service says.
         self.startup_hold: int | None = None
+        self.final_hold: int | None = None
         # Operation reads before a submitted operation completes; zero completes on submit.
         self.pending_polls = 0
         self.fail_operation_reads = 0
@@ -106,6 +107,8 @@ class Service:
         # What a single workspace's read names as its check identity, and what an
         # operation's worker named, when not the same.
         self.check_identity: str | None = None
+        # What a workspace's read names as its change limits; none, as before them.
+        self.change_limits: dict[str, int] | None = None
         self.source_reads: dict[str, list[str]] | None = None
         # The source directories a workspace's read names; none, as an older API.
         self.source_dirs: list[str] | None = None
@@ -131,6 +134,7 @@ class Service:
             else str(max(cap - self.charged - self.held, 0)),
             "editable_by": "agent" if self.agent_managed else "owner",
             "startup_hold_microusd": None if self.startup_hold is None else str(self.startup_hold),
+            "final_hold_microusd": None if self.final_hold is None else str(self.final_hold),
         }
         return httpx.Response(
             200,
@@ -198,7 +202,8 @@ class Service:
             configuration = {
                 key: value
                 for key, value in body.items()
-                if key not in ("project", "base", "base_action", "confirm_environment_id")
+                if key
+                not in ("project", "base", "base_action", "confirm_environment_id", "new_workspace")
             }
             if (confirm := body.get("confirm_environment_id")) is not None:
                 # Only that environment, with its configuration and its base; no name
@@ -314,6 +319,7 @@ class Service:
                         if request.url.params.get("capacity_note") == "true"
                         else None
                     ),
+                    **({} if self.change_limits is None else {"change_limits": self.change_limits}),
                 }
             )
             return httpx.Response(200, json=value)
@@ -1290,6 +1296,23 @@ def test_new_connection_explicitly_selects_prepaid_policy(project):
     assert "max_resource_profile" not in body
 
 
+def test_connect_names_a_lean_release_written_without_its_v(project, monkeypatch):
+    root, _, cloud, session = project
+    (root / "lean-toolchain").write_text("leanprover/lean4:4.37.0\n")
+
+    def refused(*_: Any, **__: Any) -> Any:
+        raise LeanWarpCloudError(422, "unsupported_toolchain", "LeanWarp doesn't serve it.")
+
+    monkeypatch.setattr(cloud, "connect_environment", refused)
+    with pytest.raises(LeanWarpCloudError) as error:
+        session.connect()
+    assert error.value.code == "unsupported_toolchain"
+    assert error.value.message == (
+        "LeanWarp doesn't serve it. Lean's releases are named with a `v`: write "
+        "leanprover/lean4:v4.37.0 in lean-toolchain"
+    )
+
+
 def test_a_cap_below_the_workers_hold_is_refused_before_anything_is_built(project, monkeypatch):
     _, service, cloud, session = project
     catalog = {"default_resource_profile": "standard", "resources": [
@@ -1300,7 +1323,16 @@ def test_a_cap_below_the_workers_hold_is_refused_before_anything_is_built(projec
     assert str(refused.value).startswith(
         "a spending cap of $0.05 is below the worker's hold of $0.222672"
     )
-    assert "at least $0.23" in str(refused.value)
+    # The cap it names leaves room for restarts: the hold and an hour of the worker.
+    assert str(refused.value).endswith(
+        "a cap just above the hold also refuses restarts once the workspace has charged the "
+        "difference. Pass a cap with room for work, such as $0.94 (the hold and an hour of "
+        "the worker at its starting price), or none"
+    )
+    # Without a price, as much again as the hold.
+    del catalog["resources"][0]["minute_microusd"]
+    with pytest.raises(UsageError, match=r"such as \$0\.45 \(the hold and as much again\)"):
+        session.connect(max_spend_microusd=50_000)
     assert not any(r.method == "POST" for r in service.requests)
     # A cap that fits one hold is allowed; with that hold taken, too little is left.
     service.startup_hold = 222_672
@@ -1308,17 +1340,44 @@ def test_a_cap_below_the_workers_hold_is_refused_before_anything_is_built(projec
     assert service.max_spend_microusd == 222_672
     assert "spending_note" not in connected
     assert connected["budget"].startswith("Shared limit: Unlimited")
-    service.held = 222_672
+    service.held, service.final_hold = 222_672, 89_069
     # As the dashboard may change it: what is left beyond the hold, never as minutes.
     service.max_spend_microusd = 300_000
+    # Its worker runs: what it can still spend, not what a start would need.
     assert session.spending_note() == (
-        "only $0.077328 is available for new work, set by the workspace's limit, and "
-        "starting this workspace's worker needs $0.222672. A worker already running keeps "
-        "working until its next increment does not fit; a check stopped then keeps the files "
-        "it finished. Only the account owner changes this workspace's limit, in the dashboard."
+        "this workspace's worker is running and can spend $0.210931 more before it stops, "
+        "when less than $0.089069 is left. Starting it again then needs $0.222672, and "
+        "$0.077328 is available, set by the workspace's limit. A check stopped then keeps "
+        "the files it finished. Only the account owner changes this workspace's limit, in "
+        "the dashboard."
     )
+    # What work can spend before the worker stops, when less than its final hold is
+    # left: the running worker's hold is already out of what is available; a stopped
+    # one's next start takes it.
+    assert session.budget()["usable_microusd"] == "210931"
+    service.held = 0
+    budget = session.budget()
+    assert (budget["available_microusd"], budget["usable_microusd"]) == ("300000", "210931")
+    # None running: what a start needs.
+    service.max_spend_microusd = 77_328
+    assert session.spending_note() == (
+        "only $0.077328 is available for new work, set by the workspace's limit. Starting "
+        "this workspace's worker needs $0.222672; a worker already running holds up to that "
+        "already, and stops when less than $0.089069 is left. A check stopped then keeps the "
+        "files it finished. Only the account owner changes this workspace's limit, in the "
+        "dashboard."
+    )
+    service.max_spend_microusd = 300_000
+    assert budget["summary"].endswith(
+        "A worker needs $0.222672 to start and keeps up to that much reserved while it runs "
+        "(its next few minutes at its highest rate): it stops when less than $0.089069 is "
+        "left, so work can spend at least $0.210931 before it stops."
+    )
+    # Less than the hold, with no worker running: none can start.
+    service.max_spend_microusd = 200_000
+    assert session.budget()["usable_microusd"] == "0"
     # Credit is a limit as well.
-    service.max_spend_microusd, service.credit = None, 300_000
+    service.max_spend_microusd, service.credit, service.held = None, 300_000, 222_672
     assert "set by prepaid credit" in str(session.spending_note())
     service.credit = 10**9
     for cap in (3 * 222_672, None):
@@ -1904,6 +1963,9 @@ def test_connecting_to_an_existing_workspace_uploads_only_the_differences(accoun
     (root / "Helper.lean").write_text("def helper := 2")
     connected = session.connect(workspace_id="w")
     assert connected["connected_existing"] is True
+    # It makes no workspace, so no workspace limit is asked about.
+    submitted = next(r for r in service.requests if r.url.path.endswith("/environments"))
+    assert "new_workspace" not in json.loads(submitted.content)
     assert connected["upload"] == ["Helper.lean"] and connected["delete"] == []
     assert connected["remote_only"] == ["Old.lean"]
     assert service.workspace_count == 0

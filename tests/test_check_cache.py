@@ -204,14 +204,30 @@ def test_a_draft_pass_is_never_recorded_or_reused(chain, capsys):
 
 
 @pytest.mark.parametrize("identity", ["identity-2", None])
-def test_another_check_identity_reuses_nothing(chain, capsys, identity):
+def test_another_check_identity_reuses_nothing_and_says_so(chain, capsys, identity):
     root, service = chain
     run(root, capsys, "connect")
     run(root, capsys, "check", "--all")
     checked(service)
     service.check_identity = identity
-    assert run(root, capsys, "check", "--all")[1]["cached"] == 0
+    report = run(root, capsys, "check", "--all")[1]
+    assert report["cached"] == 0
     assert checked(service) == [sorted(CHAIN)]
+    if identity is None:
+        # A workspace that names no identity keys nothing, so nothing is said.
+        assert "cache_outdated" not in report and "note" not in report
+        return
+    assert report["cache_outdated"] == 3
+    assert report["note"].startswith(
+        "3 file(s) had passes recorded only under another check identity"
+    )
+    # Once a file passed under this identity, an edit is why it is checked again.
+    (root / "Leaf.lean").write_text(CHAIN["Leaf.lean"] + "-- edited\n")
+    report = run(root, capsys, "check", "--all")[1]
+    assert (report["cached"], checked(service)) == (2, [["Leaf.lean"]])
+    assert "cache_outdated" not in report and not report["note"].startswith("1 file")
+    # A cached row never shows the identity it was recorded with.
+    assert all("check_identity" not in row for row in report["results"])
 
 
 def test_a_batch_whose_worker_named_another_identity_is_not_recorded(chain, capsys):
@@ -532,10 +548,14 @@ def test_a_qualified_row_cannot_be_saved_or_read_as_an_independent_pass(tmp_path
     keys = {"A.lean": "a" * 64}
     with CheckCache(tmp_path) as cache:
         row = {"file": "A.lean", "status": "ok", "unchecked_packages": {"packages": ["dep"]}}
-        cache.record_passes(keys, [row], "earlier")
-        assert cache.answers(keys) == {}
+        cache.record_passes(keys, [row], "earlier", "identity")
+        assert cache.answers(keys, "identity") == ({}, 0)
         cache.record({keys["A.lean"]: {**row, "operation_id": "earlier"}})
-        assert cache.answers(keys) == {}
+        assert cache.answers(keys, "identity") == ({}, 0)
+        # A row edited by hand, whatever its identity, is read as no row at all.
+        cache.record({"b" * 64: {"file": "A.lean", "status": "ok", "operation_id": "x",
+                                 "check_identity": ["edited"]}})  # fmt: skip
+        assert cache.answers(keys, "identity") == ({}, 0)
 
 
 def test_a_new_package_command_can_read_files_even_when_the_base_had_no_readers():

@@ -34,6 +34,7 @@ from .project import (
     _has_lean_files,
     _ignore_matcher,
     lakefile_lean_options,
+    manifest_without_requires,
 )
 
 if TYPE_CHECKING:
@@ -263,12 +264,20 @@ def project_inputs(
         os.close(anchor)
     if toolchain is None or not toolchain.strip():
         raise ProjectError(f"{project} has no lean-toolchain; Lake needs one to build")
-    if manifest is None:
-        raise ProjectError(
-            f"{project} has no lake-manifest.json; run `lake update` (or `lake build`) once"
-        )
     if lakefile_name is None or lakefile is None:
         raise ProjectError(f"{project} changed while it was read; try again")
+    notes: list[str] = []
+    if manifest is None:
+        # Lake's own lock for a package that requires none, unless overrides add some.
+        manifest = manifest_without_requires(lakefile_name, lakefile) if overrides is None else None
+        if manifest is None:
+            raise ProjectError(
+                f"{project} has no lake-manifest.json; run `lake update` (or `lake build`) once"
+            )
+        notes.append(
+            f"{project} has no lake-manifest.json and its {lakefile_name} requires no "
+            "package, so LeanWarp builds it with the lock Lake would write"
+        )
     if lakefile_name == "lakefile.toml" and lakefile_like is not None:
         lakefile = lakefile_like if _same_toml(lakefile, lakefile_like) else lakefile
     _refuse_lakefile_secret(lakefile_name, lakefile)
@@ -321,10 +330,13 @@ def project_inputs(
         blobs=_upload_order(contents, listings),
         names=listings,
         root=project,
-        notes=tuple(
-            note
-            for dependency, (*_, captured) in snapshots
-            if (note := _pinned_unlike(dependency, captured, request["lean_toolchain"], locked))
+        notes=(
+            *notes,
+            *(
+                note
+                for dependency, (*_, captured) in snapshots
+                if (note := _pinned_unlike(dependency, captured, request["lean_toolchain"], locked))
+            ),
         ),
     )
 
@@ -964,8 +976,9 @@ def _walk(
         budget[0] -= status.st_size
         if len(captured) >= MAX_TREE_FILES or budget[0] < 0:
             raise ProjectError(
-                f"the path dependency {dependency} is too large to upload; contact "
-                "contact@isagoge.in"
+                f"the path dependency {dependency} holds more than {MAX_TREE_FILES:,} files "
+                f"or {MAX_TREE_BYTES >> 20} MiB, the most one path dependency may upload; "
+                "leave out what its build does not read with a .leanwarpignore in its folder"
             )
         handle = os.open(name, _FILE, dir_fd=descriptor)
         with os.fdopen(handle, "rb") as source:
@@ -973,7 +986,11 @@ def _walk(
             data = source.read(MAX_BLOB_BYTES + 1)
             read = _identity(os.fstat(source.fileno()))
         if len(data) > MAX_BLOB_BYTES:
-            raise ProjectError(f"{dependency}/{relative} exceeds {MAX_BLOB_BYTES // 2**20} MiB")
+            raise ProjectError(
+                f"{dependency}/{relative} exceeds {MAX_BLOB_BYTES // 2**20} MiB, the most one "
+                "uploaded file may hold; leave it out with a .leanwarpignore in "
+                f"{dependency}'s folder if its build does not read it"
+            )
         # The bytes are the recorded file's, unchanged while they were read.
         if not opened == read == found[relative] or len(data) != status.st_size:
             raise ProjectError(f"the path dependency {dependency} changed while it was read")

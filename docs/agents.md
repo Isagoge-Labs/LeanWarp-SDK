@@ -56,7 +56,9 @@ the worker. `leanwarp skill --reference` prints the full reference. Neither need
 a key or costs anything.
 
 Give each agent its own folder, such as a Git worktree: agents in one folder
-share one workspace, and each one's edits reach the other's checks. While LeanWarp is connected, the agent should check with
+share one workspace, and each one's edits reach the other's checks. An MCP server
+works only in the folder it was started for, so subagents that share one session's
+MCP server should run the `leanwarp` command in their own folders instead. While LeanWarp is connected, the agent should check with
 LeanWarp rather than run Lean locally (`lean`, `lake build`).
 
 The skill also asks the agent to report real problems with LeanWarp itself
@@ -65,7 +67,7 @@ command that went wrong; it doesn't quote your source. To turn reports off, set
 `LEANWARP_FEEDBACK=off` in the agent's environment: the command then sends
 nothing and the MCP server offers no `feedback` tool.
 
-Connecting also starts the project's worker, so the first check is quicker. An
+Connecting usually also starts the project's worker, so the first check is quicker. An
 unused worker stops after the idle timeout, and is billed until then. To start
 the worker with the first check instead, set `LEANWARP_EARLY_START=off`.
 Connecting never starts one in CI (when `CI` is set to anything but empty, `0` or `false` (ignoring case and spaces)).

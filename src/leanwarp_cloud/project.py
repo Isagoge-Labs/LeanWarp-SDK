@@ -63,9 +63,16 @@ RESERVED_MODULE_ROOTS = frozenset(
 # One literal `LeanOption`, such as ⟨`maxSynthPendingDepth, .ofNat 3⟩. A string value
 # is the placeholder `_lean_skeleton` leaves for a string literal.
 _LAKEFILE_OPTION = re.compile(
-    r"⟨\s*`([A-Za-z_][A-Za-z0-9_.]*)\s*,\s*\(?\s*(?:\.of(?:Nat|Bool|String)\s+)?"
-    r"(true|false|[0-9]+|\"[0-9]+\")\s*\)?\s*⟩"
+    r"⟨\s*`([A-Za-z_][A-Za-z0-9_.]*)\s*,\s*(?:\(?\s*(?:\.of(?:Nat|Bool|String)\s+)?"
+    r"(true|false|[0-9]+|\"[0-9]+\")\s*\)?"
+    # Or with its type written, as `(2000 : Nat)`.
+    r"|\(\s*(true|false|[0-9]+|\"[0-9]+\")\s*:\s*(Nat|Bool|String)\s*\))\s*⟩"
 )
+# A `lakefile.lean`'s package declaration, and a name Lake writes in its manifest as it is.
+_PACKAGE_DECLARATION = re.compile(
+    r"^(?:@\[[^\]]*\]\s*)*package\s+(?:«([^»]*)»|([^\s«]+))", re.MULTILINE
+)
+_PACKAGE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _LAKEFILE_TARGET = re.compile(r"(?:@\[[^\]]*\]\s*)*(package|lean_lib|lean_exe)\b")
 # A definition without parameters, whose name a field can refer to.
 _LAKEFILE_DEFINITION = re.compile(
@@ -419,7 +426,9 @@ def _lean_option_list(
                 if item and match is None:
                     return None
                 if match is not None:
-                    value = match[2]
+                    value = match[2] or match[3]
+                    if match[4] is not None and match[4] != _literal_type(value):
+                        return None
                     found.append(
                         (
                             match[1],
@@ -433,6 +442,11 @@ def _lean_option_list(
         else:
             return None
     return found
+
+
+def _literal_type(value: str) -> str:
+    """The type of a literal option value as `_LAKEFILE_OPTION` reads it."""
+    return "Bool" if value in {"true", "false"} else "String" if value[0] == '"' else "Nat"
 
 
 def _lean_modules(field: str, expression: str, strings: Sequence[str]) -> Any:
@@ -598,6 +612,55 @@ def project_lean_options(root: str | Path) -> ProjectLeanOptions:
     return lakefile_lean_options(name, _lakefile_bytes(project, name))
 
 
+def manifest_without_requires(name: str, raw: bytes | None) -> bytes | None:
+    """The `lake-manifest.json` Lake writes for the lakefile ``name`` holding ``raw``
+    when it surely requires no package: its package's name and no packages. None when
+    that is not certain, such as for a `require`, a package name Lake might write
+    otherwise, or a lakefile this cannot read."""
+    text = _lakefile_text(raw)
+    if text is None:
+        return None
+    if name == "lakefile.toml":
+        try:
+            lakefile = _toml.loads(text)
+        except _toml.TOMLDecodeError:
+            return None
+        # Lake writes a packagesDir set here into the lock.
+        certain = "require" not in lakefile and "packagesDir" not in lakefile
+        package = lakefile.get("name") if certain else None
+    else:
+        skeleton = _lean_skeleton(text.replace("\r\n", "\n"))
+        if skeleton is None or re.search(r"\b(?:require|packagesDir)\b", skeleton[0]):
+            return None
+        declared = _PACKAGE_DECLARATION.findall(skeleton[0])
+        named = len(declared) == len(re.findall(r"\bpackage\b", skeleton[0])) == 1
+        package = (declared[0][0] or declared[0][1]) if named else None
+    if not isinstance(package, str) or not _PACKAGE_NAME.fullmatch(package):
+        return None
+    return (
+        f'{{"version": "1.1.0",\n "packagesDir": ".lake/packages",\n "packages": [],\n'
+        f' "name": "{package}",\n "lakeDir": ".lake"}}\n'
+    ).encode()
+
+
+def unread_options_note(root: str | Path) -> str:
+    """One line for whoever checks in the project at ``root`` when its lakefile sets
+    options the SDK cannot read, so that no check applies any (`lean_options_ignored`
+    then names `leanOptions`): which lakefile, and how to write them."""
+    name = next((name for name in LAKEFILES if (Path(root) / name).is_file()), "the lakefile")
+    how = (
+        "write each under [leanOptions] as `name = value`, not as a `-D` argument"
+        if name == "lakefile.toml"
+        else "write `leanOptions` as a literal list, such as "
+        "#[⟨`autoImplicit, false⟩, ⟨`maxRecDepth, 2000⟩], or as an earlier "
+        "`Array LeanOption` definition of one, with no `-D` argument"
+    )
+    return (
+        f"LeanWarp could not read the Lean options {name} sets, so this ran with none of "
+        f"them and may pass a file `lake build` rejects: {how}"
+    )
+
+
 def lakefile_lean_options(name: str, raw: bytes | None) -> ProjectLeanOptions:
     """The Lean options of the lakefile ``name`` holding ``raw``, as
     ``project_lean_options`` reads them; None is a lakefile that cannot be read."""
@@ -642,6 +705,15 @@ def lakefile_lean_options(name: str, raw: bytes | None) -> ProjectLeanOptions:
     if not complete or len({target.options.identity for target in targets}) <= 1:
         return shared
     return replace(shared, targets=tuple(targets))
+
+
+def missing_v_note(toolchain: str) -> str | None:
+    """How to name a Lean release written without its `v`, such as
+    `leanprover/lean4:4.37.0`; None for any other toolchain."""
+    found = re.fullmatch(r"(leanprover/lean4:)([0-9]+\.[0-9]+\.[0-9]+\S*)", toolchain)
+    if found is None:
+        return None
+    return f"Lean's releases are named with a `v`: write {found[1]}v{found[2]} in lean-toolchain"
 
 
 def listed_toolchains(versions: Mapping[str, Any], *, require_mathlib: bool = False) -> list[str]:

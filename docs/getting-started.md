@@ -16,7 +16,7 @@ You can check whether a project will run on LeanWarp before you sign up: run
 `leanwarp doctor` in the project's folder. Without a key, it compares your
 project with the environments LeanWarp offers. It uploads nothing.
 
-New connections require LeanWarp SDK 0.2.18 or later. Check your installed version with `leanwarp --version`, and run `leanwarp update` if it is older.
+New connections require LeanWarp SDK 0.2.19 or later. Check your installed version with `leanwarp --version`, and run `leanwarp update` if it is older.
 
 ## 1. Sign in
 
@@ -167,7 +167,8 @@ though `lake build` would fail it, so if your project sets it, treat a passing
 check's warnings as errors. A `lakefile.lean`
 must write its options as literal lists, or earlier `Array LeanOption` definitions of them,
 for the SDK to read them from your local file. If LeanWarp cannot read every option the lakefile sets, including a
-`-D` argument in `moreLeanArgs`, it applies none and lists `leanOptions` there.
+`-D` argument in `moreLeanArgs`, it applies none and lists `leanOptions` there, and
+every check's `lean_options_note` says so, on stderr too, with how to write them.
 
 `leanwarp files` lists the files the next command would upload: before a Lake project's
 first connect, all of them; after it, those that differ from its base. Environment inputs are sent separately. Files listed in `.gitignore` are left
@@ -377,7 +378,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
       - run: uv tool install leanwarp
-      - run: leanwarp connect --ephemeral --max-spend 1
+      - run: leanwarp connect --ephemeral --max-spend 2
       - run: leanwarp check --all --no-cache
       - if: always()
         run: leanwarp stop --delete
@@ -394,3 +395,6 @@ give each limit and its default.
 Next: [set up an agent](agents.md), or read the
 [reference](../src/leanwarp_cloud/skills/leanwarp/references/usage.md) for every
 command, limit and recovery step.
+The [environments](https://isagoge.in/leanwarp/docs/environments) page lists the
+Lean 4 versions LeanWarp supports and how your Lake project's libraries are built,
+and the [HTTP API](http-api.md) is for verifying proofs from your own client.

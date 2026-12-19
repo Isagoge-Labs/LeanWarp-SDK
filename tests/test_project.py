@@ -5,8 +5,13 @@ import pytest
 from leanwarp_cloud import collect_lean_sources, plan_upload
 from leanwarp_cloud import sources as sources_module
 from leanwarp_cloud.errors import ProjectError
-from leanwarp_cloud.project import ProjectLeanOptions, project_lean_options
-from leanwarp_cloud.sources import MAX_CHANGED_BYTES, read_sources
+from leanwarp_cloud.project import (
+    ProjectLeanOptions,
+    manifest_without_requires,
+    project_lean_options,
+    unread_options_note,
+)
+from leanwarp_cloud.sources import ChangeLimits, read_sources
 
 # What Lake 4.26 wrote for a Mathlib project (manifest format 1.1.0).
 LAKE_1_1_MANIFEST = Path(__file__).parent / "fixtures/lake-manifest-1.1.0.json"
@@ -46,7 +51,7 @@ def test_rejects_symlinked_source_directory(tmp_path: Path) -> None:
 
 def test_limits_include_encoded_unicode_and_total_upload(tmp_path: Path) -> None:
     # The stored JSON is what counts, so this name and its quotes do too.
-    room = MAX_CHANGED_BYTES - len('{"A.lean": ""}')
+    room = ChangeLimits().bytes - len('{"A.lean": ""}')
     for over in (False, True):
         (tmp_path / "A.lean").write_text("∀" * (room // 3) + "x" * (room % 3 + over))
         if not over:
@@ -55,6 +60,10 @@ def test_limits_include_encoded_unicode_and_total_upload(tmp_path: Path) -> None
         with pytest.raises(ProjectError, match=r"bytes of changes: 4,194,305.*limit") as error:
             collect_lean_sources(tmp_path)
         assert error.value.code == "changes.too_large"
+        # Plain files hear what they can do, and how their size is counted.
+        assert str(error.value).startswith("these plain files are more than one workspace")
+        assert "a line break or a quote takes two bytes" in str(error.value)
+        assert ".leanwarpignore" in str(error.value) and "base" not in str(error.value)
 
 
 def test_directory_without_lean_files_is_reported_as_the_wrong_directory(tmp_path):
@@ -536,17 +545,82 @@ def test_reads_literal_options_from_a_lean_lakefile(tmp_path):
     options = _options(
         tmp_path,
         "lakefile.lean",
-        "abbrev opts : Array LeanOption := #[\n  ⟨`pp.unicode.fun, true⟩,\n"
-        "  ⟨`autoImplicit, false⟩,\n"
+        "abbrev opts : Array LeanOption := #[\n  ⟨`pp.unicode.fun, (true : Bool)⟩,\n"
+        "  ⟨`autoImplicit, false⟩, ⟨`maxRecDepth, ( 2000 : Nat )⟩,\n"
         "  ⟨`maxSynthPendingDepth, .ofNat 3⟩,\n  ⟨`debug.skipKernelTC, true⟩]\n"
         "package p where\n  leanOptions := opts\n",
     )
     assert options.applied == {
         "pp.unicode.fun": True,
         "autoImplicit": False,
+        "maxRecDepth": 2000,
         "maxSynthPendingDepth": 3,
     }
     assert options.ignored == ("debug.skipKernelTC",)
+    # A value whose written type is not its own is no option Lake reads.
+    for value in ("(true : Nat)", '("2000" : Nat)', "(2000 : Bool)", "(2000 : Int)"):
+        assert _options(
+            tmp_path,
+            "lakefile.lean",
+            f"package p where\n  leanOptions := #[⟨`maxRecDepth, {value}⟩]\n",
+        ) == ProjectLeanOptions({}, ("leanOptions",))
+
+
+def test_says_how_to_write_options_it_cannot_read(tmp_path):
+    assert unread_options_note(tmp_path).startswith(
+        "LeanWarp could not read the Lean options the lakefile sets"
+    )
+    (tmp_path / "lakefile.toml").write_text('name = "p"\n')
+    assert "lakefile.toml sets" in unread_options_note(tmp_path)
+    assert "under [leanOptions] as `name = value`" in unread_options_note(tmp_path)
+    (tmp_path / "lakefile.lean").write_text("package p\n")
+    assert "lakefile.lean sets" in unread_options_note(tmp_path)
+    assert "#[⟨`autoImplicit, false⟩, ⟨`maxRecDepth, 2000⟩]" in unread_options_note(tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("name", "text", "package"),
+    [
+        ("lakefile.toml", 'name = "f_pkg"\n[[lean_lib]]\nname = "F"\n', "f_pkg"),
+        ("lakefile.toml", 'name = "f_pkg"\n[[require]]\nname = "batteries"\n', None),
+        ("lakefile.toml", 'name = "f-pkg"\n', None),
+        ("lakefile.toml", 'name = "f_pkg"\npackagesDir = "deps"\n', None),
+        ("lakefile.toml", "name = [", None),
+        (
+            "lakefile.lean",
+            "import Lake\nopen Lake DSL\n-- no require here\npackage «f_pkg» where\n"
+            "  leanOptions := #[⟨`autoImplicit, false⟩]\n@[default_target]\nlean_lib F\n",
+            "f_pkg",
+        ),
+        ("lakefile.lean", "import Lake\nopen Lake DSL\npackage f_pkg\nlean_lib F\n", "f_pkg"),
+        (
+            "lakefile.lean",
+            'import Lake\nopen Lake DSL\npackage p\nrequire batteries from git "u" @ "main"\n',
+            None,
+        ),
+        ("lakefile.lean", "import Lake\nopen Lake DSL\npackage «f.pkg»\n", None),
+        (
+            "lakefile.lean",
+            'import Lake\nopen Lake DSL\npackage f_pkg where\n  packagesDir := "deps"\n',
+            None,
+        ),
+        ("lakefile.lean", "import Lake\nopen Lake DSL\n  package p\n", None),
+        ("lakefile.lean", "import Lake\nopen Lake DSL\npackage p\npackage q\n", None),
+        ("lakefile.lean", 'package p\ndef s := "\\n"\n', None),
+    ],
+)
+def test_a_lakefile_that_requires_nothing_has_the_lock_lake_would_write(name, text, package):
+    written = manifest_without_requires(name, text.encode())
+    if package is None:
+        assert written is None
+        return
+    assert (
+        written
+        == (
+            '{"version": "1.1.0",\n "packagesDir": ".lake/packages",\n "packages": [],\n'
+            f' "name": "{package}",\n "lakeDir": ".lake"}}\n'
+        ).encode()
+    )
 
 
 def test_reads_the_lakefile_lake_selects_when_both_exist(tmp_path):

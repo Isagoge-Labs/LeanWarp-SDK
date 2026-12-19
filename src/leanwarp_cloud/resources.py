@@ -18,7 +18,7 @@ def published_worker_resources(catalog: Mapping[str, Any]) -> dict[str, Any]:
     if len(selected) != 1:
         raise _unavailable()
     row = selected[0]
-    usage_based = row.get("billing") == "elastic_consumption_v1"
+    usage_based = _usage_based(row)
     worker = {
         field: row[field]
         for field in (
@@ -31,13 +31,22 @@ def published_worker_resources(catalog: Mapping[str, Any]) -> dict[str, Any]:
         if field in row
     }
     worker["usage_based"] = usage_based
-    quote = row.get("minimum_minute_microusd" if usage_based else "minute_microusd")
+    quote = starting_minute_microusd(row)
     if quote is not None:
         worker["starting_minute_microusd"] = quote
     result: dict[str, Any] = {"worker": worker}
     if "idle_seconds" in catalog:
         result["idle_seconds"] = catalog["idle_seconds"]
     return result
+
+
+def starting_minute_microusd(row: Mapping[str, Any]) -> Any:
+    """A price list row's minute price: a usage-based worker's starting one."""
+    return row.get("minimum_minute_microusd" if _usage_based(row) else "minute_microusd")
+
+
+def _usage_based(row: Mapping[str, Any]) -> bool:
+    return row.get("billing") == "elastic_consumption_v1"
 
 
 def _unavailable() -> LeanWarpCloudError:

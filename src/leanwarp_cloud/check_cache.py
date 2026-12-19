@@ -275,27 +275,58 @@ class CheckCache:
             and "unchecked_packages" not in row
             and isinstance(row.get("file"), str)
             and isinstance(row.get("operation_id"), str)
+            and isinstance(row.get("check_identity", ""), str)
             and _printable(row)
         }
 
-    def answers(self, keys: Mapping[str, str]) -> dict[str, dict[str, Any]]:
+    def answers(
+        self, keys: Mapping[str, str], identity: str | None
+    ) -> tuple[dict[str, dict[str, Any]], int]:
         """Each keyed file that passed before, as ``ok`` with ``cached`` set and the
-        operation that checked it."""
+        operation that checked it; and how many other keyed files passed before only
+        under a check identity other than ``identity``, so are checked again. A pass
+        recorded without its identity counts for neither."""
         recorded = self.read() if keys else {}
-        return {
-            path: {**recorded[key], "file": path, "cached": True}
+        answered = {
+            path: {
+                **{
+                    name: value for name, value in recorded[key].items() if name != "check_identity"
+                },
+                "file": path,
+                "cached": True,
+            }
             for path, key in keys.items()
             if key in recorded
         }
+        identities: dict[str, set[object]] = {}
+        for row in recorded.values():
+            identities.setdefault(row["file"], set()).add(row.get("check_identity"))
+        outdated = sum(
+            1
+            for path in keys
+            if path not in answered
+            and identity not in (named := identities.get(path, set()))
+            and named - {None}
+        )
+        return answered, outdated
 
     def record_passes(
-        self, keys: Mapping[str, str], entries: list[dict[str, Any]], operation_id: str
+        self,
+        keys: Mapping[str, str],
+        entries: list[dict[str, Any]],
+        operation_id: str,
+        identity: str | None,
     ) -> None:
-        """Save the first passes immediately. Merge quick batches in one
-        write on exit, checkpointing long checks at batch boundaries."""
+        """Save the first passes immediately, each with the check identity it passed
+        under. Merge quick batches in one write on exit, checkpointing long checks at
+        batch boundaries."""
         self._pending.update(
             {
-                keys[entry["file"]]: {**entry, "operation_id": operation_id}
+                keys[entry["file"]]: {
+                    **entry,
+                    "operation_id": operation_id,
+                    "check_identity": identity,
+                }
                 for entry in entries
                 if entry["status"] == "ok"
                 and "unchecked_packages" not in entry

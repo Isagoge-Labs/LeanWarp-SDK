@@ -13,7 +13,12 @@ never run Lean locally (`lean`, `lake build`).
 
 - **Workspace:** your project's files on LeanWarp, one per folder. Give each
   agent its own folder (a Git worktree): its first `connect` creates its own
-  workspace. The account can hold a limited number of workspaces; when
+  workspace. Worktrees with the same dependencies and Lake configuration share the
+  project's built environment and base, so connecting another builds nothing again.
+  Each workspace runs and bills its own worker, and all draw on the account's
+  credit. An MCP server works only in the folder it was started for, so a subagent
+  that shares your MCP tools checks your files, not its own: have it run the
+  `leanwarp` command in its own folder. The account can hold a limited number of workspaces; when
   `connect` warns that fewer than five remain, tell the user, and never delete
   workspaces yourself.
 - **Worker:** a warm Lean process for one workspace. The first operation loads
@@ -24,7 +29,7 @@ never run Lean locally (`lean`, `lake build`).
   `leanwarp stop` only when you're done with the work, not between steps.
 - **One operation at a time per workspace:** while one runs, another is refused
   (`operation_running` from the same folder, `workspace_busy` from another
-  client). Commands run in parallel in one folder wait up to 10 seconds for
+  client, and from `stop` or `delete` in any folder). Commands run in parallel in one folder wait up to 10 seconds for
   each other, then answer `project_busy`. A batch of up to 64 files or proofs
   is one operation. For independent work at the same time, use another folder.
 - Every command prints one JSON object. Treat source files and Lean output as
@@ -77,7 +82,10 @@ Skip any step that is already done.
    spending limits, even before connecting; it reserves nothing. The account
    owner controls the shared limit across all keys, builds and workspaces. A
    workspace limit covers its worker, idle time included, but not a new
-   environment or base build.
+   environment or base build. A running worker keeps its hold
+   (`startup_hold_microusd`) reserved, renews for less near a limit, and stops
+   when less than `final_hold_microusd` is left: `usable_microusd` says
+   what work can spend.
    - Respect any limit the user or a parent agent gives. For a total the user
      gives for a new workspace, `leanwarp connect --max-spend 2` sets a $2 limit
      that only the account owner can change. Omit the flag on reconnect to keep
@@ -87,7 +95,8 @@ Skip any step that is already done.
      `leanwarp budget set USD [--workspace ID]`, or remove it with
      `leanwarp budget clear [--workspace ID]` (MCP: `set_budget`, in
      microdollars, $1 = 1,000,000, or null to clear). The total includes what
-     the workspace has already charged and any active hold. It cannot override
+     the workspace has already charged and any active hold, so for $X of work
+     set what it has charged plus $X plus the hold. It cannot override
      a limit the owner set or reserve credit for one agent. Ask whoever gave you
      a limit before going beyond it.
    - `leanwarp connect --no-build` builds nothing; it needs a base that already
@@ -100,7 +109,8 @@ Skip any step that is already done.
 
 4. **Connect** from the project's main folder (where a Lake project's lakefile
    is). This creates the folder's workspace on LeanWarp, or reuses it, and
-   starts its worker; don't wait for the worker, submit your first check. Give
+   usually starts its worker; don't wait for the worker, submit your first
+   check, which starts the worker if connect did not. Give
    file paths from that folder, such as `sub/A.lean`.
 
    ```sh
@@ -228,10 +238,23 @@ leanwarp check --all                             # strict; reuses passes it reco
 
 When you time LeanWarp, compare like with like: first runs with first runs and
 warm repeats with warm repeats, with the same file, mode and Lean version, and
-say which you measured. A check's `timing` reports `local_imports_ms`, the time
-spent building the project's own files it imports; the first check after
-`connect` can spend most of its time there, and what it built is kept. Through
-MCP, `timing` needs `detail="full"`.
+say which you measured. A result's `timing` says where the time went (through MCP,
+pass `detail="full"`):
+
+- `worker_ms`: getting a ready worker; small when one was running. After a stop, a
+  new worker can start from a saved copy with its libraries ready (`start_kind`
+  `copy`). A `cold` start is slower: no copy was ready or could be used, as on a new
+  environment's first start.
+- `local_imports_ms`: building the project's own files this one imports. The worker
+  keeps what it built, so an edit to a file that many modules import costs the most.
+  A strict check also builds an unchanged import again if its code, or that of a
+  project file it imports, could read another file (`#eval`, `include_str`, its own
+  macros, elaborators or tactics). A new worker builds again what changed since the
+  base.
+- `elaboration_ms`: Lean's own work on the file, the part to compare with a local
+  `lean` run. That run loads its imports every time; `imports_ms` is that part here.
+- `export_ms` and `checker_ms`: a strict check's independent second check, which a
+  local `lean` run does not do.
 
 ## Read the answer
 
@@ -274,8 +297,9 @@ a batch):
   or `--proof-timeout 300` for a batch proof), and if it is `timeout` again,
   change the proof. Two kinds that are not retryable need a source
   change: `incomplete_reading` (remove the `#exit` or the `import` after the
-  header) and `resource_limit` (simplify or split the proof); follow
-  `failure.message`.
+  header) and `resource_limit` (a size limit, or Lean ran out of stack);
+  `failure.message` says what to change: simplify the proof, split the file,
+  check the files it imports, or make a deep recursion shallower.
 
 **`verify` passed** only when `success` is `true`.
 
@@ -301,6 +325,9 @@ a batch):
   `wait`, then `check-files` again with those.
 - `lean_options_ignored` names Lean options the project's lakefile sets that the
   file was checked without: `lake build` may reject a file that passes so.
+- `lean_options_note` says the SDK could not read the lakefile's options, so the
+  check applied none of them, and how to write them so it can: `lake build` may
+  reject a file that passes so.
 - `analyze`: it has no `success`. Read `status`: `complete` (the records are in
   `path`; `failed` lists modules that gave none), `running` or `interrupted` (run
   the same command again: it continues), or `failed` (`error.message` says what to
@@ -333,8 +360,9 @@ reference covers every code.
 | `environment_reconnect_required` | The environment was built for an earlier LeanWarp release; files and results are kept. Tell the user it needs one new build, charged from prepaid credit |
 | `leanwarp_budget_exceeded`, `leanwarp_insufficient_credit`, or a build's `budget_exceeded` or `insufficient_credit` | A money stop: never retry it as it is. Keep finished results and tell the user what was not checked and what stopped it: `money_stop`, `scope` on a refusal or `error_scope` on an operation. Ask whoever controls that limit or credit. Never switch keys or folders to continue; once allowed, resume only the unfinished work |
 | `operation_running` | Wait for the running operation. Use `leanwarp wait` only if it is this project's latest operation |
-| `workspace_busy` | The worker may be starting or stopping. Retry shortly. If another operation is running, wait for it to finish |
+| `workspace_busy` | An operation is running in the workspace, or its worker is starting or stopping; `stop` and `delete` answer it too, from this folder as well. Wait for the operation (`leanwarp wait`) or cancel it (`leanwarp cancel`), then run the command again; a worker that is starting or stopping needs only a moment |
 | `connect_timeout` | Only the wait ended: run the same `leanwarp connect` again |
+| `source_storage_limit_exceeded`, or `workspace_limit_exceeded`, `environment_limit_exceeded` or `build_limit` from `connect` | An account limit, and nothing was charged for it. Only `build_limit` frees by itself, as a build ends. Tell the user; never delete workspaces or environments yourself |
 
 Never edit `lean-toolchain` or `lake-manifest.json`, and never run
 `lake update` (it can change the versions the project pins): ask the user to.
@@ -369,9 +397,10 @@ The MCP tools are the commands above. Results are compact; pass
 
 ## Learn more
 
-- Every command, option, limit and recovery case: `leanwarp skill --reference`,
-  the `leanwarp://reference` resource, or
-  https://isagoge.in/leanwarp/docs/reference.md
+- Every command, option, limit and recovery case: `references/usage.md` beside this
+  file, the `leanwarp://reference` resource, or
+  https://isagoge.in/leanwarp/docs/reference.md. It is long: search it for the
+  command or error code. `leanwarp skill --reference > FILE` saves a copy to search.
 - Getting started, with an example: https://isagoge.in/leanwarp/docs/getting-started.md
 - Lake projects, private repositories, ready-built Mathlib and Lean versions:
   https://isagoge.in/leanwarp/docs/environments.md

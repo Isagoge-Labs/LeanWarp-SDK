@@ -178,6 +178,37 @@ def test_block_waits_past_the_inline_limit_until_the_operation_ends(project, cap
     assert result["state"] == "completed" and code == 0
 
 
+@pytest.mark.parametrize(
+    ("early", "answer", "said"),
+    [("on", "stopped", True), ("on", "starting", False), ("off", "stopped", False)],
+)
+def test_connect_says_when_the_first_command_starts_the_worker(
+    project, capsys, monkeypatch, early, answer, said
+):
+    root, service = project
+    monkeypatch.delenv("CI")
+    monkeypatch.setenv("LEANWARP_EARLY_START", early)
+    handle = service.handle
+    stopped = {"state": "stopped", "updated_at": "2026-12-04T00:00:00Z"}
+
+    def start(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/workspaces/w/start"):
+            # LeanWarp declines a start when few workers can start at once.
+            return httpx.Response(202, json={"workspace_id": "w", "state": answer})
+        response = handle(request)
+        if path.endswith(("/workspaces", "/workspaces/w")) and response.is_success:
+            return httpx.Response(response.status_code, json={**response.json(), **stopped})
+        return response
+
+    monkeypatch.setattr(service, "handle", start)
+    code = cli.main(["--project", str(root), "connect"])
+    output = capsys.readouterr()
+    connected = json.loads(output.out.splitlines()[-1])
+    assert (code, connected["state"]) == (0, answer if early == "on" else "stopped")
+    assert ("your first command starts it" in output.err) is said
+
+
 def test_queue_progress_identifies_a_start_at_connect_only(project, capsys, monkeypatch):
     root, service = project
     run(root, capsys, "connect")
@@ -427,6 +458,18 @@ def test_check_all_reads_the_project_once_and_stops_on_an_edit(project, capsys, 
             f"batches: {left}F003.lean still waits to be checked again alone. Run "
             "`leanwarp check --all` again without editing this folder meanwhile"
         )
+        # Every file has its row: those never sent say so, and why.
+        unsent = [row for row in report["results"] if row["status"] == "not_checked"]
+        assert len(report["results"]) == 130 and len(unsent) == report["not_checked"]
+        assert all(
+            row["failure"]
+            == {
+                "kind": "not_reported",
+                "retryable": True,
+                "message": "This run stopped before it sent this file; `stopped` says why.",
+            }
+            for row in unsent
+        )
         if edit != "elsewhere":
             changed = {"between": "F007.lean", "during": "F064.lean"}.get(edit, "F129.lean")
             assert len(reads) > 130 and set(reads[130:]) == {changed}
@@ -550,27 +593,80 @@ def test_check_all_does_not_accept_inconsistent_batch_results(project, capsys, f
     assert code == 4
     assert (report["status"], report["success"], report["decided"]) == ("incomplete", False, False)
     assert report["passed"] == 6 and report["not_checked"] == 64
-    assert {entry["file"] for entry in report["results"]} == {
+    # Each file of the batch that does not count has a row saying so.
+    rows = {entry["file"]: entry for entry in report["results"]}
+    assert len(rows) == 70
+    assert {name for name, row in rows.items() if row["status"] == "ok"} == {
         f"F{n:03}.lean" for n in range(64, 70)
+    }
+    assert {row["failure"]["kind"] for row in rows.values() if row["status"] == "not_checked"} == {
+        "not_reported"
     }
 
 
-def test_check_all_preserves_valid_partial_results_in_any_order(project, capsys):
+@pytest.mark.parametrize("ending", [None, "outlived", "capped"])
+def test_check_all_preserves_valid_partial_results_in_any_order(
+    project, capsys, monkeypatch, ending
+):
     root, service = project
     service.check_identity = "same"
     many_files(root, 70)
     run(root, capsys, "connect")
-    plain = service._results
+    plain, submitted = service._results, service._submit
+    # Capped, two files time out among the others, and the cap stops the second's check
+    # alone, after the first's.
+    timeouts = 2 if ending == "capped" else 1
 
     def partial(body):
         result = plain(body)
         if service.batches == 1:
-            result.update(status="incomplete", passed=63, timed_out=1)
-            result["results"][0]["status"] = "timeout"
+            result.update(status="incomplete", passed=64 - timeouts, timed_out=timeouts)
+            for row in result["results"][:timeouts]:
+                row["status"] = "timeout"
+        if service.batches == 3 and ending == "capped":
+            # F000.lean's look alone gives no verdict: its timeout stands, the look done.
+            result.update(status="incomplete", passed=0, infrastructure_failures=1)
+            result["results"][0]["status"] = "infrastructure_failure"
+        if service.batches == 3 and ending == "outlived":
+            # The check alone outlives the run's wait.
+            service.pending_polls = 1_000_000
         result["results"].reverse()
         return result
 
-    service.result_for = partial
+    def capped(body: dict[str, Any]) -> dict[str, Any]:
+        operation = submitted(body)
+        if ending == "capped" and service.batches == 4:
+            operation.update(state="failed", error_code="leanwarp_budget_exceeded", result=None)
+        return operation
+
+    service.result_for, service._submit = partial, capped
+    if ending == "capped":
+        code, report = run(root, capsys, "check", "--all")
+        # F000.lean had its look alone; F001.lean's, which the cap stopped, is what is left.
+        assert service.batches == 4 and report["stopped"].startswith("leanwarp_budget_exceeded")
+        assert (
+            "Finished: 69 file(s), each with its row in `results`. Left: 1, 1 of them to "
+            "check again alone; run" in report["stopped"]
+        )
+        assert (report["passed"], report["timed_out"]) == (68, 2)
+        return
+    if ending == "outlived":
+        monkeypatch.setattr(session_module, "_BLOCK_GRACE_SECONDS", 0.5)
+        code, report = run(root, capsys, "check", "--all", "--execution-timeout", "1")
+        # Its row says the check runs, for `wait` to collect, and counts it unchecked.
+        assert code == 3 and report["running"] == report["operations"][2]["operation_id"]
+        assert (report["passed"], report["timed_out"], report["not_checked"]) == (69, 0, 1)
+        (row,) = [entry for entry in report["results"] if entry["status"] != "ok"]
+        assert (row["file"], row["failure"]["kind"]) == ("F000.lean", "not_reported")
+        assert not row["failure"]["retryable"] and report["running"] in row["failure"]["message"]
+        assert row["previous_attempts"] == [
+            {
+                "operation_id": report["operations"][0]["operation_id"],
+                "status": "timeout",
+                "reason": "timeout",
+            }
+        ]
+        return
     code, report = run(root, capsys, "check", "--all")
     # The file that timed out among the others is checked again alone, and passes.
     assert code == 0 and report["success"] is True and service.batches == 3
@@ -772,15 +868,21 @@ def sent_batches(service: CIService) -> list[list[str]]:
     ]
 
 
-@pytest.mark.parametrize("stop", [None, "cap"])
-def test_check_all_sends_the_files_a_time_limit_cut_off_again(project, capsys, stop):
+@pytest.mark.parametrize("stop", [None, "cap", "running"])
+def test_check_all_sends_the_files_a_time_limit_cut_off_again(project, capsys, monkeypatch, stop):
     """A batch's time limit cut off 47 of 64 files: they go again as one batch, and
     in smaller ones each time they are cut off again. Each file is counted once."""
     root, service = project
     many_files(root, 70)
     run(root, capsys, "connect")
-    service.result_for = timed({}, 17)
+    answer = timed({}, 17)
     submitted = service._submit
+
+    def answered(body: dict[str, Any]) -> dict[str, Any]:
+        if stop == "running" and len(body["payload"]["files"]) == 47:
+            # The first batch sent again outlives the run's wait.
+            service.pending_polls = 1_000_000
+        return answer(body)
 
     def capped(body: dict[str, Any]) -> dict[str, Any]:
         operation = submitted(body)
@@ -789,8 +891,14 @@ def test_check_all_sends_the_files_a_time_limit_cut_off_again(project, capsys, s
             operation.update(state="failed", error_code="leanwarp_budget_exceeded")
         return operation
 
+    service.result_for = answered
+
     service._submit = capped
-    code, report = run(root, capsys, "check", "--all")
+    waiting: tuple[str, ...] = ()
+    if stop == "running":
+        monkeypatch.setattr(session_module, "_BLOCK_GRACE_SECONDS", 0.5)
+        waiting = ("--execution-timeout", "1")
+    code, report = run(root, capsys, "check", "--all", *waiting)
     names = [f"F{n:03}.lean" for n in range(70)]
     if stop is None:
         # 17 fit; the 47 cut off go alone, then in halves of the batch cut off again.
@@ -804,12 +912,29 @@ def test_check_all_sends_the_files_a_time_limit_cut_off_again(project, capsys, s
         ]
         assert code == 0 and report["success"] is True
         assert (report["passed"], report["not_checked"]) == (70, 0)
-    else:
+    elif stop == "cap":
         # The cap stops the batches there: the 17 it finished count, the 30 it did not
         # reach keep their rows from the batch that cut them off. Nothing is sent again.
         assert sent_batches(service) == [names[:64], names[64:], names[17:64]]
         assert code == 4 and report["stopped"].startswith("leanwarp_budget_exceeded")
         assert (report["passed"], report["not_checked"]) == (40, 30)
+    else:
+        # Its files say so, for `wait` to collect, not to send again; their cut-off stays
+        # as an earlier attempt.
+        assert sent_batches(service) == [names[:64], names[64:], names[17:64]]
+        assert code == 3 and (report["passed"], report["not_checked"]) == (23, 47)
+        first, _, running = (op["operation_id"] for op in report["operations"])
+        assert report["running"] == running
+        rows = [row for row in report["results"] if row["status"] != "ok"]
+        assert [row["file"] for row in rows] == names[17:64]
+        assert all(
+            row["failure"]["kind"] == "not_reported"
+            and row["failure"]["retryable"] is False
+            and running in row["failure"]["message"]
+            and row["previous_attempts"]
+            == [{"operation_id": first, "status": "not_checked", "reason": "time_limit"}]
+            for row in rows
+        )
     # One row for each file: the last batch's that decided it.
     assert sorted(row["file"] for row in report["results"]) == names
     assert not any(row.get("rechecked") for row in report["results"])
@@ -909,6 +1034,10 @@ def test_check_all_reports_an_operation_that_outlived_its_wait(project, capsys, 
     second = report["operations"][-1]["operation_id"]
     assert report["running"] == second != report["operations"][0]["operation_id"]
     assert (report["passed"], report["not_checked"]) == (64, 66)
+    # The batch still running is for `wait`, not to send again; the files never sent are.
+    unreported = [row["failure"] for row in report["results"] if row["status"] == "not_checked"]
+    assert [failure["retryable"] for failure in unreported].count(False) == 64
+    assert [f["retryable"] for f in unreported if second not in f["message"]] == [True, True]
     # As last read, never as submitted, with how long the run waited for it.
     shown = report["operations"][-1]
     assert shown["state"] == ("unknown" if ended == "refused" else "running")
@@ -1393,46 +1522,33 @@ def test_budget_commands_work_outside_a_project_and_a_money_stop_names_its_limit
     assert shown["retryable"] is False
 
 
-def test_a_whole_project_check_says_when_fewer_checks_run_at_once_than_usual(
+def test_a_whole_project_check_says_what_is_left_to_spend_not_the_capacity_note(
     project, capsys, monkeypatch
 ):
+    """Connect's `capacity_note` leaves a run of checks nothing to act on, so it is not
+    repeated; the spending note still is, read beside the run."""
     root, service = project
     assert run(root, capsys, "connect")[0] == 0
     service.capacity_note = "fewer checks at once"
-    stalled, read = threading.Event(), queue.Queue[threading.Thread]()
+    read = queue.Queue[threading.Thread]()
     check_all = ProjectSession.check_all
-
-    def before_the_result(note: Any) -> Any:
-        """`note`, read and written before the whole-project check's result is ready."""
-
-        def reading(self: ProjectSession) -> Any:
-            try:
-                return note(self)
-            finally:
-                read.put(threading.current_thread())
-
-        return reading
 
     def outlasting(self: ProjectSession, **kwargs: Any) -> Any:
         result = check_all(self, **kwargs)
         read.get(timeout=5).join(5)
         return result
 
+    def little_left(_: ProjectSession) -> str:
+        try:
+            return "little left"
+        finally:
+            read.put(threading.current_thread())
+
     monkeypatch.setattr(ProjectSession, "check_all", outlasting)
-    monkeypatch.setattr(ProjectSession, "spending_note", lambda _: stalled.wait(30) and None)
-    monkeypatch.setattr(
-        ProjectSession, "capacity_note", before_the_result(ProjectSession.capacity_note)
-    )
-    for arguments, said in ((("check", "Main.lean"), False), (("check", "--all"), True)):
-        code = cli.main(["--project", str(root), *arguments])
-        assert code in (0, 1, 4)
-        assert ("leanwarp: fewer checks at once" in capsys.readouterr().err) is said
-    # Nor does a stalled capacity note hold up the spending note.
-    monkeypatch.setattr(ProjectSession, "spending_note", before_the_result(lambda _: "little left"))
-    monkeypatch.setattr(ProjectSession, "capacity_note", lambda _: stalled.wait(30) and None)
+    monkeypatch.setattr(ProjectSession, "spending_note", little_left)
     assert cli.main(["--project", str(root), "check", "--all"]) in (0, 1, 4)
-    assert capsys.readouterr().err.count("leanwarp: little left") == 1
-    stalled.set()
+    said = capsys.readouterr().err
+    assert said.count("leanwarp: little left") == 1 and "fewer checks at once" not in said
 
 
 @pytest.mark.parametrize("arguments", [("Main.lean",), ("--all",)])
@@ -1504,17 +1620,20 @@ def test_a_batch_the_spending_cap_stopped_shows_the_rows_it_kept(
     """Its rows count where the API keeps them; an API that keeps none leaves every
     file of the batch `not_checked`. Either way the batches stop there."""
     root, service = project
+    # A Lake project, which can hold a file no check names.
+    (root / "lakefile.toml").write_text('name = "p"\n')
+    (root / "lake-manifest.json").write_text('{"version":"1.1.0","name":"p","packages":[]}')
     for name in ("A", "Bad", "Zeta", "Zoo"):
         (root / f"{name}.lean").write_text(f"theorem {name.lower()} : True := trivial\n")
     monkeypatch.setattr(session_module, "MAX_BATCH_FILES", 3)
     catalog = {"default_resource_profile": "standard", "resources": [
         {"name": "standard", "hold_microusd": 222_672, "minute_microusd": 11_898}]}  # fmt: skip
     monkeypatch.setattr(LeanWarpCloud, "resources", lambda _: catalog)
-    # A cap of 1.35 holds, as the tester's, with one held: said at connect, and before
+    # A cap of 1.35 holds, with one held: said at connect, and before
     # each strict check.
     service.held = service.startup_hold = 222_672
     code, connected = run(root, capsys, "connect", "--max-spend", "0.3")
-    assert code == 0 and "only $0.077328 is available" in connected["spending_note"]
+    assert code == 0 and "can spend $0.077328 more before it stops" in connected["spending_note"]
     recorded = json.loads(BUDGET_STOPPED.read_text())
     submitted = service._submit
 
@@ -1556,7 +1675,7 @@ def test_a_batch_the_spending_cap_stopped_shows_the_rows_it_kept(
     service._budget = budget  # type: ignore[method-assign]
     output = capsys.readouterr()
     shown = json.loads(output.out.splitlines()[-1])
-    assert output.err.startswith("leanwarp: only $0.077328 is available for new work")
+    assert output.err.startswith("leanwarp: this workspace's worker is running and can spend")
     # check-files shows the failure with the rows it kept, and no verdict.
     assert code == 4
     assert (shown["state"], shown["error_code"]) == ("failed", "leanwarp_budget_exceeded")
@@ -1573,8 +1692,9 @@ def test_a_batch_the_spending_cap_stopped_shows_the_rows_it_kept(
     # Which limit, and who changes it: here the account owner's, through the dashboard.
     assert (shown["money_stop"]["limit"], shown["money_stop"]["changed_by"]) == (
         "workspace",
-        "owner or agent",
+        "owner",
     )
+    assert "only the account owner changes this workspace's limit" in shown["money_stop"]["next"]
     # By how much, as of a read after the stop: what is left against what a start needs.
     now = shown["money_stop"]["now"]
     assert (now["available_microusd"], now["needed_microusd"], now["shortfall_microusd"]) == (
@@ -1582,8 +1702,21 @@ def test_a_batch_the_spending_cap_stopped_shows_the_rows_it_kept(
         "222672",
         "145344",
     )
+    assert now["summary"].endswith(
+        "is available under the workspace's limit; starting this workspace's worker needs "
+        "$0.222672, $0.145344 more than is available, and a running one stops when less than "
+        "$0.222672 is left. The $0.077328 left cannot be used until the workspace's limit is "
+        "raised."
+    )
 
-    sent = len(service.receipts)
+    # For check --all, a file no run checks, and Main.lean timed out among the others: its
+    # check alone, after the batches, is one the stop leaves undone.
+    (root / "scripts").mkdir()
+    (root / "scripts/run-it.lean").write_text("theorem b : True := trivial\n")
+    batch = recorded["result"]["result"]
+    batch["results"][2] = {"file": "Main.lean", "status": "timeout", "diagnostics": []}
+    batch.update(not_checked=0, timed_out=1)
+    sent = sum(key.startswith("operations:") for key in service.receipts)
     # Priced against the workspace the batch ran on, not whichever the journal names.
     pricing, priced = [], session_module.ProjectSession.priced
 
@@ -1595,27 +1728,69 @@ def test_a_batch_the_spending_cap_stopped_shows_the_rows_it_kept(
     code, report = run(root, capsys, "check", "--all")
     assert pricing == ["w"]
     # One batch was sent: the cap would refuse the rest and any second look.
-    assert len(service.receipts) == sent + 1
+    assert sum(key.startswith("operations:") for key in service.receipts) == sent + 1
     assert report["stopped"].startswith("leanwarp_budget_exceeded: This workspace has reached")
-    counts = [report[name] for name in ("passed", "failed", "not_checked")]
-    finished = 2 if kept else 0
+    counts = [report[name] for name in ("passed", "failed", "not_checked", "timed_out")]
+    # Left: the files never reached, and Main.lean's undone second try; not run-it.lean.
     assert report["stopped"].endswith(
-        f"cannot change it. Finished: {finished} file(s), each with its row in `results`. "
-        f"Not checked: the other {5 - finished}; run `leanwarp check --all` again once "
-        "the limit or the credit that stopped it allows (`money_stop` says which, and who "
-        "changes it)"
+        "cannot change it. Finished: 2 file(s), each with its row in `results`. Left: 3, 1 "
+        "of them to check again alone; run `leanwarp check --all` again once the limit or "
+        "the credit that stopped it allows (`money_stop` says which, and who changes it). "
+        "`cannot_check` lists 1 more that no run checks"
+        if kept
+        else "cannot change it. Finished: 0 file(s), each with its row in `results`. Left: "
+        "5; run `leanwarp check --all` again once the limit or the credit that stopped it "
+        "allows (`money_stop` says which, and who changes it). `cannot_check` lists 1 more "
+        "that no run checks"
     )
     assert report["money_stop"]["limit"] == "workspace"
     assert report["money_stop"]["now"]["shortfall_microusd"] == "145344"
+    # Every file has its row: those the stop left unchecked say why.
+    reasons = {
+        row["file"]: (row["status"], row.get("failure", {}).get("kind"))
+        for row in report["results"]
+    }
+    unsent = ("not_checked", "not_reported")
+    assert {name: reasons[name] for name in ("Zeta.lean", "Zoo.lean")} == dict.fromkeys(
+        ("Zeta.lean", "Zoo.lean"), unsent
+    )
+    # Not to be sent again as they are: only once the limit allows.
+    assert not any(row["failure"]["retryable"] for row in report["results"][-2:])
+    assert reasons.pop("scripts/run-it.lean") == ("not_checked", "module_path")
     if kept:
-        assert counts == [1, 1, 3] and code == 1
-        assert [(row["file"], row["status"]) for row in report["results"]] == [
-            ("A.lean", "ok"),
-            ("Bad.lean", "error"),
-            ("Main.lean", "not_checked"),
+        assert counts == [1, 1, 3, 1] and code == 1
+        assert [reasons[name][0] for name in ("A.lean", "Bad.lean", "Main.lean")] == [
+            "ok",
+            "error",
+            "timeout",
         ]
     else:
-        assert counts == [0, 0, 5] and code == 4 and report["results"] == []
+        assert counts == [0, 0, 6, 0] and code == 4 and set(reasons.values()) == {unsent}
+
+
+def test_a_lakefile_whose_options_cannot_be_read_is_named_by_every_check(project, capsys):
+    """Options the SDK cannot read apply to no check: every result says so in
+    `lean_options_note`, its compact form too, and stderr in one line naming the
+    lakefile. The verdict and the exit code stay the check's."""
+    from leanwarp_cloud.compact import compact
+
+    root, _ = project
+    (root / "lake-manifest.json").write_text('{"version":"1.1.0","name":"p","packages":[]}')
+    (root / "lakefile.lean").write_text(
+        "import Lake\nopen Lake DSL\npackage p where\n"
+        "  leanOptions := #[⟨`autoImplicit, false⟩, ⟨`maxRecDepth, depth⟩]\n"
+    )
+    assert run(root, capsys, "connect")[0] == 0
+    for arguments in (("check", "Main.lean"), ("check-files", "Main.lean"), ("check", "--all")):
+        code = cli.main(["--project", str(root), *arguments])
+        said = capsys.readouterr()
+        shown = json.loads(said.out.splitlines()[-1])
+        note = shown["lean_options_note"]
+        assert (code, shown["success"]) == (0, True)
+        assert note.startswith("LeanWarp could not read the Lean options lakefile.lean sets")
+        assert said.err.count(f"leanwarp: {note}\n") == 1
+        if arguments[1] != "--all":
+            assert compact(shown)["lean_options_note"] == note
 
 
 def test_a_batch_runs_once_for_each_librarys_options(project, capsys, monkeypatch):
@@ -1672,6 +1847,8 @@ def test_a_batch_runs_once_for_each_librarys_options(project, capsys, monkeypatc
             (["Q.lean", "Q/Bad.lean"], q),
         ]
         assert (code, report["passed"], report["failed"]) == (1, 3, 2)
+        # Options it read and left out are named on their rows alone.
+        assert "lean_options_note" not in report
         assert {row["file"]: row.get("lean_options_ignored") for row in report["results"]} == {
             "Main.lean": ["autoImplicit"],
             **dict.fromkeys(("P.lean", "P/Bad.lean", "Q.lean", "Q/Bad.lean")),

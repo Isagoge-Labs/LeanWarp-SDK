@@ -377,8 +377,11 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
         """Show what new work can spend now, in microdollar strings ($1 = 1000000): under
         the account's shared limit (null when Unlimited), this project's workspace limit
         (or workspace_id's) and prepaid credit, with who can change each limit. Call it
-        before long or parallel work; builds and idle workers count too. A snapshot:
-        it reserves nothing. Works before connecting and while a build runs."""
+        before long or parallel work; builds and idle workers count too. A running
+        worker keeps its hold (startup_hold_microusd) reserved, renews for less near a
+        limit, and stops when less than final_hold_microusd is left: usable_microusd is
+        what work can spend. A snapshot: it
+        reserves nothing. Works before connecting and while a build runs."""
         return session().budget(workspace_id=workspace_id)
 
     @server.tool(annotations=write)
@@ -388,7 +391,8 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
         workspace_id: str | None = None,
     ) -> dict[str, Any]:
         """Set a task limit on this project's workspace (or workspace_id's): its total in
-        microdollars, what it has charged included; null clears it. Only a limit an agent
+        microdollars, what it has charged included, so for $X of work set what it has
+        charged plus $X plus the worker's hold; null clears it. Only a limit an agent
         set can be changed: one the account owner set is refused (limit_protected), and
         the shared limit is the owner's alone. Ask whoever gave you your budget before
         going beyond it."""
@@ -413,7 +417,8 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
         build: bool | None = None,
     ) -> dict[str, Any]:
         """Connect this project. A new environment build uses prepaid credit.
-        Before connecting, see doctor's build_example for past costs and times.
+        Before connecting, see doctor's build_example: this project's size, what a
+        base build is charged for, and how long past builds took.
 
         A Lake project's own files are built with it once, as its base: the first
         connect builds the base named default, later ones use it, and the workspace
@@ -818,7 +823,7 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
         wait_seconds: float = DEFAULT_WAIT_SECONDS,
         detail: Detail = "compact",
     ) -> dict[str, Any]:
-        """Replace theorem proofs with shorter tactic proofs; call apply to write the file.
+        """Replace theorem proofs, `sorry` too, with shorter tactic proofs; apply writes them.
 
         Each candidate is kept only if the whole file still checks with it and it is
         at least min_reduction_bytes shorter. timeout_ms bounds each attempt's time on

@@ -2,6 +2,108 @@
 
 Update an installed SDK with `leanwarp update`.
 
+## 0.2.20
+
+- LeanWarp checks a file of up to 8 MiB, as the file limits allow; it refused one past about
+  2 MB. Lean's time limit usually binds first, and the reference says how long a large file
+  takes. `verify-target` takes a file of up to 1 MiB and refuses a larger one with
+  `resource_limit`, not retryable; it answered `internal`. A file Lean runs out of stack on,
+  as with a deep recursion in `#eval`, is `resource_limit`, not retryable, and its message
+  says what to change; it was `internal` and retryable.
+- LeanWarp requires 0.2.19: older SDKs are refused new work with
+  `sdk_upgrade_required`; run `leanwarp update`.
+- A `lakefile.lean` that writes an option's value with its type, as
+  `⟨`maxRecDepth, (2000 : Nat)⟩`, has its options read; Booleans and strings too.
+  Such a value left every option of the lakefile unread, so a check could pass a file
+  `lake build` rejects. When the SDK cannot read a lakefile's options, every check's
+  result says so in `lean_options_note`, which names the lakefile and how to write
+  them, and the CLI repeats it on stderr. The verdict is unchanged.
+- When a limit or the credit stops `check --all`, `stopped` counts what is left: the
+  files no batch reached and those whose check alone after a time-out did not run. It
+  counted the files no run can check (`cannot_check`), which it now names apart, and
+  left out those second tries. When a project file changes during the run, the files
+  `stopped` says were not checked leave out `cannot_check` too.
+- A file `check --all` sent again after a batch's time limit, whose batch still runs
+  as the run ends, says so and is not `retryable`, as is a file whose check alone
+  still runs; they kept a `retryable` row from before. The earlier attempt stays in
+  `previous_attempts`.
+- The reference says that `simplify-proofs` and `repair-proofs` keep about the last
+  quarter of their time for the final checks, so `operation_timed_out` can come well
+  before `--execution-timeout` is used up, and that an analysis reports `metrics`
+  where other results have `timing`.
+- `check --all` gives every file a row. One that no batch reported on, as when an edit
+  stopped the run, is `not_checked` with `failure.kind` `not_reported` and says why;
+  it was counted in `not_checked` without a row.
+- A spending cap below the worker's hold is refused with a cap that leaves room for
+  work, the hold and an hour of the worker, and why: each start needs the hold free,
+  so a cap just above it soon refuses restarts. It advised the hold alone.
+- A Lake project whose lakefile requires no package and sets no `packagesDir` needs no
+  `lake-manifest.json`:
+  the SDK sends the lock Lake would write for it, and says so as `connect` builds.
+- A file a command names that the workspace will not hold is refused before anything
+  is sent, for one file's commands as for `check-files`; one this folder does not
+  have either is said to be missing, with the closest file name when one is close.
+- `doctor` and `connect` say when `lean-toolchain` names a release without its `v`,
+  such as `leanprover/lean4:4.37.0`.
+- Plain files over what a workspace holds hear first what they can do; a size in
+  bytes says it counts the files as stored, as JSON text.
+- `check --all` no longer repeats `connect`'s `capacity_note` on stderr: a run of
+  checks could do nothing with it.
+- While this workspace's worker runs, `spending_note` says what it can still spend
+  before it stops, not that new work has nothing available: about 50 commands near a
+  cap warned so and then ran. A money stop's `now.summary` says plainly what a start
+  needs and how much more that is than what is available, and that the rest of the cap
+  cannot be used until the limit is raised; for a limit only the owner changes,
+  `changed_by` says `owner`, where it said "owner or agent".
+- `connect` says on stderr when it left the worker stopped, as when few workers can
+  start at once: the first command starts it. The docs say `connect` usually starts it.
+- The skill says that `stop` and `delete` answer `workspace_busy` while an operation
+  runs or a worker starts: wait for the operation or cancel it, then stop.
+- `simplify-proofs` help and the reference say that it fills a `sorry` too.
+- The reference documents the start fields in `timing` (`start_kind` and the parts of
+  a cold start).
+- `budget` gives `usable_microusd`, what work can spend before the workspace's
+  worker stops, and says why that can be less than what is available: a running worker
+  keeps its hold (its next few minutes at its highest rate) reserved, renews for less
+  near a limit, and stops when less than `final_hold_microusd` (its last minute or so)
+  is left. `spending_note` says when a running worker stops, and a money stop's `now`
+  what the worker needs left to start and to keep running;
+  they spoke of a next "increment", which read as small.
+- `check --all` says when files it checked again had passes recorded only under
+  another check identity, as after a LeanWarp release or on a new environment:
+  `cache_outdated` counts them, and `note` says why. Passes recorded
+  before this release carry no identity, so the first such change after it still
+  goes unsaid.
+- `doctor`'s `build_example`, which `connect` repeats before a base build, gives the
+  project's own Lean files and their size, says that a build is charged for worker
+  time that grows with the modules it builds, and says when no past build was as
+  large. It gave the same past builds for every project.
+- The SDK refuses a sync over what a workspace may hold over its base (1,024 paths
+  and 4 MiB as stored) by the service's own values, which `connect` and `status`
+  read, so a raise of that limit reaches this release without an update. Until a
+  connect or status has read them, it uses its own.
+- The reference says that `exports` leaves out private, auxiliary and
+  compiler-generated declarations, and how to include private ones, and how to read
+  an analysis's records from the CLI and Python.
+- `analyze exports` gives each `doc` without the whitespace before its `-/`: on Lean
+  before 4.36, most ended in a space or a line break.
+- `connect` is refused before it uploads or builds anything when the account holds as
+  many workspaces or environments as it may, or is building 4 environments at once:
+  `workspace_limit_exceeded`, `environment_limit_exceeded` or `build_limit`. It was
+  refused only after the upload, and for workspaces after a base build it had paid for.
+- Full stored source is refused with `source_storage_limit_exceeded`, which says that
+  waiting does not free it: delete files or workspaces. It came as
+  `source_history_limit_exceeded` with an hour's `Retry-After`.
+- Limit refusals state the limit and what to do next: request size, operation input and
+  result, uploads, a build's 3 hours, a path dependency's 20,000 files and 512 MiB.
+  Environment and repository limits no longer offer a raise no account can have.
+- The reference's limits table adds environments, builds at once, the build time, path
+  dependencies, operation input and result, request size and private repositories.
+- An analysis that credit or a spending limit stops returns the modules it finished
+  last: its worker could stop before they were read, and they were counted as `lost`.
+  Processes an analyzer starts now end with its analysis, also those that leave its
+  process group or session.
+
 ## 0.2.19
 
 - LeanWarp requires 0.2.18: older SDKs are refused new work with

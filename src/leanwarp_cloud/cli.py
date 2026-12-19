@@ -28,6 +28,7 @@ from .client import (
 )
 from .config import (
     credentials_path,
+    early_start_enabled,
     feedback_enabled,
     load_client,
     save_credentials,
@@ -196,27 +197,24 @@ def _warn(note: str) -> None:
         sys.stderr.flush()
 
 
-def _warn_notes(project: ProjectSession, *, capacity: bool = False) -> Callable[[], None]:
+def _warn_notes(project: ProjectSession) -> Callable[[], None]:
     """One line on stderr during a long check when what new work can spend is less than
-    the worker's next hold (see `ProjectSession.spending_note`), and, for ``capacity``,
-    a run of several checks at once, one when the project's libraries leave less room
-    than usual for them (`ProjectSession.capacity_note`). Each is read on its own
+    the worker's next hold (see `ProjectSession.spending_note`), read on its own
     thread beside the check, which it never holds up, and written once read. Returns
-    what ends them once the command's result is ready, waiting for nothing: a note
+    what ends it once the command's result is ready, waiting for nothing: a note
     still being read then is dropped."""
     settled = threading.Event()
 
-    def warn(read: Callable[[], str | None]) -> None:
+    def warn() -> None:
         try:
-            note = read()
+            note = project.spending_note()
         except RuntimeError:
             # A read begun once the finished command closed its client.
             return
         if note is not None and not settled.is_set():
             _warn(note)
 
-    for read in (project.spending_note, *((project.capacity_note,) if capacity else ())):
-        threading.Thread(target=warn, args=(read,), name="leanwarp-note", daemon=True).start()
+    threading.Thread(target=warn, name="leanwarp-note", daemon=True).start()
     return settled.set
 
 
@@ -316,6 +314,16 @@ def _warn_left_out_modules(connected: Mapping[str, Any]) -> None:
     # A note for whoever watches: a stream that cannot take it changes nothing.
     with contextlib.suppress(OSError, ValueError):
         sys.stderr.write(line)
+        sys.stderr.flush()
+
+
+def _warn_not_started(connected: Mapping[str, Any]) -> None:
+    """One line on stderr when connect asked for the worker and it is still stopped: when
+    few workers can start at once, LeanWarp leaves the start to the first command."""
+    if not early_start_enabled() or connected.get("state") != "stopped":
+        return
+    with contextlib.suppress(OSError, ValueError):
+        sys.stderr.write("leanwarp: the worker did not start yet; your first command starts it\n")
         sys.stderr.flush()
 
 
@@ -704,8 +712,8 @@ def parser() -> argparse.ArgumentParser:
         (
             "simplify-proofs",
             "simplifications",
-            "replace theorem proofs with shorter ones that still check; "
-            "`leanwarp apply` writes the new file",
+            "replace theorem proofs, a `sorry` included, with shorter ones that still "
+            "check; `leanwarp apply` writes the new file",
         ),
         (
             "repair-proofs",
@@ -1052,6 +1060,8 @@ def _emit(value: object) -> None:
             if startup_in_queue(value):
                 sys.stderr.write(_STARTUP_NOTE)
             if note := simplification_note(value):
+                sys.stderr.write(f"leanwarp: {note}\n")
+            if isinstance(note := value.get("lean_options_note"), str):
                 sys.stderr.write(f"leanwarp: {note}\n")
         value = noted(value)
     # CLI reports are JSON trees. Avoid rechecking every declaration and its
@@ -1410,6 +1420,7 @@ def main(argv: list[str] | None = None) -> int:
                     progress=_build_progress(project.root),
                 )
                 _warn_left_out_modules(connected)
+                _warn_not_started(connected)
                 _warn_workspaces_left(cloud, connected)
                 _emit(connected)
                 return 0
@@ -1459,9 +1470,8 @@ def main(argv: list[str] | None = None) -> int:
                 _emit(analyzed.public())
                 return analyzed.exit_code
             if args.command == "check" and args.all:
-                # A whole project's run, draft or strict, can outlast what is left to
-                # spend, and runs several checks at once.
-                notes = _warn_notes(project, capacity=True)
+                # A whole project's run, draft or strict, can outlast what is left to spend.
+                notes = _warn_notes(project)
                 try:
                     report = project.check_all(
                         strict=not args.draft,

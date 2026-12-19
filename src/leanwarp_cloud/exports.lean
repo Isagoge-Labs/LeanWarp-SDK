@@ -34,6 +34,8 @@ def analyze (module : Name) : MetaM (Array Json) := do
       ("signature", signature.fmt.pretty (width := 100)),
       ("line", toJson place.range.pos.line), ("end_line", toJson place.range.endPos.line)]
     if let some doc ← findDocString? env name then
+      -- Older Lean keeps the whitespace before `-/`, and no one trim exists in every version.
+      let doc := String.ofList (doc.toList.reverse.dropWhile Char.isWhitespace).reverse
       fields := fields ++ [("doc", Json.str doc)]
     records := records.push (Json.mkObj fields)
   return records

@@ -565,8 +565,14 @@ def test_doctor_checks_a_project_against_the_public_catalog_before_sign_in(
     (tmp_path / "lean-toolchain").write_text("leanprover/lean4:v4.99.0\n")
     assert cli.main(["--project", str(tmp_path), "doctor", "--show-url"]) == 1
     report = json.loads(capsys.readouterr().out)
-    assert "does not serve" in report["message"]
+    assert "does not serve" in report["message"] and "`v`" not in report["message"]
     assert report["base_url"] == "https://public.example"
+    # A release written without its `v` is named as Lean names it.
+    (tmp_path / "lean-toolchain").write_text("leanprover/lean4:4.26.0\n")
+    assert cli.main(["--project", str(tmp_path), "doctor"]) == 1
+    assert json.loads(capsys.readouterr().out)["message"].endswith(
+        "Lean's releases are named with a `v`: write leanprover/lean4:v4.26.0 in lean-toolchain"
+    )
     # The catalog is public: listing it needs no key either.
     service.requests.clear()
     assert cli.main(["versions"]) == 0

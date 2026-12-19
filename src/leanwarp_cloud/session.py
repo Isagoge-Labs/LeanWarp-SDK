@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import difflib
 import errno
 import hashlib
 import hmac
@@ -17,7 +18,7 @@ import time
 from collections import deque
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, suppress
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
@@ -27,7 +28,6 @@ from .budget import money_stop, room_note, stop_now, summarized, usd
 from .check_cache import CheckCache, build_reads, file_keys
 from .check_run import cut_off, requeued
 from .client import (
-    BUILD_EXAMPLE,
     DEFAULT_CONNECT_TIMEOUT_SECONDS,
     MAX_BATCH_FILES,
     MAX_FEEDBACK_DETAILS,
@@ -42,6 +42,7 @@ from .client import (
     Pin,
     Retention,
     base_changed,
+    build_example,
 )
 from .compact import summary
 from .config import early_start_enabled
@@ -88,15 +89,18 @@ from .outcome import progress as execution_progress
 from .project import (
     ProjectLeanOptions,
     listed_toolchains,
+    missing_v_note,
     newest_toolchain,
     project_lean_options,
+    unread_options_note,
 )
-from .resources import published_worker_resources
+from .resources import published_worker_resources, starting_minute_microusd
 from .sources import (
     BASE_NAME,
     DEFAULT_BASE,
     MAX_LISTING_BYTES,
     MAX_PATH_LENGTH,
+    ChangeLimits,
     Listing,
     Sources,
     UploadPlan,
@@ -339,6 +343,7 @@ class ProjectSession:
             lake=None if base is None else True,
             previous=scans.get(key) if scans is not None and confirm else None,
             capture=getattr(self._command, "capture", None),
+            change_limits=self._change_limits(),
         )
         sources.refuse_problems()
         sources.refuse_oversize()
@@ -427,24 +432,14 @@ class ProjectSession:
         return self._listing(state).digests.get(path)
 
     def _cached(self, name: str) -> Any:
-        """A value saved by `_cache`, or None. The cache only saves requests: a
-        missing, foreign or damaged one is ignored, and older SDKs never read it."""
-        try:
-            fd = os.open(self.cache, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        except OSError:
-            return None
-        with os.fdopen(fd, "rb") as stream:
-            raw = stream.read(_MAX_CACHE_BYTES + 1) if stat.S_ISREG(os.fstat(fd).st_mode) else b""
-        try:
-            cache = json.loads(raw) if len(raw) <= _MAX_CACHE_BYTES else None
-        except ValueError:
-            return None
-        return cache.get(name) if isinstance(cache, dict) else None
+        """A value saved by `_cache`, or None (see `_read_cache`)."""
+        return _read_cache(self.cache, name)
 
     def _cache(self, name: str, value: Any, folder: Pin | None = None) -> None:
         """Save a value for `_cached`. After the lock, ``folder`` is the one the command
         held: saved only there, never through a link, or else left out."""
-        cache = {key: self._cached(key) for key in ("account", "finished_operation") if key != name}
+        kept = ("account", "finished_operation", "change_limits")
+        cache = {key: self._cached(key) for key in kept if key != name}
         cache[name] = value
         if folder is not None:
             # Once its contents are read, right before it is written.
@@ -456,6 +451,18 @@ class ProjectSession:
                 return
         with suppress(OSError):
             self._write(self.cache, json.dumps(cache, ensure_ascii=False).encode("utf-8"))
+
+    def _change_limits(self) -> ChangeLimits:
+        """What the workspace may hold over its base, as the service last named it."""
+        return ChangeLimits.served(self._cached("change_limits"))
+
+    def _keep_change_limits(self, workspace: Mapping[str, Any], folder: Pin | None) -> None:
+        """Save the limits a workspace's read names, for the commands after it: a new
+        SDK is not needed to sync more once the service allows it."""
+        if (named := workspace.get("change_limits")) is not None:
+            served = asdict(ChangeLimits.served(named))
+            if served != self._cached("change_limits"):
+                self._cache("change_limits", served, folder)
 
     def _save(self, state: dict[str, Any]) -> None:
         # Never persist an intent that recovery cannot read. Validation happens
@@ -637,10 +644,14 @@ class ProjectSession:
 
     def _noted(self, operation: dict[str, Any]) -> dict[str, Any]:
         """The latest operation with the Lean options its lakefile sets that it ran
-        without, in ``lean_options_ignored``: a ``check_files`` row's on that row."""
+        without, in ``lean_options_ignored``: a ``check_files`` row's on that row. When it
+        ran with none because the lakefile could not be read, ``lean_options_note`` says
+        so and how to write them (`unread_options_note`)."""
         ignored = self._submitted(str(operation.get("operation_id"))).get("lean_options_ignored")
         if not isinstance(ignored, dict) or not ignored:
             return operation
+        if any(_UNREAD in names for names in ignored.values()):
+            operation = {**operation, "lean_options_note": unread_options_note(self.root)}
         if operation.get("kind") != "check_files":
             return {**operation, "lean_options_ignored": next(iter(ignored.values()))}
         result = OperationOutcome(operation).result or {}
@@ -832,6 +843,7 @@ class ProjectSession:
                     lake=pin or folder,
                     attached=attached,
                     lakefile_like=self._connected_lakefile(),
+                    new_workspace=workspace_id is None,
                 )
             except LeanWarpCloudError as error:
                 message = error.message
@@ -845,6 +857,10 @@ class ProjectSession:
                     base or DEFAULT_BASE,
                 ):
                     message += f". This folder last connected with `--base {last}`"
+                if error.code == "unsupported_toolchain" and (
+                    hint := _toolchain_hint(project or self.root)
+                ):
+                    message += f" {hint}"
                 if message == error.message:
                     raise
                 raise reworded(error, message) from None
@@ -964,11 +980,12 @@ class ProjectSession:
         hold. The budget is read after the start, which it never delays, once ``held``
         has let the project go, and is left out when one quick read cannot tell."""
         started = self._start_early(state, workspace)
+        folder = self._command.folder
         # The notes are optional: no other command waits for them.
         held.close()
         budget = self._quiet_budget(workspace.get("workspace_id"))
         note = None if budget is None else room_note(budget)
-        capacity = self._quiet_capacity(workspace.get("workspace_id"))
+        capacity = self._quiet_capacity(workspace.get("workspace_id"), folder)
         return {
             **started,
             **extra,
@@ -985,9 +1002,9 @@ class ProjectSession:
 
     def spending_note(self) -> str | None:
         """A warning when what work can still commit, under any limit or in credit, is
-        less than the connected worker's next hold; None otherwise, or when it cannot
-        be read. A worker that holds credit already keeps working until its next
-        increment does not fit."""
+        less than the connected worker's hold; None otherwise, or when it cannot be
+        read. A running worker keeps that hold reserved and stops when a limit cannot
+        cover it."""
         try:
             # Read only, as `doctor` reads it: a note never holds up the command it precedes.
             workspace_id = self._read().get("workspace_id")
@@ -1006,27 +1023,30 @@ class ProjectSession:
             return None
         return self._quiet_capacity(workspace_id)
 
-    def _quiet_capacity(self, workspace_id: object) -> str | None:
+    def _quiet_capacity(self, workspace_id: object, folder: Pin | None = None) -> str | None:
         """The workspace's `capacity_note`, or None when it has none or one attempt
         within `_QUICK_READ_SECONDS` cannot read it: a note never fails or holds up the
-        command it accompanies."""
+        command it accompanies. The read's limits are kept, in ``folder`` if given."""
         if not isinstance(workspace_id, str) or not workspace_id:
             return None
         try:
-            note = self.cloud.workspace(
+            read = self.cloud.workspace(
                 workspace_id,
                 capacity_note=True,
                 deadline=time.monotonic() + _QUICK_READ_SECONDS,
                 retry=False,
-            ).get("capacity_note")
+            )
+            self._keep_change_limits(read, folder)
+            note = read.get("capacity_note")
         except (LeanWarpError, OSError, AttributeError):
             return None
         return note if isinstance(note, str) and note else None
 
     def budget(self, *, workspace_id: str | None = None) -> dict[str, Any]:
         """What new work can commit now: under the account's shared limit, a workspace's
-        limit and prepaid credit, with who can change each limit, the least of them and
-        the worker's next hold when known. A snapshot; it reserves nothing.
+        limit and prepaid credit, with who can change each limit, the least of them, and
+        the worker's hold and what work can spend before it stops when known (see
+        `budget.summarized`). A snapshot; it reserves nothing.
 
         ``workspace_id`` names any workspace of the account; otherwise this folder's
         connected one is included, if any. It reads the project's journal only, so it
@@ -1549,11 +1569,7 @@ class ProjectSession:
                 update, hashes, _ = self._source_update(state)
             if _pinned is not None and (update is not None or _pin(state) != _pinned):
                 raise _Superseded
-            if (
-                kind == "check_files"
-                and isinstance(named, list | tuple)
-                and all(isinstance(path, str) for path in named)
-            ):
+            if isinstance(named, list | tuple) and all(isinstance(path, str) for path in named):
                 self._refuse_unheld(state, named, hashes, update)
             # The options are read from the very lakefile the environment was judged by.
             with _superseding(_pinned):
@@ -2172,6 +2188,7 @@ class ProjectSession:
             if _absent(error):
                 raise _gone(workspace) from error
             raise
+        self._keep_change_limits(read, self._command.folder)
         result = {
             "workspace": read,
             "local_revision": state.get("revision"),
@@ -2700,9 +2717,10 @@ class ProjectSession:
         operations' default, 60, when None); ``timeout_seconds`` bounds each
         operation (a strict one's default is `STRICT_CHECK_SECONDS`). The counts
         (`passed`, `failed`, `unchecked_packages`, `timed_out`,
-        `infrastructure_failures`, `not_checked`) count every file once: a file
-        an operation did not report on, because it failed or was cancelled, is
-        `not_checked`. A batch the workspace's spending cap or the account's
+        `infrastructure_failures`, `not_checked`) count every file once, and every
+        file has a row: one no batch reported on, because the run stopped before sending
+        it or its operation failed, was cancelled or still runs, is `not_checked` with
+        ``failure.kind`` `not_reported`. A batch the workspace's spending cap or the account's
         credit stopped counts the rows it kept, and the batches stop there, with
         ``stopped`` saying why. ``status`` is ``ok``, ``failed`` (a file was refused),
         ``incomplete`` or ``unchecked_packages`` (every file checked, some
@@ -2748,7 +2766,9 @@ class ProjectSession:
         set, and is not sent again. Either way it records eligible passes. ``cached``
         counts the reused ones, within ``passed``, and then ``note`` says what such a
         result is worth: the record is a local speed-up, which anyone who can write
-        the folder can change.
+        the folder can change. ``cache_outdated`` counts the files checked again whose
+        passes were recorded only under another check identity, and ``note`` then says
+        so.
         """
         _refuse_subfolder(self.root)
         # Before the sync below: a refused batch must not have published edits first.
@@ -2834,7 +2854,7 @@ class ProjectSession:
                     else self._file_keys(state, inputs, identity, files, snapshot, project, built)
                 )
                 self._command.capture = None
-                cached = record.answers(keys) if cache else {}
+                cached, outdated = record.answers(keys, identity) if cache else ({}, 0)
             pending = [path for path in files if path not in cached]
 
             def finish() -> None:
@@ -2848,6 +2868,8 @@ class ProjectSession:
                     _with_ignored(entry, lakefile.of(entry["file"]).ignored)
                     for entry in sorted(report["results"], key=lambda entry: entry["file"])
                 ]
+                if _UNREAD in lakefile.ignored:
+                    report["lean_options_note"] = unread_options_note(self.root)
                 if not report["timed_out"]:
                     return
                 spent = file_timeout or 60
@@ -2886,6 +2908,10 @@ class ProjectSession:
                         progress(counts)
 
             total = len(files) + len(cannot_check)
+            notes = [
+                *([_outdated_note(outdated)] if outdated else []),
+                *([_CACHED_NOTE] if cached else []),
+            ]
             report: dict[str, Any] = {
                 "success": None,
                 "decided": None,
@@ -2899,7 +2925,8 @@ class ProjectSession:
                 **({} if selected is None else {"outside_build": len(outside)}),
                 "base_sha256": (_base(state) or {}).get("sha256"),
                 "cached": len(cached),
-                **({"note": _CACHED_NOTE} if cached else {}),
+                **({"cache_outdated": outdated} if outdated else {}),
+                **({"note": " ".join(notes)} if notes else {}),
                 "operations": [],
                 "results": [*cached.values(), *skipped],
             }
@@ -3005,8 +3032,9 @@ class ProjectSession:
                 ):
                     return None
                 left = []
-                if report["not_checked"]:
-                    left.append(f"{report['not_checked']} file(s) were not checked")
+                # Not those no run can check (`cannot_check`).
+                if unchecked := report["not_checked"] - len(cannot_check):
+                    left.append(f"{unchecked} file(s) were not checked")
                 if waiting:
                     names = named([report["results"][index]["file"] for index in waiting])
                     left.append(
@@ -3098,11 +3126,13 @@ class ProjectSession:
                 # Only a batch whose worker named the identity the keys were made
                 # with: one that ran on another build vouches for nothing here.
                 if completed and keys and outcome.operation.get("check_identity") == identity:
-                    record.record_passes(keys, entries, operation["operation_id"])
+                    record.record_passes(keys, entries, operation["operation_id"], identity)
                 return entries
 
             # Indices remain stable until finish() sorts the rows.
             again: list[int] = []
+            # How many of them had their second look before a limit stopped the run.
+            looked = 0
             # Whether the spending cap or the credit stopped the batches.
             unpaid = False
             # The batches to send, in order, each with whether it holds files a batch's
@@ -3128,14 +3158,23 @@ class ProjectSession:
                 finish()
                 return report
 
-            def unsent(files: list[str]) -> None:
-                """``files`` were not checked: a cut-off one keeps its row."""
+            def unsent(
+                files: list[str], why: str = _UNSENT, retryable: bool = True, running: bool = False
+            ) -> None:
+                """``files`` were not checked: a cut-off one keeps its row, unless its batch
+                is ``running``, and any other gets a `not_reported` row saying ``why``."""
                 report["not_checked"] += len(files)
-                report["results"].extend(cut_rows.pop(path) for path in files if path in cut_rows)
+                for path in files:
+                    row = _not_reported_row(path, why, retryable)
+                    if path in cut_rows:
+                        cut = cut_rows.pop(path)
+                        # Its earlier cut-off says nothing of the batch it is still in.
+                        row = _after_retry(cut, row) if running else cut
+                    report["results"].append(row)
 
-            def unsent_queue() -> None:
+            def unsent_queue(retryable: bool = True) -> None:
                 while queue:
-                    unsent(queue.popleft()[0])
+                    unsent(queue.popleft()[0], retryable=retryable)
 
             while queue:
                 chunk, repeated = queue.popleft()
@@ -3148,7 +3187,8 @@ class ProjectSession:
                         raise
                     break
                 if not OperationOutcome(operation).terminal:
-                    unsent(chunk)
+                    # Sent again, it would run twice.
+                    unsent(chunk, _running(operation), retryable=False, running=True)
                     unsent_queue()
                     return still_running(operation)
                 entries = counted(operation, chunk)
@@ -3159,7 +3199,13 @@ class ProjectSession:
                 if entries is None:
                     # A failed or cancelled operation, or one whose counts do not
                     # cover its files, checked nothing it can vouch for.
-                    unsent(chunk)
+                    unsent(
+                        chunk,
+                        f"Its batch {operation['operation_id']} "
+                        f"({operation.get('state', 'unknown')}) gave no result this run can "
+                        "count for it; its entry in `operations` says how it ended.",
+                        operation.get("retryable") is True,
+                    )
                 else:
                     # The files its time limit cut off go again, in batches of their
                     # own, unless the spending cap or the credit stopped it.
@@ -3195,10 +3241,12 @@ class ProjectSession:
                     report["money_stop"] = self.priced(
                         report["money_stop"], operation.get("workspace_id")
                     )
-                    unsent_queue()
+                    # Never sent again as they are: only once `money_stop`'s limit allows.
+                    unsent_queue(retryable=False)
                     break
             else:
                 for done, index in enumerate(again):
+                    looked = done
                     before = report["results"][index]
                     try:
                         operation = run([before["file"]], before)
@@ -3208,6 +3256,11 @@ class ProjectSession:
                             report["stopped"] = why
                         break
                     if not OperationOutcome(operation).terminal:
+                        # Its row is the one still running, which `wait` collects.
+                        running = _not_reported_row(before["file"], _running(operation), False)
+                        report["results"][index] = _after_retry(before, running)
+                        for name, statuses in BATCH_COUNTERS.items():
+                            report[name] += (name == "not_checked") - (before["status"] in statuses)
                         return still_running(operation)
                     entries = counted(operation, [before["file"]])
                     if financially_stopped(operation):
@@ -3231,6 +3284,8 @@ class ProjectSession:
                     told(finished=operation)
                     if "stopped" in report:
                         break
+            # The second looks a limit left undone, counted before finish() sorts the rows.
+            second = sum("rechecked" not in report["results"][index] for index in again[looked:])
             finish()
             status = batch_status(report, entries=total)
             judgement = judge_batch(
@@ -3238,12 +3293,20 @@ class ProjectSession:
             )
             report.update(status=status, success=judgement.success, decided=judgement.decided)
             if unpaid:
-                unchecked = report["not_checked"]
+                # Left: the files no batch reached, and those whose second look alone the
+                # stop left undone; not those no run can check (`cannot_check`).
+                left = report["not_checked"] - len(cannot_check) + second
                 report["stopped"] = report["stopped"].rstrip(".") + (
-                    f". Finished: {total - unchecked} file(s), each with its row in `results`. "
-                    f"Not checked: the other {unchecked}; run `leanwarp check --all` again "
-                    "once the limit or the credit that stopped it allows (`money_stop` says "
-                    "which, and who changes it)"
+                    f". Finished: {total - len(cannot_check) - left} file(s), each with its "
+                    f"row in `results`. Left: {left}"
+                    + (f", {second} of them to check again alone" if second else "")
+                    + "; run `leanwarp check --all` again once the limit or the credit that "
+                    "stopped it allows (`money_stop` says which, and who changes it)"
+                    + (
+                        f". `cannot_check` lists {len(cannot_check)} more that no run checks"
+                        if cannot_check
+                        else ""
+                    )
                 )
             return report
 
@@ -3270,10 +3333,20 @@ class ProjectSession:
             }
             missing = [path for path in missing if path not in there - gone]
         if missing:
+
+            def described(path: str) -> str:
+                """``path``, saying so when this folder has no such file either, with
+                the held file whose path is closest, if one is close."""
+                if (self.root / path).exists():
+                    return path
+                close = difflib.get_close_matches(path, sorted(held), n=1, cutoff=0.9)
+                guess = f"; did you mean {close[0]}?" if close else ""
+                return f"{path} (not in this folder either{guess})"
+
             raise ProjectError(
-                f"not a file of this project: {', '.join(missing)}. Name each by "
-                "its path from the project's folder; a file .gitignore or .leanwarpignore "
-                "leaves out is not uploaded"
+                f"not a file of this project: {', '.join(map(described, missing))}. Name "
+                "each by its path from the project's folder; a file .gitignore or "
+                ".leanwarpignore leaves out is not uploaded"
             )
 
     def _project_build(self, state: Mapping[str, Any], *, optional: bool) -> Mapping[str, Any]:
@@ -3606,6 +3679,22 @@ def _read_journal(path: Path, base_url: str | None = None) -> dict[str, Any]:
     return state
 
 
+def _read_cache(path: Path, name: str) -> Any:
+    """A value `ProjectSession._cache` saved, or None. The cache only saves requests: a
+    missing, foreign or damaged one is ignored, and older SDKs never read it."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    with os.fdopen(fd, "rb") as stream:
+        raw = stream.read(_MAX_CACHE_BYTES + 1) if stat.S_ISREG(os.fstat(fd).st_mode) else b""
+    try:
+        cache = json.loads(raw) if len(raw) <= _MAX_CACHE_BYTES else None
+    except ValueError:
+        return None
+    return cache.get(name) if isinstance(cache, dict) else None
+
+
 def project_upload_plan(root: str | Path) -> UploadPlan:
     """Preview what would upload, from the local journal without signing in."""
     directory = Path(root) / ".leanwarp"
@@ -3624,6 +3713,7 @@ def project_upload_plan(root: str | Path) -> UploadPlan:
         # Lake project whatever its lakefile is doing.
         directories=None if base is None else base["directories"],
         lake=None if base is None else True,
+        change_limits=ChangeLimits.served(_read_cache(directory / "cache.json", "change_limits")),
     )
     if base is not None and listing is None and state.get("workspace_id"):
         # Without the base's listing, every file looks like a change.
@@ -3697,14 +3787,14 @@ def _project_report(
         "compatible": supported,
     }
     if not inputs.plain:
-        report["build_example"] = BUILD_EXAMPLE
+        report["build_example"] = build_example(upload.project_files, upload.project_bytes)
     if not supported:
         report["message"] = (
             f"{toolchain} has no ready Mathlib; connect with --no-mathlib for core Lean "
             "alone, or pin a Lean version with Mathlib (see `leanwarp versions`)"
             if toolchain in listed_toolchains(versions)
             else f"LeanWarp does not serve {toolchain}; `leanwarp versions` lists the Lean "
-            "versions it serves"
+            "versions it serves" + (f". {hint}" if (hint := missing_v_note(toolchain)) else "")
         )
     elif problems:
         # The first sync refuses the project for the same reason.
@@ -3815,6 +3905,29 @@ def _cut_off_row(path: str) -> dict[str, Any]:
     }
 
 
+# Why a file of `check --all` has no verdict when the run stopped before sending it.
+_UNSENT = "This run stopped before it sent this file; `stopped` says why."
+
+
+def _running(operation: Mapping[str, Any]) -> str:
+    """Why a file of `check --all` has no verdict while its batch, ``operation``, runs."""
+    return (
+        f"Its batch {operation['operation_id']} was still running when this run stopped "
+        "waiting for it; `leanwarp wait` collects it."
+    )
+
+
+def _not_reported_row(path: str, why: str, retryable: bool) -> dict[str, Any]:
+    """The row of a file of `check --all` that no batch reported on: one never sent, or
+    whose batch did not end with results the run can count."""
+    return {
+        "file": path,
+        "status": "not_checked",
+        "failure": {"kind": "not_reported", "retryable": retryable, "message": why},
+        "diagnostics": [],
+    }
+
+
 def _deadline_stopped(operation: Mapping[str, Any]) -> bool:
     """Whether LeanWarp's own deadline ended ``operation`` before it kept any row."""
     return operation.get("state") == "failed" and operation.get("error_code") == "operation_timeout"
@@ -3837,6 +3950,10 @@ def _money_stopped(report: dict[str, Any], operation: Mapping[str, Any]) -> bool
 _QUICK_READ_SECONDS = 2.0
 
 
+# What `lean_options_ignored` names when the lakefile's options could not be read.
+_UNREAD = "leanOptions"
+
+
 # What a cached pass is worth, said in every report that holds one.
 _CACHED_NOTE = (
     "Files marked cached were not checked again: .leanwarp/check-cache.json, a local "
@@ -3844,6 +3961,15 @@ _CACHED_NOTE = (
     "gate CI on the whole project, run `leanwarp check --all --no-cache`; to certify a "
     "proof of a fixed statement, run `leanwarp verify` (with --block in CI)."
 )
+
+
+def _outdated_note(files: int) -> str:
+    """Why ``files`` that passed before were checked again, said in a report that has any."""
+    return (
+        f"{files} file(s) had passes recorded only under another check identity (LeanWarp's "
+        "build and checking rules, which a LeanWarp release or a new environment changes), "
+        "so they are checked again; new passes are recorded."
+    )
 
 
 def _teardown_report(
@@ -3987,6 +4113,13 @@ def _disconnected_gone(workspace_id: str) -> dict[str, Any]:
     return {"status": "disconnected", "workspace_id": workspace_id, "workspace_gone": True}
 
 
+def _toolchain_hint(root: Path) -> str | None:
+    """`missing_v_note` for the `lean-toolchain` in ``root``, if it can be read."""
+    with suppress(OSError, UnicodeDecodeError):
+        return missing_v_note((root / "lean-toolchain").read_text(encoding="utf-8").strip())
+    return None
+
+
 def _gone(workspace_id: str) -> SessionError:
     """What a command says of a connection whose workspace LeanWarp no longer has."""
     return SessionError(
@@ -4021,14 +4154,20 @@ def _check_hold(cloud: LeanWarpCloud, cap: int, profile: str | None, ceiling: st
         # The service still enforces the cap; this only says so sooner.
         return
     row = _worker_row(catalog, profile)
-    hold = None if row is None else row.get("hold_microusd")
-    if type(hold) is not int or cap >= hold:
+    if row is None or type(hold := row.get("hold_microusd")) is not int or cap >= hold:
         return
-    cents = -(-hold // 10_000)
+    # Room for work beside the hold: an hour of the worker at its starting price,
+    # or a second hold where the price list gives none.
+    minute = starting_minute_microusd(row)
+    work = 60 * minute if type(minute) is int and minute > 0 else hold
+    room = -(-(hold + work) // 10_000) * 10_000
+    room_for = "an hour of the worker at its starting price" if work != hold else "as much again"
     raise UsageError(
-        f"a spending cap of {usd(cap)} is below the worker's hold of "
-        f"{usd(hold)}: each worker start reserves its hold from the cap, so "
-        f"nothing could run. Pass a cap of at least {usd(cents * 10_000)}, or none"
+        f"a spending cap of {usd(cap)} is below the worker's hold of {usd(hold)}, so "
+        "nothing could run: each worker start needs its hold free under the cap, so a cap "
+        "just above the hold also refuses restarts once the workspace has charged the "
+        f"difference. Pass a cap with room for work, such as {usd(room)} (the hold and "
+        f"{room_for}), or none"
     )
 
 
@@ -4233,7 +4372,7 @@ def _validate_journal(state: dict[str, Any]) -> None:
                 raise SessionError(
                     "this project has an unfinished workspace creation from an older SDK. "
                     "Keep .leanwarp/session.json and check your workspaces in the dashboard "
-                    "before reconnecting. Contact support if its outcome is unclear."
+                    "before reconnecting. Write to contact@isagoge.in if its outcome is unclear."
                 )
         elif valid:
             valid = (

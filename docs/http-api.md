@@ -29,6 +29,11 @@ Authorization: Bearer lw_live_…
    `base_action: "reuse"` and `confirm_environment_id` set to the ID you polled. This
    checks that build’s recorded inputs without moving the name or starting another build.
    If the original selection’s response is lost, check the current base before choosing it again.
+   A request that will be followed by `POST /workspaces` in the environment sends
+   `"new_workspace": true`: a build is then refused with `workspace_limit_exceeded`
+   before anything is uploaded or built while the account holds as many workspaces as
+   it may. Every build is likewise refused first with `environment_limit_exceeded`
+   (100 environments per account) or `build_limit` (4 building at once).
    Plain Lean files send `lean_toolchain`, with optional `"mathlib": false` for core Lean alone. A `409 upload_required` asks for the
    named files first: `POST /environment-uploads` with `{"blobs": {sha256:
    size}}` lists the ones missing, and `PUT
@@ -101,7 +106,7 @@ sort_keys=True, separators=(",", ":"))` writes these bytes). `base_sha256` is th
 SHA-256 of those bytes. The listing leaves out the project's own `lakefile.lean` and
 everything inside a path dependency, which are sent as the environment's inputs.
 Upload the listing and the files it names the way `upload_required` asks, at most
-4,096 digests in one `POST /environment-uploads`.
+4,096 digests and 512 MiB in one `POST /environment-uploads`.
 
 The environment names its `base` (`name`, `sha256`, `project`). Its `project` counts
 the project's modules (`modules`), those built and kept for reuse (`built`), those
@@ -129,7 +134,7 @@ and what imports them. Of the others that differ from the base, it keeps those a
 built on this worker, unless their code, or that of a project file or a package
 built for you that they import, could read another file: `include_str`, `#eval`,
 file access, or its own macros, elaborators or tactics. If the target of a
-`verify` could read one, it keeps none of them.
+`verify_target` could read one, it keeps none of them.
 
 Files that Lean reads while compiling, such as with `include_str`, are not
 uploaded, so a check that needs one fails with a message saying so.
@@ -151,7 +156,7 @@ uploaded, so a check that needs one fails with a message saying so.
 | `GET` | `/account` | read | Balance, reserved and available credit, and credit returned after LeanWarp's own failures, in microdollars. |
 | `POST` | `/workspaces` | write | Create a workspace. |
 | `GET` | `/workspaces` | read | List the workspaces your key can see. |
-| `GET` | `/workspaces/{workspace_id}` | read | A workspace's state and current revision, and its `check_identity`: an opaque name for what a strict check there depends on besides the project's files, `null` while it cannot run. Over a project base, `source_dirs` names the directories below the project that its libraries name modules from (Lake's `srcDir`), other than its own folder (`null` when there are none): an operation may also name a file below one by a Lean module path from there, such as `vendor/arm-64/Arm/Decode.lean` for module `Arm.Decode`. A finished operation's `check_identity` is the one its worker named; a client may reuse a strict result only while the two are the same. With `?check_inputs=true`, an account-wide key can also get `check_inputs` for a runnable project base. It contains the build report (`project`), `base_sha256`, the `files` changes as below at this revision and optional `source_reads`. This maps each reader's source path to the other source paths it probed, including absent files. A missing map with a positive reader count means the dependencies are unknown. With `?capacity_note=true`, `capacity_note` is a sentence for the user when the project's libraries leave its worker less room than usual for several checks at once, so that some may take longer or be retried; it is `null` otherwise, and until a worker has measured the libraries. |
+| `GET` | `/workspaces/{workspace_id}` | read | A workspace's state and current revision, and its `check_identity`: an opaque name for what a strict check there depends on besides the project's files, `null` while it cannot run. Over a project base, `source_dirs` names the directories below the project that its libraries name modules from (Lake's `srcDir`), other than its own folder (`null` when there are none): an operation may also name a file below one by a Lean module path from there, such as `vendor/arm-64/Arm/Decode.lean` for module `Arm.Decode`. A finished operation's `check_identity` is the one its worker named; a client may reuse a strict result only while the two are the same. With `?check_inputs=true`, an account-wide key can also get `check_inputs` for a runnable project base. It contains the build report (`project`), `base_sha256`, the `files` changes as below at this revision and optional `source_reads`. This maps each reader's source path to the other source paths it probed, including absent files. A missing map with a positive reader count means the dependencies are unknown. With `?capacity_note=true`, `capacity_note` is a sentence for the user when the project's libraries leave its worker less room than usual for several checks at once, so that some may take longer or be retried; it is `null` otherwise, and until a worker has measured the libraries. `change_limits` is what the workspace may hold over its base, in the measures of `changes_too_large`: `paths`, deleted ones included, and `bytes` as stored. |
 | `GET` | `/workspaces/{workspace_id}/files` | read | The current revision and each file's SHA-256, without contents. Over a base, only the differences, `null` for a deleted file, and `base_sha256`. |
 | `PUT` | `/workspaces/{workspace_id}/files` | write | Upload, delete or restore files. Returns the new revision. |
 | `POST` | `/workspaces/{workspace_id}/operations` | execute | Submit an operation. See [Operations](#operations). |
@@ -605,6 +610,11 @@ do next. It may change. Common codes:
 | `grant_required` | 409 | A private GitHub dependency needs access, connected or reconnected in the dashboard. |
 | `preview_changed` | 409 | The deletion would now affect a different number of workspaces; `affected_workspaces` is the current one. |
 | `project_data_erasing` | 409 | Your project data is being erased; nothing new can be added until that completes. |
+| `source_storage_limit_exceeded` | 422 | Stored source reached the account's limit (64 MiB by default). It frees only when you delete files or workspaces, so it has no `Retry-After`. |
+| `workspace_limit_exceeded` | 422 | The account holds its limit of workspaces (100 by default). Delete one first. |
+| `environment_limit_exceeded` | 422 | The account holds 100 environments, the most it may. Delete one first, which deletes its workspaces too. |
+| `build_limit` | 409 | The account is building 4 environments, the most at once. Wait for one or cancel it. |
+| `request_too_large` | 413 | The body is over 8 MiB (64 KiB for a cancel, stop or delete). Send less in one request. |
 | `request_body_timeout` | 408 | The request's body arrived too slowly, and nothing in it was used. Send it again on a faster connection, or send less at once. |
 | `revision_conflict` | 409 | `expected_revision` is out of date. |
 | `workspace_busy` | 409 or 503 | Another operation is running in the workspace (`reason`: `operation_active`, 409). With 503, `Retry-After` and `reason` `worker_starting` or `worker_stopping`, its worker is starting, or stopping as it is for some seconds after a stop: retry then. |
@@ -614,7 +624,7 @@ do next. It may change. Common codes:
 | `operation_active` | 409 | The operation has not finished, so its result cannot be deleted yet. |
 | `operation_limit_exceeded` | 429 | The workspace stores the account's limit of operations (10,000 by default). |
 | `operation_storage_limit_exceeded` | 429 | Stored results, and the space held for queued and running operations, reached the account's limit (512 MiB by default). |
-| `source_history_limit_exceeded` | 429 | The workspace reached the account's sync limit (10,000 by default) within the last hour, or stored source reached the account's limit (64 MiB by default). |
+| `source_history_limit_exceeded` | 429 | The workspace reached the account's sync limit (10,000 by default) within the last hour. |
 | `workspace_creation_limit_exceeded` | 429 | The account created its limit of workspaces within the last hour (500 by default). |
 
 The four limits above free with time, so they answer `429` with `Retry-After`:
@@ -622,9 +632,7 @@ the seconds until enough records that count can be removed, an hour after each
 finished (a day for a batch or an analysis) or a minute for short retention, at most an hour (or the whole hour-long window when
 nothing is waiting to leave it; for storage held only by running operations, 30
 seconds). Deleting results you have read frees operation history and storage at
-once. Stored source frees only when you delete files or workspaces, so waiting
-does not help that case. An account's limits can be
-raised; email contact@isagoge.in.
+once. An account's limits can be raised; email contact@isagoge.in.
 
 A failed build's `error` is shown with its environment (`GET /environments/{id}`
 answers `200`). It can carry `grant_required` or `private_host_unsupported` when
@@ -640,7 +648,8 @@ with a message saying what to do: `dependency_fetch_failed` and
 `unknown_library` (a `libraries` entry Lake does not find), `seed_incompatible`
 (a public Mathlib package built with other options), `input_unanswered` (no
 connected client answered the files the build asked for), `insufficient_credit`,
-`build_interrupted` and `build_unavailable` (retry), and `build_timeout` and
+`build_interrupted` and `build_unavailable` (retry), `build_timeout` (a build runs
+at most 3 hours: build less at once, such as fewer `libraries`), and
 `build_resources_exhausted` (email contact@isagoge.in for a larger build).
 
 When LeanWarp interrupts a build, because LeanWarp restarted or its storage
@@ -786,7 +795,11 @@ connecting started (that wait is then in `queued_ms`). When a worker was started
 for the operation, `worker_ms` has parts, and may also include other work:
 `start_wait_ms` (waiting for capacity to start one, after the wait in
 `queued_ms`), `create_ms` (creating it) and `ready_ms` (waiting for it to answer).
-The worker also reports its own measures of its start: `isolation_ms` (its whole
+`start_kind` says how it started: `copy` from a saved worker that had already done
+its setup, or `cold`. A copy of your connected environment never starts another
+account's worker.
+A worker started `cold` also reports its own measures of its start (a copy did
+this setup before it was saved): `isolation_ms` (its whole
 setup before the project, including unpacking and checking the Lean libraries),
 `library_ms` (the part of `isolation_ms` spent unpacking and checking the Lean
 libraries), `project_ms` (preparing the project) and `engine_start_ms` (starting

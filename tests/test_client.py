@@ -369,6 +369,8 @@ def test_project_workspace_is_created_in_the_projects_own_environment(
         "sha256": hashlib.sha256(document).hexdigest(),
     }
     assert (submitted["base"], submitted["base_action"]) == ("default", "first")
+    # The service refuses it before the upload if the account has no room for a workspace.
+    assert requests[0][2]["new_workspace"] is submitted["new_workspace"] is True  # type: ignore[index]
     assert requests[6][2] == {"environment_id": "e", "max_spend_microusd": 2_000_001}
 
 

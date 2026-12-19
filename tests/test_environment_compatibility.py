@@ -557,6 +557,18 @@ def test_lake_inputs_refuse_what_lake_would_not_build_from(tmp_path, monkeypatch
     with pytest.raises(ProjectError, match="through a link"):
         environment_module._open_path((tmp_path / "linked-project").parts[1:], "the project")
     (project / "lake-manifest.json").unlink()
+    # A lakefile that requires nothing gets the lock Lake would write for it.
+    (project / "lakefile.toml").write_text('name = "project"\n')
+    inputs = project_inputs(project)
+    assert json.loads(inputs.request["manifest"]) == {
+        "version": "1.1.0",
+        "packagesDir": ".lake/packages",
+        "packages": [],
+        "name": "project",
+        "lakeDir": ".lake",
+    }
+    assert "the lock Lake would write" in inputs.notes[0]
+    (project / "lakefile.toml").write_text('name = "project"\n[[require]]\nname = "batteries"\n')
     with pytest.raises(ProjectError, match="lake update"):
         project_inputs(project)
     # Plain files outside any Lake project run on the newest supported toolchain.
@@ -592,8 +604,13 @@ def test_cli_reports_a_long_build_on_stderr_without_a_terminal(tmp_path, monkeyp
         monkeypatch.setattr(cli, "load_client", lambda **_: nullcontext(cloud))
         example = ProjectSession(cloud, project).doctor()["build_example"]
         assert session_module.check_project(project, cloud.versions())["build_example"] == example
-        assert "December 2026" in example and "not an estimate" in example
-        assert "4 to 5 minutes" in example and "$0.08" in example and "--no-build" in example
+        # The project's own Lean files, not its path dependencies', and no cost.
+        assert example.startswith("This project has 1 Lean file (0.0 MB). A base build is")
+        assert "not an estimate" in example and "--no-build" in example and "$" not in example
+        assert "None was as large" not in example
+        larger = session_module.build_example(3_176, 26_000_000)
+        assert larger.startswith("This project has 3,176 Lean files (26.0 MB).")
+        assert "None was as large as this project." in larger
         # More readers than exclusions: the base can keep exact readers.
         failed = {
             "modules": 6,
@@ -787,6 +804,7 @@ def test_connect_uploads_only_missing_inputs_and_waits_for_a_build(tmp_path):
         # The waiting caller is told the upload, then each change in the build once,
         # not each poll.
         assert [item["phase"] for item in seen] == ["build_cost", "uploading", "compiling"]
+        assert seen[0]["build_example"].startswith("This project has 1 Lean file (0.0 MB).")
         # Different reads asked in the same phase are a change too; an observer that
         # fails changes nothing about the connect.
         asked = [{**building, "input_requests": [path]} for path in ("../a.json", "../b.json")]

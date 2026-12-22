@@ -278,12 +278,15 @@ def test_a_retry_runs_what_failed_again_once(served, monkeypatch: pytest.MonkeyP
     assert [row["module"] for row in run.failed] == ["P.A", "P.C", "P.D"]
     service.statuses.update({"P.A": "ok", "P.D": "ok"})
     ran = len(service.asked)
+    # The first builds the project's modules, which the operation's timing says.
+    built = {"local_imports_ms": 40, "local_imports_rebuilt": 3}
+    service.ends = [{"timing": {"total_ms": 50, **built}}, {"timing": {"total_ms": 5}}]
     run = session.analyze("exports", ["P.*"], retry_failed=True, timeout=300)
     assert [asked["only"] for asked in service.asked[ran:]] == [["P.A", "P.C", "P.D"], ["P.D"]]
     assert {asked["timeout"] for asked in service.asked[ran:]} == {300}
     assert (run.status, run.record_count, run.modules["failed"]) == ("complete", 8, 1)
     # Of the whole call, not its last page.
-    assert run.metrics == {"analyze_ms": 2}
+    assert run.metrics == {"analyze_ms": 2, **built}
     assert [row["module"] for row in run.failed] == ["P.C"]
     whole(run)
     # Over as many calls as it takes, though all fail again, and by requests that fit.

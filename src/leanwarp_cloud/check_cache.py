@@ -281,11 +281,12 @@ class CheckCache:
 
     def answers(
         self, keys: Mapping[str, str], identity: str | None
-    ) -> tuple[dict[str, dict[str, Any]], int]:
+    ) -> tuple[dict[str, dict[str, Any]], int, int]:
         """Each keyed file that passed before, as ``ok`` with ``cached`` set and the
-        operation that checked it; and how many other keyed files passed before only
-        under a check identity other than ``identity``, so are checked again. A pass
-        recorded without its identity counts for neither."""
+        operation that checked it; how many other keyed files passed before only under
+        a check identity other than ``identity``, so are checked again; and how many
+        others passed before only in records without an identity, an SDK's before 0.2.20,
+        so whether the file or the identity changed cannot be told."""
         recorded = self.read() if keys else {}
         answered = {
             path: {
@@ -301,14 +302,14 @@ class CheckCache:
         identities: dict[str, set[object]] = {}
         for row in recorded.values():
             identities.setdefault(row["file"], set()).add(row.get("check_identity"))
-        outdated = sum(
-            1
+        # The identities each other keyed file passed under before, if not this one.
+        earlier = [
+            seen
             for path in keys
-            if path not in answered
-            and identity not in (named := identities.get(path, set()))
-            and named - {None}
-        )
-        return answered, outdated
+            if path not in answered and identity not in (seen := identities.get(path, set()))
+        ]
+        outdated = sum(1 for seen in earlier if seen - {None})
+        return answered, outdated, earlier.count({None})
 
     def record_passes(
         self,

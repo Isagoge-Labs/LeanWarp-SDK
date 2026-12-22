@@ -154,21 +154,23 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
             "Call doctor, then connect once and reuse the workspace across edits. "
             "This server must run from a Lake project's main folder; if a session is open "
             "in a folder inside it, call stop there, then connect from the main folder. "
+            "While you edit: check(draft=true, through='edit') says whether the proof you "
+            "just changed works, without the rest of the file, and try_tactics(goals=true) "
+            "shows a hole's goals and what each tactic would leave. When the proof is "
+            "written, run a strict check on the file, and verify_target when the user gave "
+            "a statement. "
             "One operation runs at a time: while one runs, another is refused with "
             "operation_running, so batch files or proofs with check_files or verify_batch "
             "instead of calling operation tools in parallel. "
-            "Operation tools wait up to wait_seconds and return operation_id; success is true "
-            "when the check passed, "
-            "the proof was verified or the tool did its job (a suggestion closed its hole, a "
-            "listing completed), false when it did not, and null while the work runs: then "
-            "call wait with that operation_id, never resubmit. analyze is the exception: it has "
-            "status instead, and is called again with the same arguments, not waited for. "
-            "decided is false when there was "
-            "no verdict (status timeout, infrastructure_failure or not_checked, or a failed "
-            "operation): retry it, when retryable, instead of changing the proof (failure.kind "
-            "incomplete_reading is the exception: remove the #exit or the import after the "
-            "header that stopped Lean reading); success false "
-            "with decided true means the operation did not succeed. For inspect, read goal_status. "
+            "Read success first. true: it passed, or the tool did its job. null: it still "
+            "runs, so call wait with its operation_id, never resubmit (analyze has status "
+            "instead, and is called again). false with decided true: it did not succeed, so "
+            "read the errors, or the tool's status. false with decided false: no verdict. Never "
+            "change the proof because of it: retry when retryable (failure's, or the "
+            "operation's own) is true; otherwise failure or error_message says what to do. "
+            "But status partial, the answer to through, is never retried: there, decided false "
+            "means no error so far. "
+            "For inspect, read goal_status. "
             "Results are compact: errors "
             "first, with omitted counting what was left out; pass detail='full' for all of "
             "it. Never weaken the user's statement. "
@@ -377,11 +379,11 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
         """Show what new work can spend now, in microdollar strings ($1 = 1000000): under
         the account's shared limit (null when Unlimited), this project's workspace limit
         (or workspace_id's) and prepaid credit, with who can change each limit. Call it
-        before long or parallel work; builds and idle workers count too. A running
-        worker keeps its hold (startup_hold_microusd) reserved, renews for less near a
-        limit, and stops when less than final_hold_microusd is left: usable_microusd is
-        what work can spend. A snapshot: it
-        reserves nothing. Works before connecting and while a build runs."""
+        before long or parallel work; builds and idle workers count too. usable_microusd
+        is what work can spend before the worker stops. A running worker keeps up to
+        startup_hold_microusd reserved, which available_microusd leaves out. Near a limit it
+        renews for less, and it stops when less than final_hold_microusd is left. A
+        snapshot: it reserves nothing. Works before connecting and while a build runs."""
         return session().budget(workspace_id=workspace_id)
 
     @server.tool(annotations=write)
@@ -391,11 +393,11 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
         workspace_id: str | None = None,
     ) -> dict[str, Any]:
         """Set a task limit on this project's workspace (or workspace_id's): its total in
-        microdollars, what it has charged included, so for $X of work set what it has
-        charged plus $X plus the worker's hold; null clears it. Only a limit an agent
-        set can be changed: one the account owner set is refused (limit_protected), and
-        the shared limit is the owner's alone. Ask whoever gave you your budget before
-        going beyond it."""
+        microdollars, what it has charged included, so for $X of work set budget's
+        workspace.charged_microusd plus $X plus workspace.startup_hold_microusd; null
+        clears it. Only a limit an agent set can be changed: one the account owner set is
+        refused (limit_protected), and the shared limit is the owner's alone. Ask whoever
+        gave you your budget before going beyond it."""
         return session().set_budget(limit_microusd, workspace_id=workspace_id)
 
     @server.tool(annotations=read)
@@ -416,42 +418,34 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
         new_base: bool | None = None,
         build: bool | None = None,
     ) -> dict[str, Any]:
-        """Connect this project. A new environment build uses prepaid credit.
-        Before connecting, see doctor's build_example: this project's size, what a
-        base build is charged for, and how long past builds took.
+        """Connect this project, and build what it needs once. After 40 seconds of a build it
+        returns state building: call connect again to keep waiting.
 
-        A Lake project's own files are built with it once, as its base: the first
-        connect builds the base named default, later ones use it, and the workspace
-        holds only what differs. After base.changed, ask the user before building: the base
-        may be another project's of the same name. Stop and disconnect if connected, then
-        connect with a new base name to build a separate one, or with new_base true and
-        the same base name to replace it for every folder using it, each time with the
-        original libraries list and spending cap. base names a separate base; build false
-        builds nothing and fails if there is no base.
+        Plain .lean files build nothing: they run on ready-built Mathlib, or with mathlib
+        false on core Lean alone (to change it later: stop, disconnect, connect). A Lake
+        project builds its pinned libraries, then its own files as its base, from prepaid
+        credit; later connects reuse both, until its toolchain, lakefile, lockfile or path
+        dependencies change. Doctor's build_example gives the size, what is charged and a
+        past build's time.
 
-        The project's toolchain, lakefile, lockfile and path dependencies define its
-        environment; LeanWarp builds it once and this waits up to 40 seconds. Pass
-        retry after fixing what made a build fail. Each dependency's default
-        libraries are built; pass libraries (each package/Target, such as
-        mathlib/Archive) to build others too, as a check refusing an import names.
-        Plain files run with Mathlib; pass mathlib false for core Lean alone, which
-        starts faster and builds nothing. Changing it later means stop, disconnect
-        and connect again.
-        The shared account limit and prepaid credit apply to every workspace; read them
-        with budget, and use set_budget for an optional task total. Pass
-        max_spend_microusd ($1 = 1000000, excluding the build) only for a limit the
-        user gave: it protects the new
-        workspace, and only the account owner changes it, in the dashboard. On an
-        existing connection omit it to keep the current limit; one supplied must match a
-        limit the owner set. A cap below the worker's hold (hold_microusd in resources)
-        is refused before anything is built. The result's budget says what new work can
-        spend; spending_note warns when that is less than the worker's next hold.
-        capacity_note, when present, says that the project's large libraries leave less
-        room than usual for several checks at once: pass it on to the user.
-        Pass workspace_id only when the user chose an existing workspace from
-        workspaces; the result lists the files the next sync uploads over it.
-        While the environment builds this returns state building; call connect again
-        to keep waiting. The build goes on, answered by this server, between calls.
+        retry: build again, once you fixed what made a build fail.
+        libraries: more libraries of a dependency to build, each package/Target, such as
+        mathlib/Archive; a check that refuses an import names the one it needs.
+        build false: build nothing, and fail if there is no base.
+        base, new_base: for base.changed (the project no longer fits its base). Ask the
+        user first: other folders may use that base. Stop and disconnect if connected.
+        Then a new base name builds a separate one; new_base true with the same name
+        replaces it for every folder. Repeat the original libraries and spending limit.
+        max_spend_microusd ($1 = 1000000): only for a limit the user gave. It covers the new
+        workspace, not builds, and only the account owner changes it: omit it on an existing
+        connection. One below the worker's hold (hold_microusd in resources) is refused
+        before anything is built. For an optional task total, use set_budget.
+        workspace_id: only when the user chose a workspace from workspaces; the result
+        lists the files the next sync uploads over it.
+
+        In the result, budget says what new work can spend, spending_note warns when that
+        is less than the worker's next hold, and capacity_note, for the user, says that the
+        project's large libraries leave less room for several checks at once.
         """
         import anyio
 
@@ -529,7 +523,8 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
     def status(operation_id: str | None = None) -> dict[str, Any]:
         """Show the workspace and an operation's state: the latest, or operation_id.
 
-        It never includes a result; call wait with the operation_id for that.
+        It never includes a result; call wait with the operation_id for that. One a
+        spending limit or the credit stopped has money_stop, with what is available now.
         """
         return _summarized(session().status(operation_id=operation_id))
 
@@ -538,31 +533,51 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
     def check(
         file: str,
         draft: bool = False,
+        through: Literal["edit"] | int | None = None,
+        timeout: int | None = None,
         wait_seconds: float = DEFAULT_WAIT_SECONDS,
         detail: Detail = "compact",
         retention: Retention = "standard",
     ) -> dict[str, Any]:
-        """Compile a file and report Lean errors and warnings. Uploads changed files first.
+        """Compile a file and report Lean's errors and warnings. Uploads changed files first.
 
-        draft defaults to false: a strict check that fails on errors, sorry and extra
-        axioms. draft=true is faster while editing: Lean reuses its work on the
-        unchanged part of the file, and `sorry` is only a warning, so finish with a
-        strict check or verify_target. status is ok, error, rejected (failure.kind
-        says why) or unchecked_packages. On Lean 4.32 and later, strict checks can
-        independently check imports your environment built and can reuse checked imports
-        on later edits. On earlier versions, or without confirmed coverage, an otherwise
-        accepted strict check whose imports reach those packages gets
-        unchecked_packages, which names them and does not count as a pass. With no
-        verdict, expect timeout, infrastructure_failure or not_checked: then retry, when
-        failure.retryable, rather than change the proof, unless failure.kind is
-        incomplete_reading (remove the #exit or the import after the header that stopped
-        Lean reading). retention="short" lets LeanWarp remove the finished result about
-        a minute later, so a search loop need not delete each one. May start a worker,
-        which uses credit.
+        After an edit: draft=true with through="edit". It answers soonest, because Lean
+        stops after the command (theorem, def, ...) you changed since it last read the file
+        that far: the lowest one, after several edits. through=N stops after the command
+        line N is in. status is partial: never a pass, and nothing to retry. decided false:
+        no error from the top of the file to there. decided true: there is one, in
+        diagnostics, perhaps above your edit. Nothing from coverage.not_checked_from_line on
+        was checked. If the change is in the file's last command, or the worker has no
+        earlier check, the whole file is checked: status is then ok or error.
+
+        The whole file while editing: draft=true alone. Lean keeps its work above the edit.
+        In every draft, sorry is only a warning.
+
+        The finished file: leave out both. This strict check fails on errors, sorry and
+        extra axioms. When the user gave a statement, run verify_target too.
+
+        status is ok, error, rejected (failure.kind says why), partial, or
+        unchecked_packages: Lean accepted the file, but LeanWarp could not independently
+        check packages your environment built (always before Lean 4.32). Not a
+        pass, and changing the proof does not help: tell the user which
+        (unchecked_packages.packages). No verdict: timeout, infrastructure_failure or
+        not_checked; when failure.retryable is true, retry and don't change the proof. A
+        timeout that is not retryable used all of timeout, the seconds of Lean's own work
+        (default 60, at most 300): raise it, or make the proof cheaper.
+        incomplete_reading: remove the #exit or late import; resource_limit: follow
+        failure.message.
+
+        retention="short" lets LeanWarp remove the finished result about a minute later, so
+        a search loop need not delete each one. May start a worker, which uses credit.
         """
+        payload: dict[str, Any] = {"file": file, "strict": not draft}
+        if through is not None:
+            payload["through"] = through
+        if timeout is not None:
+            payload["timeout"] = timeout
         return operate(
             "check",
-            {"file": file, "strict": not draft},
+            payload,
             wait_seconds=wait_seconds,
             detail=detail,
             retention=retention,
@@ -578,10 +593,12 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
         detail: Detail = "compact",
         retention: Retention = "standard",
     ) -> dict[str, Any]:
-        """Show goals at a tactic or proof hole. Lines and character columns start at 1.
+        """Show the goals at a tactic or proof hole. Lines and character columns start at 1.
 
-        no_goals means a known empty tactic state. omitted counts hidden goals.
-        Use detail="full" for a selection too large for the compact answer.
+        Read goal_status: available (the goals are in goal_contexts), no_goals (none is left
+        there), omitted (too large to return) or unavailable, which never means solved. If the
+        answer has no result, only a hint, pass detail="full". It waits for the whole file:
+        right after an edit, try_tactics with goals=true shows a hole's goals sooner.
         retention="short" lets LeanWarp remove the finished result after about a minute.
         May start a worker, which uses credit.
         """
@@ -600,21 +617,54 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
         line: int,
         column: int,
         tactics: list[str],
+        goals: bool = False,
+        timeout_ms: int | None = None,
         wait_seconds: float = DEFAULT_WAIT_SECONDS,
         detail: Detail = "compact",
         retention: Retention = "standard",
     ) -> dict[str, Any]:
-        """Try tactics at a sorry or ?_ without editing the file; any other position is
-        refused. Read each result's outcome.
+        """Try 1 to 32 tactics at a sorry or ?_ without editing the file. Any other position is
+        refused.
 
-        The default limit covers the sum of the tactic budgets plus overhead, up to
-        the operation maximum. Read each outcome to see whether the tactic closed its goal.
-        retention="short" lets LeanWarp remove the finished result after about a minute.
-        May use credit.
+        goals=true shows what each tactic leaves, and stops at the hole's declaration, so it
+        is also the quickest way to see a hole's goals after an edit: hole has them before
+        any tactic (pass tactics=["skip"] when you have none to try). Read each result's
+        state:
+        - closed: it closes this hole. Write its replacement in the hole's place (at a term,
+          the tactic in by), then check the file; this is no
+          verdict, and says nothing of other sorrys. goals, if any, are others of the
+          declaration, still open (goals_beside), with their unsolved goals error.
+        - open: goals lists what is left, to go on from; the last goals_beside of them are
+          not this hole's. With a reason, nothing of this hole's goal is left, but the
+          rest of the declaration decides whether that holds: write it in (at a term, in
+          by) and check.
+        - failed: Lean refused it (diagnostics), or it used sorry. A branch it leaves
+          unfinished is refused too: write ?_ there, and its goal is listed. An error
+          elsewhere in the declaration, in file_errors, fails every tactic.
+        - timed_out: says nothing about the tactic; try a larger timeout_ms.
+        - unavailable: no answer; act on reason. Never read it as no goals left.
+        Without goals, each result has an outcome instead (closed_proof, open_proof_state,
+        tactic_error, timeout or rejected), no goals, and waits for the whole file.
+
+        Write a tactic of several lines as if its first line began at column 1: LeanWarp adds
+        the hole's indentation to the later ones. timeout_ms bounds each tactic (default
+        30000, at most 60000). live_document_lost true: a tactic did not stop, so the next
+        call reads the file from the top again; nothing to do. retention="short" lets
+        LeanWarp remove the finished result after about a minute. May use credit.
         """
+        payload: dict[str, Any] = {
+            "file": file,
+            "line": line,
+            "column": column,
+            "tactics": tactics,
+        }
+        if goals:
+            payload["goals"] = True
+        if timeout_ms is not None:
+            payload["timeout_ms"] = timeout_ms
         return operate(
             "try_tactics",
-            {"file": file, "line": line, "column": column, "tactics": tactics},
+            payload,
             wait_seconds=wait_seconds,
             detail=detail,
             retention=retention,
@@ -642,7 +692,8 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
         ok and a receipt; rejected is a verdict (failure.kind: target_mismatch,
         axioms, ...), while timeout, infrastructure_failure and not_checked decide
         nothing: retry when failure.retryable is true; failure.kind incomplete_reading
-        means remove the #exit or late import.
+        means remove the #exit or late import, and resource_limit means do what
+        failure.message says.
         """
         return operate(
             "verify_target",
@@ -668,22 +719,26 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
         wait_seconds: float = DEFAULT_WAIT_SECONDS,
         detail: Detail = "compact",
     ) -> dict[str, Any]:
-        """Find a tactic that closes the hole at a position; call apply straight after.
+        """Have LeanWarp find a tactic that closes the hole at a position; then call apply.
 
-        Without tactics, LeanWarp ranks its own portfolio for the goal; timeout_ms
-        bounds each tactic (by default a learned budget, and up to 30 seconds for
-        exact?, apply? and rw?). success means a tactic closed the hole, changing nothing
-        else. verification says how far the recheck reached: strict, the whole file,
-        by the independent checker; declaration, this declaration (others still have
-        holes), an editing aid and not a verdict: run check on the finished file. A hole in a
-        declaration that keeps other holes is not closed
-        (declaration_has_other_holes). Solve the remaining holes together or manually
-        separate them into lemmas before retrying. The file is not changed until
-        apply, which writes only the latest result: call it before any other tool,
-        then call holes again, since line numbers change. wait and status start no
-        operation, so they are safe in between. If not_closed, rejections gives each
-        refused tactic's reason (recheck_incomplete may still be a correct tactic).
-        May use credit.
+        Without tactics it tries its own list, and never searches the library: for that, pass
+        tactics=["exact?"] (or "apply?", "rw?"), and apply writes the term it found.
+        timeout_ms bounds each tactic (by default 5 seconds, and 30 for a library search).
+
+        success means a tactic closed the hole and changed nothing else. verification says
+        how far that was rechecked: "strict" is the whole file, by the independent checker;
+        "declaration" is this declaration alone, not a verdict, so run check on the finished
+        file. A hole whose declaration has other holes is not closed
+        (declaration_has_other_holes): solve them together, or move them into lemmas.
+        not_closed: rejections says why each closing tactic was refused
+        (recheck_incomplete may still be a correct one), and timed_out_tactics names those
+        that ran out of time: they may still close the hole, so try them again as tactics
+        with a longer timeout_ms (at most 60000). not_checked: no tactic could be tried, so
+        no verdict (decided is false); failure says why.
+
+        The file changes only when you call apply, which writes the latest result alone, so
+        call it next; only wait and status are safe in between. Then call holes again, since
+        line numbers change. May use credit.
         """
         payload: dict[str, Any] = {"file": file, "line": line, "column": column}
         if tactics is not None:
@@ -697,23 +752,28 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
     def holes(
         file: str,
         goals: bool = True,
+        at: list[dict[str, int]] | None = None,
         wait_seconds: float = DEFAULT_WAIT_SECONDS,
         detail: Detail = "compact",
     ) -> dict[str, Any]:
-        """List sorry and ?_ positions with their observed state from one elaboration.
+        """List every sorry and ?_ with its position, state and goals.
 
-        Lines and columns are 1-based. States are sorry, unresolved, or unknown;
-        placeholders Lean filled (resolved, such as a term _) are counted in
-        resolved_count and hole_count but not listed. unfinished_count counts only
-        sorry/unresolved placeholders; unknown_count is separate and must not be
-        treated as proof completion. Goals are bounded to
-        the first 16 unfinished/unknown entries; omitted contexts are explicit.
-        success means the listing ran; status error means the file does not compile.
-        May use credit.
+        at, up to 8 {"line": N, "column": N}, lists only the holes there, in that order and
+        each with its goals; a position without one has unavailable, saying why. It waits
+        for the whole file either way: right after an edit, try_tactics with goals=true
+        shows one hole's goals sooner.
+
+        Lines and columns are 1-based. state is sorry, unresolved or unknown; never count an
+        unknown one as proved. Placeholders Lean filled (such as a term _) are only counted,
+        in resolved_count and hole_count. unfinished_count counts sorry and unresolved,
+        unknown_count the rest. Without at, only the first 16 have goals, and
+        goals_omitted counts the others. success means the listing ran; status error means
+        the file does not compile. May use credit.
         """
-        return operate(
-            "holes", {"file": file, "goals": goals}, wait_seconds=wait_seconds, detail=detail
-        )
+        payload: dict[str, Any] = {"file": file, "goals": goals}
+        if at is not None:
+            payload["at"] = at
+        return operate("holes", payload, wait_seconds=wait_seconds, detail=detail)
 
     @server.tool(annotations=write)
     @safe_tool
@@ -744,10 +804,24 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
     @server.tool(annotations=write)
     @safe_tool
     def extract_decls(
-        file: str, wait_seconds: float = DEFAULT_WAIT_SECONDS, detail: Detail = "compact"
+        file: str,
+        names: list[str] | None = None,
+        wait_seconds: float = DEFAULT_WAIT_SECONDS,
+        detail: Detail = "compact",
     ) -> dict[str, Any]:
-        """List the declarations a file adds, with types and dependencies. May use credit."""
-        return operate("extract_decls", {"file": file}, wait_seconds=wait_seconds, detail=detail)
+        """List the declarations a file adds, with their types and dependencies.
+
+        names (up to 32) lists only those, and adds the evidence. dependency_evidence: for
+        each direct dependency, its roles (type: the statement uses it; value: the proof does) and
+        its provider_module, the module that declares it (null for one of this file).
+        axiom_audits: every axiom behind each name, imports included; unavailable says
+        nothing about them. None of this is a verdict: check and verify_target are. May use
+        credit.
+        """
+        payload: dict[str, Any] = {"file": file}
+        if names is not None:
+            payload["names"] = names
+        return operate("extract_decls", payload, wait_seconds=wait_seconds, detail=detail)
 
     @server.tool(annotations=write)
     @safe_tool
@@ -773,7 +847,7 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
         targets_omitted counts skipped entries left out of a result too large to
         return; skipped still counts all. timed_out on the result itself is file: one
         check of the whole file took too long, so no targets were found.
-        That, or operation_timed_out with no targets, is no answer: decided is false.
+        That, or operation_timed_out with no target tried, is no answer: decided is false.
         """
         payload: dict[str, Any] = {
             "file": file,
@@ -805,7 +879,7 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
         targets_omitted counts skipped entries left out of a result too large to
         return; skipped still counts all. timed_out on the result itself is file: one
         check of the whole file took too long, so no targets were found.
-        That, or operation_timed_out with no targets, is no answer: decided is false.
+        That, or operation_timed_out with no target tried, is no answer: decided is false.
         """
         payload: dict[str, Any] = {"file": file, "max_extractions": max_extractions}
         if name_prefix is not None:
@@ -841,7 +915,7 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
         targets_omitted counts skipped entries left out of a result too large to
         return; skipped still counts all. timed_out on the result itself is file: one
         check of the whole file took too long, so no targets were found.
-        That, or operation_timed_out with no targets, is no answer: decided is false.
+        That, or operation_timed_out with no target tried, is no answer: decided is false.
         """
         payload: dict[str, Any] = {
             "file": file,
@@ -883,7 +957,7 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
         is not changed until apply. May use credit.
         targets_omitted counts skipped entries left out of a result too large to
         return; skipped still counts all. failed with operation_timed_out and no
-        targets is no answer: decided is false.
+        target tried is no answer: decided is false.
         """
         payload: dict[str, Any] = {"file": file, "max_repairs": max_repairs}
         if timeout_ms is not None:
@@ -905,17 +979,17 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
 
         Strict by default: sorry, errors and non-standard axioms fail a file. draft
         accepts files that compile; timeout bounds each file's own Lean work in seconds
-        (default 60, at most 300, which needs the default operation deadline);
-        LeanWarp's re-check counts only against the operation's. Each file's
+        (default 60, at most 300), LeanWarp's own re-check not included. Each file's
         status is ok, error, rejected or unchecked_packages (a verdict; see check), or
         timeout, infrastructure_failure or not_checked (no verdict: retry those whose
         failure.retryable is true, without changing the proof; a timeout that is not
-        retryable is the proof's own; failure.kind incomplete_reading means remove
-        the #exit or late import). The batch is ok, failed (a file was refused),
-        incomplete, or unchecked_packages (every file checked, some over unchecked
-        packages). Files of libraries with different Lean options run as separate
-        operations; after one still running at wait_seconds, call wait, then this again
-        with the files in not_sent. May use credit.
+        retryable used all of timeout: raise it (at most 300), and change the proof only
+        if it times out again; failure.kind incomplete_reading means remove the #exit or
+        late import, and resource_limit means do what failure.message says). The batch is
+        ok, failed (a file was refused), incomplete, or unchecked_packages (every file
+        checked, some over unchecked packages). Files of libraries with different Lean
+        options run as separate operations; after one still running at wait_seconds, call
+        wait, then this again with the files in not_sent. May use credit.
         """
         payload: dict[str, Any] = {"files": files, "strict": not draft}
         if timeout is not None:
@@ -944,12 +1018,14 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
         theorem's name} to bind it, and an accepted entry carries a receipt.
         Strict by default; draft accepts proofs that compile and takes no target.
         timeout bounds each proof's own Lean work in seconds (default 60, at most
-        300); LeanWarp's re-check counts only against the operation's. Each entry's
+        300), and for an entry with a target LeanWarp's re-check too. Each entry's
         status is ok, error, rejected or unchecked_packages (a verdict; see check), or timeout,
         infrastructure_failure or not_checked (no verdict: retry those whose
         failure.retryable is true, without changing the proof; a timeout that is
-        not retryable is the proof's own; failure.kind incomplete_reading means
-        remove the #exit or late import). May use credit.
+        not retryable used all of timeout: raise it (at most 300), and change the proof
+        only if it times out again; failure.kind incomplete_reading means remove the
+        #exit or late import, and resource_limit means do what failure.message says).
+        May use credit.
         """
         payload: dict[str, Any] = {"codes": codes, "strict": not draft}
         if timeout is not None:
@@ -1191,8 +1267,8 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
     @server.tool(annotations=write)
     @safe_tool
     def disconnect() -> dict[str, Any]:
-        """Forget this project's stopped workspace so it can connect to another environment,
-        or one LeanWarp no longer has (workspace_gone), as status and stop then say."""
+        """Forget this project's workspace, once it is stopped, so the folder can connect to
+        another environment. Use it too when status or stop says workspace_gone."""
         return session().disconnect()
 
     @server.tool(
@@ -1220,7 +1296,11 @@ def _summarized(status: dict[str, Any]) -> dict[str, Any]:
     operation = status.get("operation")
     if not isinstance(operation, dict):
         return status
-    return {**status, "operation": summary(reported(operation))}
+    shown = summary(reported(operation))
+    if isinstance(operation.get("money_stop"), dict):
+        # Priced by `ProjectSession.status`: what its limit has available now.
+        shown["money_stop"] = operation["money_stop"]
+    return {**status, "operation": shown}
 
 
 def serve(root: str) -> None:

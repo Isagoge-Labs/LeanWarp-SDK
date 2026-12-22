@@ -1,6 +1,6 @@
 """A project's Lean files: the base one build reads, and what a workspace changes over it.
 
-A Lake project's `.lean` files are listed once, as its base (ADR 0020). A workspace
+A Lake project's `.lean` files are listed once, as its base. A workspace
 then holds only the files that differ from its base; a file equal to the base is
 never sent. Plain Lean files outside a Lake project have no base, so every one of
 them is the workspace's own.
@@ -93,6 +93,22 @@ DEFAULT_BASE = "default"
 BASE_NAME = re.compile(r"[A-Za-z0-9._-]{1,64}")
 
 
+#: What a refused base names as changed when nothing of the project changed, only what
+#: LeanWarp builds it with.
+LEANWARP_UPDATE = "LeanWarp"
+
+
+def rebuild_after_update(base: str | None = None) -> str:
+    """What to run when only an update of LeanWarp made the base out of date. ``base``
+    is the name the connect gave, if known."""
+    named = "" if base in (None, DEFAULT_BASE) else f" --base {base}"
+    unknown = ", with its --base NAME unless it is `default`" if base is None else ""
+    return (
+        f"LeanWarp was updated; this project needs rebuilding: `leanwarp connect --new-base"
+        f"{named}` (`new_base` in MCP and Python){unknown}, with every original --library flag"
+    )
+
+
 def new_base_choices(base: str | None = None) -> str:
     """The two ways to a base built from the files as they are, and what each costs.
     ``base`` is the name the connect gave, if known."""
@@ -107,7 +123,7 @@ def new_base_choices(base: str | None = None) -> str:
         f"`leanwarp connect --base NAME` builds a separate base and leaves {which} as it "
         f"is; {command} replaces it for every folder that uses it, other projects of "
         "the same name included. Both are charged from prepaid "
-        "credit, separately from --max-spend, which caps workspace use, so build one only "
+        "credit, separately from --max-spend, which limits workspace use, so build one only "
         "by choice. Repeat your --max-spend and every original --library flag. Neither "
         "builds with --no-build; an --ephemeral connect builds a separate base with "
         "`--ephemeral --base NAME` and a name not yet used"

@@ -14,8 +14,8 @@ source before its end (for example at ``#exit``, or an ``import`` after the
 header), so the rest was never checked; not retryable: change the source.
 
 A file rewrite that ran out of time before it reached any target (``failed``
-with no targets, and ``timed_out`` ``file`` or ``operation_timed_out``) found
-nothing: no answer either.
+with no targets or only ``skipped`` ones, and ``timed_out`` ``file`` or
+``operation_timed_out``) found nothing: no answer either.
 """
 
 from __future__ import annotations
@@ -54,7 +54,8 @@ _INSPECTED = frozenset({"available", "proof_state", "metadata_only"})
 # The statuses each source tool documents as its answer. Anything else, a
 # missing status included, is no answer at all.
 _ANSWERS: dict[str, frozenset[str]] = {
-    "check": frozenset({"ok", "error", "rejected", "unchecked_packages"}),
+    # `partial` is a draft asked to stop at a command: no verdict, whatever it covered.
+    "check": frozenset({"ok", "error", "rejected", "unchecked_packages", "partial"}),
     "verify_target": frozenset({"ok", "error", "rejected"}),
     "inspect": frozenset({"available", "proof_state", "metadata_only", "unavailable", "error"}),
     "suggest": frozenset({"closed", "not_closed", "error"}),
@@ -112,14 +113,26 @@ class Judgement:
         return 1 if self.decided else 4
 
 
-# The service's limit on the time a check_files file's own Lean work may take. A
-# single check always has 60 seconds.
+# The service's limit on the time one file's own Lean work may take, 60 seconds unless
+# asked for.
 MAX_FILE_TIMEOUT_SECONDS = 300
-# Where a single check that used all its time can have longer.
+# How a single check that used all its time can have longer.
 _CHECK_TIMEOUT_HINT = (
-    "the file used all 60 seconds of Lean's work a single check has: check it with "
-    f"`leanwarp check-files FILE --file-timeout {MAX_FILE_TIMEOUT_SECONDS}` (adding "
+    "the file used all of Lean's time this check had (60 seconds by default): give it more "
+    f"with `leanwarp check FILE --file-timeout {MAX_FILE_TIMEOUT_SECONDS}` (adding "
     "`--draft` for a draft check)"
+)
+_PARTIAL_HINT = (
+    "partial: only the commands in `coverage` were checked, so this is no verdict on the "
+    "file. Check the whole file before you call it done"
+)
+_REWRITE_TIMEOUT_HINT = (
+    "the time ran out before any target was tried, so this is no verdict: give the "
+    "operation more time (`--execution-timeout` in the CLI, `timeout_seconds` in Python; "
+    "the MCP tools use the default, so run it from the CLI)"
+)
+_REWRITE_FILE_HINT = (
+    "one check of the whole file took longer than its limit, so no target was tried: split the file"
 )
 
 
@@ -227,6 +240,10 @@ def judge_result(kind: object, result: object) -> Judgement:
         if isinstance(trials, list):
             if not trials and result.get("skipped"):
                 return UNDECIDED
+            if trials and all(
+                isinstance(trial, dict) and trial.get("state") == "unavailable" for trial in trials
+            ):
+                return UNDECIDED
             # A completed trial batch can contain unsuccessful candidate tactics.
             # This says nothing about whether the theorem has been proved.
             return Judgement(success=True, decided=True)
@@ -238,6 +255,15 @@ def judge_result(kind: object, result: object) -> Judgement:
         return UNDECIDED
     if kind in REWRITE_SUCCESSES and _out_of_time_before_any_target(status, result):
         return UNDECIDED
+    if kind == "check" and status == "partial":
+        # An error in what it covered refuses the file; without one, the rest is unchecked.
+        return Judgement(
+            success=False,
+            decided=any(
+                isinstance(item, dict) and item.get("severity") == "error"
+                for item in result["diagnostics"]
+            ),
+        )
     return Judgement(success=_succeeded(kind, result), decided=True)
 
 
@@ -315,17 +341,23 @@ def _well_formed(kind: str, status: str, result: dict[str, Any]) -> bool:
         return False
     if status == "unchecked_packages" and not _named_packages(result):
         return False
+    if status == "partial" and not isinstance(result.get("coverage"), dict):
+        return False
     return isinstance(result.get("diagnostics"), list)
 
 
 def _out_of_time_before_any_target(status: str, result: dict[str, Any]) -> bool:
-    """Whether a file rewrite failed only because its time ran out before any target:
-    the check of the whole file (``timed_out`` ``file``) or the operation's time
-    (``operation_timed_out``). That does not say there are none, or none to rewrite."""
-    return (
-        status == "failed"
-        and result["targets"] == []
-        and not result.get("targets_omitted")
+    """Whether a file rewrite failed only because its time ran out before it tried any
+    target: the check of the whole file (``timed_out`` ``file``) or the operation's time
+    (``operation_timed_out``). That does not say there are none, or none to rewrite.
+
+    It found none, or every target it lists is ``skipped``, never reached. A result too
+    large to return leaves out only skipped targets, so any it left out were skipped too."""
+    return status == "failed" and (
+        all(
+            isinstance(target, dict) and target.get("status") == "skipped"
+            for target in result["targets"]
+        )
         and (result.get("timed_out") == "file" or result.get("operation_timed_out") is True)
     )
 
@@ -515,13 +547,25 @@ def reported(operation: dict[str, Any]) -> dict[str, Any]:
         if operation.get("kind") in _BATCHES:
             shown["stopped"] = _stopped_batch(outcome)
     result = outcome.result or {}
+    failure = result.get("failure")
     if (
         operation.get("kind") == "check"
         and result.get("status") == "timeout"
-        and not retryable_failure(result.get("failure"))
+        and not retryable_failure(failure)
+        # An older service says only that the time ran out, not how to have more.
+        and not (isinstance(failure, dict) and failure.get("message"))
     ):
-        # The proof's own time: `check` cannot raise it, as `check --all` says too.
         shown["hint"] = _CHECK_TIMEOUT_HINT
+    if operation.get("kind") == "check" and result.get("status") == "partial":
+        shown["hint"] = _PARTIAL_HINT
+    if (
+        operation.get("kind") in REWRITE_SUCCESSES
+        and isinstance(result.get("targets"), list)
+        and _out_of_time_before_any_target(str(result.get("status")), result)
+    ):
+        shown["hint"] = (
+            _REWRITE_FILE_HINT if result.get("timed_out") == "file" else _REWRITE_TIMEOUT_HINT
+        )
     return shown
 
 

@@ -66,6 +66,33 @@ def test_an_edit_checks_again_only_the_file_and_what_imports_it(chain, capsys, e
     assert (report["passed"], report["cached"]) == (3, 3 - len(again))
 
 
+@pytest.mark.parametrize("modules", [3, 4])
+def test_a_base_with_failed_modules_reuses_a_pass_only_in_its_own_tree(chain, capsys, modules):
+    root, service = chain
+    (root / "lakefile.toml").write_text('name = "Chain"\n')
+    (root / "lake-manifest.json").write_text('{"version":"1.1.0","name":"Chain","packages":[]}')
+    # The chain's three files are the modules it built; a fourth failed, or none did.
+    service.environment["project"] = {
+        "modules": modules,
+        "built": 3,
+        "excluded": 0,
+        "readers": 0,
+        "module_files": "4A==",
+    }
+    run(root, capsys, "connect")
+    run(root, capsys, "check", "--all")
+    checked(service)
+    report = run(root, capsys, "check", "--all")[1]
+    assert report["cached"] == 3 and not checked(service)
+    failed = "1 of the base's 4 modules failed to build, so a recorded pass is reused only "
+    assert (failed in report["note"]) is (modules == 4)
+    # After any edit, a failed build cannot vouch for what an unchanged module reads.
+    (root / "Leaf.lean").write_text(CHAIN["Leaf.lean"] + "-- edited\n")
+    report = run(root, capsys, "check", "--all")[1]
+    assert report["cached"] == (0 if modules == 4 else 2)
+    assert (failed in report.get("note", "")) is (modules == 4)
+
+
 @pytest.mark.parametrize("exact", [False, True])
 def test_a_root_edit_and_restore_agree_with_no_cache(project, capsys, exact):  # noqa: F811
     root, service = project
@@ -203,13 +230,20 @@ def test_a_draft_pass_is_never_recorded_or_reused(chain, capsys):
     assert CheckCache(root / ".leanwarp").read() == {}
 
 
-@pytest.mark.parametrize("identity", ["identity-2", None])
+@pytest.mark.parametrize("identity", ["identity-2", None, "older"])
 def test_another_check_identity_reuses_nothing_and_says_so(chain, capsys, identity):
     root, service = chain
     run(root, capsys, "connect")
     run(root, capsys, "check", "--all")
     checked(service)
-    service.check_identity = identity
+    if identity == "older":
+        # As an SDK before 0.2.20 recorded them: without the identity.
+        record = root / ".leanwarp" / CACHE_NAME
+        document = json.loads(record.read_text())
+        for row in document["entries"].values():
+            del row["check_identity"]
+        record.write_text(json.dumps(document))
+    service.check_identity = "identity-2" if identity == "older" else identity
     report = run(root, capsys, "check", "--all")[1]
     assert report["cached"] == 0
     assert checked(service) == [sorted(CHAIN)]
@@ -217,6 +251,15 @@ def test_another_check_identity_reuses_nothing_and_says_so(chain, capsys, identi
         # A workspace that names no identity keys nothing, so nothing is said.
         assert "cache_outdated" not in report and "note" not in report
         return
+    if identity == "older":
+        # Whether the files or LeanWarp changed cannot be told, and the note says so.
+        assert "cache_outdated" not in report and report["cache_older_sdk"] == 3
+        assert report["note"].startswith(
+            "3 file(s) had passes recorded only by an SDK before 0.2.20, which did not note "
+            "the check identity"
+        )
+        return
+    assert "cache_older_sdk" not in report
     assert report["cache_outdated"] == 3
     assert report["note"].startswith(
         "3 file(s) had passes recorded only under another check identity"
@@ -549,13 +592,13 @@ def test_a_qualified_row_cannot_be_saved_or_read_as_an_independent_pass(tmp_path
     with CheckCache(tmp_path) as cache:
         row = {"file": "A.lean", "status": "ok", "unchecked_packages": {"packages": ["dep"]}}
         cache.record_passes(keys, [row], "earlier", "identity")
-        assert cache.answers(keys, "identity") == ({}, 0)
+        assert cache.answers(keys, "identity") == ({}, 0, 0)
         cache.record({keys["A.lean"]: {**row, "operation_id": "earlier"}})
-        assert cache.answers(keys, "identity") == ({}, 0)
+        assert cache.answers(keys, "identity") == ({}, 0, 0)
         # A row edited by hand, whatever its identity, is read as no row at all.
         cache.record({"b" * 64: {"file": "A.lean", "status": "ok", "operation_id": "x",
                                  "check_identity": ["edited"]}})  # fmt: skip
-        assert cache.answers(keys, "identity") == ({}, 0)
+        assert cache.answers(keys, "identity") == ({}, 0, 0)
 
 
 def test_a_new_package_command_can_read_files_even_when_the_base_had_no_readers():

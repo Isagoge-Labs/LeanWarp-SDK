@@ -1,6 +1,14 @@
 ---
 name: leanwarp
-description: Checks and formally verifies Lean 4 proofs on hosted workers built for agents, with no local Lean install: the Lean 4 versions LeanWarp serves (stable and release candidates), ready-built Mathlib, and whole Lake projects with their pinned libraries, private GitHub dependencies included. Use when working with Lean 4 in any way: .lean files, Lake projects and lakefiles, Mathlib, theorems and proofs, sorry or ?_ holes, Lean errors, reading goals, trying tactics, verifying a proof against an exact statement, formalization, or checking many proofs for proof search, evaluation and RL rollouts. Includes setup: install, sign in, connect.
+description: >-
+  Checks and formally verifies Lean 4 proofs on hosted workers built for agents, with no
+  local Lean install: the Lean 4 versions LeanWarp serves (stable and release candidates),
+  ready-built Mathlib, and whole Lake projects with their pinned libraries, private GitHub
+  dependencies included. Use when working with Lean 4 in any way: .lean files, Lake
+  projects and lakefiles, Mathlib, theorems and proofs, sorry or ?_ holes, Lean errors,
+  reading goals, trying tactics, verifying a proof against an exact statement,
+  formalization, or checking many proofs for proof search, evaluation and RL rollouts.
+  Includes setup: install, sign in, connect.
 ---
 
 # LeanWarp
@@ -22,11 +30,11 @@ never run Lean locally (`lean`, `lake build`).
   `connect` warns that fewer than five remain, tell the user, and never delete
   workspaces yourself.
 - **Worker:** a warm Lean process for one workspace. The first operation loads
-  the project's imports; later ones reuse them, and a draft check redoes only
-  the part of the file you changed. It bills per second while it runs, idle
+  the project's imports; later ones reuse them, and a draft check keeps Lean's
+  work on everything above your edit. It bills per second while it runs, idle
   time included, until `leanwarp stop`, its idle timeout (10 minutes by
   default; `leanwarp resources` shows it) or its maximum lifetime. Run
-  `leanwarp stop` only when you're done with the work, not between steps.
+  `leanwarp stop` when you're done with the work or before a long break, not between steps.
 - **One operation at a time per workspace:** while one runs, another is refused
   (`operation_running` from the same folder, `workspace_busy` from another
   client, and from `stop` or `delete` in any folder). Commands run in parallel in one folder wait up to 10 seconds for
@@ -37,7 +45,8 @@ never run Lean locally (`lean`, `lake build`).
 
 What you can do:
 
-- **Edit proofs on a warm worker**, reading goals and trying tactics at a hole.
+- **Edit proofs on a warm worker:** after each edit, ask about the proof you changed
+  alone, and see the goals that each tactic you might write would leave.
 - **Verify a proof against the user's exact statement**, checked by Lean's
   kernel.
 - **Work in the user's own project.** A whole Lake project, on any Lean version
@@ -140,17 +149,19 @@ Skip any step that is already done.
 
 | You want to | CLI | MCP tool |
 | --- | --- | --- |
-| **Interactive work: stay on one warm worker, which keeps imports loaded** | | |
-| Compile a file while editing | `check --draft FILE` | `check(draft=true)` |
-| See the goals at one position | `inspect FILE --line N --column N` | `inspect` |
-| See the goals at every tactic of a file | `proof-states FILE` | `proof_states` |
-| List every `sorry` and `?_` | `holes FILE` | `holes` |
-| Try tactics at a `sorry` or `?_` without editing | `try-tactics FILE --line N --column N --tactic T …` | `try_tactics` |
-| Find a tactic that closes a hole | `suggest FILE --line N --column N`, then `apply` | `suggest`, `apply` |
+| **While you edit: stay on one warm worker, which keeps imports loaded** | | |
+| After an edit: does the proof you just changed work? | `check --draft --through edit FILE` | `check(draft=true, through="edit")` |
+| Does the whole file compile, later proofs included? | `check --draft FILE` | `check(draft=true)` |
+| At a `sorry` or `?_`: its goals, and the goals each tactic you name would leave, without editing the file | `try-tactics FILE --line N --column N --goals --tactic T …` | `try_tactics(goals=true)` |
+| Every `sorry` and `?_`, with the goals of the first 16 | `holes FILE` (only some: `--at LINE:COLUMN`, repeated) | `holes` (`at`) |
+| The goals at any tactic, not only at a hole | `inspect FILE --line N --column N` | `inspect` |
+| The goals before and after every tactic of a file | `proof-states FILE` | `proof_states` |
+| Have LeanWarp find a tactic that closes a hole. It searches the library only if you ask: `--tactic 'exact?'` | `suggest FILE --line N --column N`, then `apply` | `suggest`, `apply` |
 | Move each unfinished theorem's proof into its own lemma | `sorry2lemma FILE`, then `apply` | `sorry2lemma`, `apply` |
 | Move each named `have` into a lemma | `have2lemma FILE`, then `apply` | `have2lemma`, `apply` |
 | Shorten proofs, or fill `sorry`s with standard tactics | `simplify-proofs FILE` or `repair-proofs FILE`, then `apply` | `simplify_proofs`, `repair_proofs`, `apply` |
 | List a file's declarations and their dependencies | `declarations FILE` | `extract_decls` |
+| See how a declaration uses each dependency, which module provides it, and the axioms behind it | `declarations FILE --name NAME …` | `extract_decls(names=[…])` |
 | **Data about many declarations** | | |
 | Run a Lean program over many built modules, such as `Mathlib.Order.*`, or list what each declares | `analyze FILE.lean MODULE …`, `analyze exports MODULE …` | `analyze`, then `analysis_records` |
 | **Final answers** | | |
@@ -176,18 +187,27 @@ the task needs.
 **Prove a theorem in the user's project**
 
 ```sh
-leanwarp check --draft Foo.lean                  # fast compile; sorry is only a warning
-# to try tactics where there is no hole yet, write `sorry` there first
-leanwarp holes Foo.lean                          # every sorry and ?_, with its position and goal
-leanwarp inspect Foo.lean --line 12 --column 3   # the goals at a tactic
-leanwarp try-tactics Foo.lean --line 14 --column 5 --tactic simp --tactic omega
-                                                 # tries tactics at a hole without editing;
-                                                 # a tactic that closes the goal is not a proof yet
-# write the tactic that worked into the file, then check --draft again
+leanwarp check --draft Foo.lean                  # the whole file, once; sorry is only a warning
+leanwarp holes Foo.lean                          # every sorry and ?_, with its position and goals
+
+# The loop, at a sorry or ?_ (write one where you want to work):
+leanwarp try-tactics Foo.lean --line 14 --column 5 --goals --tactic simp --tactic omega --tactic 'cases h'
+                                                 # each tactic: `closed`, or `open` with the goals it leaves
+# write the tactic you choose into the file, with sorry for what it leaves, then
+leanwarp check --draft --through edit Foo.lean   # `partial`, exit 4: no error down to there; exit 1: there is one
+
+leanwarp check --draft Foo.lean                  # when the proof is done: the later ones too
 leanwarp check Foo.lean                          # strict: no errors, no sorry, no axiom beyond Lean's standard ones
 leanwarp verify Foo.lean --declaration Foo.main --target '∀ (n : ℕ), 0 < n → n ≠ 0' \
   --context-file ctx.txt                         # proves exactly the user's statement
 ```
+
+The two calls in the loop stop at the declaration you are working on, so the rest of a
+long file costs no time. `holes` (with `--at` too), `inspect`, `proof-states`, a
+`try-tactics` without `--goals` and a `check --draft` without `--through` wait for the
+whole file. To see one hole's goals
+right after an edit, use `try-tactics --goals`, with `--tactic skip` if you have nothing
+to try: `hole` has the goals before any tactic.
 
 **Close holes with suggestions**
 
@@ -265,7 +285,7 @@ returns it. Read `success` first:
 | --- | --- | --- | --- | --- |
 | `true` | `true` | `0` | It passed, or the tool did its job | Continue |
 | `false` | `true` | `1` | It did not pass | Read the details below |
-| `false` | `false` | `4` | No verdict | Read `status` below |
+| `false` | `false` | `4` | No verdict. With `status` `partial`: no error so far | Read `status` below |
 | `null` | `null` | `3` | Still running | Run `leanwarp wait` (MCP `wait`) until it ends; never submit it again (from `connect`: run the same `connect` again instead) |
 
 Exit `2` means the command could not run: its JSON has `error` (a stable code),
@@ -275,7 +295,8 @@ Exit `2` means the command could not run: its JSON has `error` (a stable code),
 a batch):
 
 - `ok`: accepted. For a strict check or `verify`, by Lean's kernel in
-  LeanWarp's checker.
+  LeanWarp's checker. For a draft check (`strict: false`), `ok` only means it
+  compiles: it may still contain `sorry`.
 - `error`: Lean's errors, in `diagnostics`. If the project sets
   `warningAsError`, treat warnings in an `ok` result as errors.
 - `rejected`: `failure.kind` says why: `axioms` (`sorry`, `admit`,
@@ -283,37 +304,68 @@ a batch):
   `Quot.sound`), `kernel`, `policy`, `target_mismatch` (it proves another
   statement), `declaration_missing`, `target_elaboration`,
   `candidate_elaboration` or `unchecked_packages`.
-- On Lean 4.32 and later, strict checks can independently check imports your
-  environment built, and a warm worker can reuse checked imports. On earlier
-  versions, or when coverage is unconfirmed, a file that otherwise passes and
-  uses those packages gets `unchecked_packages`. Only `ok` passes. Tell the user
-  which packages `unchecked_packages.packages` names; changing the proof will
-  not help. Fixed-target verification rejects those imports on every version
-  (`failure.kind` `unchecked_packages`).
+- `unchecked_packages`: Lean accepted the file, but it uses packages your
+  environment built that LeanWarp could not check independently, as on every Lean
+  version before 4.32. It is not a pass, and changing the proof will not help: tell
+  the user which packages `unchecked_packages.packages` names. `verify` answers
+  `rejected` instead, with `failure.kind` `unchecked_packages`, on every version.
+- `partial`: the answer to `check --draft --through`, which you asked to stop early.
+  It is never a pass, and there is nothing to retry. Exit `4`: no error from the top of
+  the file to `coverage.through_line`. Exit `1`: there is one, in `diagnostics`.
+  Nothing from `coverage.not_checked_from_line` on was checked. If your change is in the
+  file's last command, or the worker has no earlier check of the file, the whole file is
+  checked instead, and you get an ordinary draft result: `ok` (exit `0`) or `error`.
 - No verdict: `timeout`, `infrastructure_failure` or `not_checked`. Retry the
   same command when `failure.retryable` is true, and never change the proof
-  because of it. A `timeout` that is not retryable is the proof's own: check it
-  again with a longer limit (`leanwarp check-files FILE --file-timeout 300`,
+  because of it. A `timeout` that is not retryable would only time out again at the same
+  limit: give it a longer one (`leanwarp check FILE --file-timeout 300`,
   or `--proof-timeout 300` for a batch proof), and if it is `timeout` again,
   change the proof. Two kinds that are not retryable need a source
   change: `incomplete_reading` (remove the `#exit` or the `import` after the
-  header) and `resource_limit` (a size limit, or Lean ran out of stack);
-  `failure.message` says what to change: simplify the proof, split the file,
-  check the files it imports, or make a deep recursion shallower.
+  header) and `resource_limit` (a size limit, Lean ran out of stack, or matching
+  the statement to a fixed target took too long); `failure.message` says what to
+  change: simplify the proof, split the file, check the files it imports, make a
+  deep recursion shallower, or state the theorem exactly as the target does.
 
 **`verify` passed** only when `success` is `true`.
 
 **Per operation:**
 
 - `inspect`: read `goal_status`, not `status`. `available`: the goals are in
-  `goal_contexts`. `unavailable` never means the goal is solved.
-- `try-tactics`: each tactic's `outcome` is `closed_proof`, `open_proof_state`,
-  `tactic_error`, `timeout` or `rejected`.
+  `goal_contexts`. `no_goals`: none is left there. `omitted`: they were too large to
+  return. `unavailable` never means the goal is solved.
+- `try-tactics --goals`: `success: true` only means the tactics ran; read each
+  tactic's `state`.
+  - `closed`: it closes this hole. Write its `replacement` in the hole's place (at a term,
+    the tactic in `by`), then check the file: this is not a
+    verdict, and says nothing of other `sorry`s. `goals`, if any, are others of the
+    declaration that are still open, counted in `goals_beside`, with Lean's `unsolved
+    goals` error for them in `diagnostics`.
+  - `open`: `goals` lists what is left. The last `goals_beside` of them are not this
+    hole's, but others of the declaration. With a `reason`, nothing of this hole's
+    goal is left, but the rest of the declaration decides whether that holds: write it in
+    (at a term, in `by`) and check the file. At a `?_` in a term the tactic runs in a `by`
+    of its own, so only this hole's goals are listed.
+  - `failed`: Lean refused it (`diagnostics`), or it used `sorry`. A branch it leaves
+    unfinished is refused too: write `?_` there, and its goal is listed. An error
+    elsewhere in the declaration, listed in `file_errors`, fails every tactic.
+  - `timed_out`: says nothing about the tactic; `--tactic-timeout 60000` gives it a minute,
+    the most there is.
+  - `unavailable`: no answer; act on `reason`. Never read it as no goals left.
+- `try-tactics` without `--goals`: `success: true` only means the tactics ran too;
+  each tactic has an `outcome` instead, `closed_proof`,
+  `open_proof_state`, `tactic_error`, `timeout` or `rejected`, and no goals.
 - `holes` and `declarations`: they succeed even when the file does not compile,
   so also read `status`. Never treat a hole whose `state` is `unknown` as
   proved.
+- `declarations --name`: in `axiom_audits`, `unavailable` says nothing about a
+  declaration's axioms. It is not a verdict; `check` and `verify` are.
 - `suggest`: `closed` means a tactic closed that hole and passed the recheck.
-  `verification` `declaration` is an editing aid, not a verdict.
+  `verification` `declaration` is an editing aid, not a verdict. `not_closed`: no
+  tactic it tried closed the hole. `not_checked`: none could be tried, so there is
+  no verdict (exit `4`); `failure` says why.
+  Try `timed_out_tactics` again with a longer `--tactic-timeout`, one at a time if they
+  time out again: a tactic that never stops can use up the others' time.
 - `sorry2lemma`, `have2lemma`, `simplify-proofs`, `repair-proofs`: run `apply`
   only when the result has `source_changed: true`. A `simplify-proofs` target
   whose `status` is `failed` is one no tactic tried could shorten; its proof
@@ -358,6 +410,7 @@ reference covers every code.
 | `base.changed`, `changes.too_large` in a Lake project, a library module the environment doesn't build | A rebuild is needed, charged from prepaid credit. Tell the user what changed and the two ways on: `--base NAME` builds a separate base, `--new-base` replaces this one for every folder using it. Ask before rebuilding; the reference's "The base" gives the steps |
 | `changes.too_large` with plain files, or a file can't be uploaded | Run `leanwarp files`, then add unrelated paths to `.leanwarpignore`. Never delete or move the user's files |
 | `environment_reconnect_required` | The environment was built for an earlier LeanWarp release; files and results are kept. Tell the user it needs one new build, charged from prepaid credit |
+| `base.changed` naming only `LeanWarp` | LeanWarp was updated, not the user's files: the project needs rebuilding with `connect --new-base` and the original libraries |
 | `leanwarp_budget_exceeded`, `leanwarp_insufficient_credit`, or a build's `budget_exceeded` or `insufficient_credit` | A money stop: never retry it as it is. Keep finished results and tell the user what was not checked and what stopped it: `money_stop`, `scope` on a refusal or `error_scope` on an operation. Ask whoever controls that limit or credit. Never switch keys or folders to continue; once allowed, resume only the unfinished work |
 | `operation_running` | Wait for the running operation. Use `leanwarp wait` only if it is this project's latest operation |
 | `workspace_busy` | An operation is running in the workspace, or its worker is starting or stopping; `stop` and `delete` answer it too, from this folder as well. Wait for the operation (`leanwarp wait`) or cancel it (`leanwarp cancel`), then run the command again; a worker that is starting or stopping needs only a moment |

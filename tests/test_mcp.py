@@ -176,11 +176,14 @@ def test_budget_tools_read_and_set_a_task_limit_and_a_money_stop_names_its_limit
     )
 
     # A history page reads no budget per row, a money-stopped one included.
+    row = {"operation_id": "o", "workspace_id": "w", "state": "failed", "revision": 1}
+    row.update(error_code="leanwarp_budget_exceeded", error_scope="account")
+
     def history(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/operations") and request.method == "GET":
-            row = {"operation_id": "o", "workspace_id": "w", "state": "failed"}
-            row.update(error_code="leanwarp_budget_exceeded", error_scope="account")
             return httpx.Response(200, json={"operations": [row], "next_cursor": None})
+        if request.url.path.endswith("/operations/o"):
+            return httpx.Response(200, json=row)
         return handle(request)
 
     service.handle = history  # type: ignore[method-assign]
@@ -188,6 +191,9 @@ def test_budget_tools_read_and_set_a_task_limit_and_a_money_stop_names_its_limit
     page = call(server, "history", {"workspace_id": "w"})
     assert page["operations"][0]["money_stop"]["limit"] == "account"
     assert not [r for r in service.requests[before:] if r.url.path.endswith("/budget")]
+    # `status` of that one operation says what is available now.
+    stored = call(server, "status", {"operation_id": "o"})["operation"]
+    assert stored["money_stop"]["now"]["available_microusd"] == "50000"
 
 
 def test_a_build_the_shared_limit_stopped_is_a_money_stop_with_what_is_available_now():
@@ -243,6 +249,18 @@ def test_every_operation_tool_returns_its_operation_id(served, tool):
         call(server, tool, {**OPERATION_TOOLS[tool], "retention": "short"})
         sent = next(request for request in reversed(service.requests) if request.method == "POST")
         assert json.loads(sent.content)["retention"] == "short"
+    # An option is sent only when set.
+    option = {
+        "check": {"through": "edit", "timeout": 90},
+        "try_tactics": {"timeout_ms": 500, "goals": True},
+        "holes": {"at": [{"line": 1, "column": 30}]},
+        "extract_decls": {"names": ["a"]},
+    }.get(tool)
+    if option:
+        call(server, tool, {**OPERATION_TOOLS[tool], **option})
+        posted = (json.loads(r.content) for r in service.requests if r.method == "POST")
+        sent = [body["payload"] for body in posted if "payload" in body]
+        assert not option.keys() & sent[0].keys() and sent[-1] == {**sent[0], **option}
 
 
 def test_wait_status_and_cancel_accept_an_operation_id(served, tmp_path):
@@ -323,6 +341,14 @@ def test_status_never_embeds_a_result(served):
         "error_message",
     }
     assert status["operation"]["success"] is False
+
+
+def test_no_description_is_longer_than_mcp_clients_show(served):
+    """Claude Code cuts a server's instructions and each tool's description at 2,048."""
+    _, server = served
+    texts = {tool.name: tool.description for tool in asyncio.run(server.list_tools())}
+    texts["instructions"] = server.instructions
+    assert {name: len(text) for name, text in texts.items() if len(text) > 2048} == {}
 
 
 def test_wait_is_capped_for_mcp_clients(served):
@@ -418,8 +444,11 @@ def test_simplification_summary_explains_unchanged_and_keeps_failed_attempts(ser
     result["operation_timed_out"] = True
     timed_out = call(server, "simplify_proofs", {"file": "Main.lean"})["hint"]
     assert "time limit" in timed_out and "no shorter proof" not in timed_out
+    # Failed with every target skipped: the time ran out before any was tried.
     result["status"] = "failed"
-    assert "hint" not in call(server, "simplify_proofs", {"file": "Main.lean"})
+    failed = call(server, "simplify_proofs", {"file": "Main.lean"})
+    assert failed["decided"] is False and "no shorter proof" not in failed["hint"]
+    assert "--execution-timeout" in failed["hint"]
 
 
 def test_display_sorts_declarations_before_shortening_without_changing_the_receipt(served):
@@ -438,6 +467,23 @@ def test_display_sorts_declarations_before_shortening_without_changing_the_recei
     assert rows[0]["name"] == "25"
 
 
+def test_named_declarations_come_whole_or_say_what_was_cut():
+    used = [{"name": f"D{n}", "roles": ["type", "value"]} for n in range(30)]
+    audit = {"declaration": "a", "status": "ok", "axioms": [f"ax{n}" for n in range(9)]}
+    result = {
+        "status": "ok",
+        "declarations": [{"name": "a", "dependency_evidence": used}],
+        "axiom_audits": [audit],
+    }
+    assert compact(operation(result, "extract_decls"))["result"] == result
+    result["declarations"][0]["type"] = "T" * 16_384
+    shown = compact(operation(result, "extract_decls"))
+    (declaration,) = shown["result"]["declarations"]
+    assert declaration["dependency_evidence"] == used[:5]
+    assert shown["omitted"]["result.declarations[].dependency_evidence"] == 25
+    assert shown["result"]["axiom_audits"] == [audit]
+
+
 def test_a_shortened_batch_keeps_its_failing_entries():
     results = [{"file": f"F{n}.lean", "status": "ok", "diagnostics": []} for n in range(64)]
     results[40] = {"file": "F40.lean", "status": "error", "diagnostics": [{"severity": "error"}]}
@@ -451,6 +497,14 @@ def test_a_shortened_trial_list_keeps_the_tactic_that_closed_the_goal():
     trials.append({"tactic": "omega", "outcome": "closed_proof"})
     shown = compact(operation({"results": trials}, "try_tactics"))
     assert shown["result"]["results"][0]["tactic"] == "omega"
+    # With goals, a row that fits comes whole: a goal without its hypotheses misleads.
+    goal = {"target": "p", "hypotheses": [f"h{n} : p" for n in range(12)]}
+    left = {"tactic": "constructor", "state": "open", "goals": [goal] * 6, "goal_count": 6}
+    answer = {"hole": {"goals": [goal]}, "results": [left], "coverage": {"through_line": 3}}
+    assert compact(operation(answer, "try_tactics"))["result"] == answer
+    ran = [{"tactic": f"t{n}", "state": "failed", "diagnostics": ["x" * 900]} for n in range(31)]
+    shown = compact(operation({**answer, "results": [*ran, left]}, "try_tactics"))["result"]
+    assert shown["results"][0]["tactic"] == "constructor" and shown["coverage"]["through_line"] == 3
 
     # A rewrite's attempts: more time may help the ones that ran out of it.
     attempts = [{"tactic": f"t{n}", "status": "error", "timeout_ms": 500} for n in range(15)]
@@ -474,7 +528,7 @@ def test_a_shortened_trial_list_keeps_the_tactic_that_closed_the_goal():
 
 
 def test_short_results_are_unchanged_but_for_the_envelope():
-    result = {"status": "ok", "diagnostics": [], "cached": True}
+    result = {"status": "ok", "strict": False, "diagnostics": [], "cached": True}
     assert compact(operation(result)) == {
         "success": False,
         "operation_id": "o",
@@ -496,10 +550,13 @@ def test_a_result_too_large_for_any_shortening_keeps_its_scalars():
 def test_a_result_too_large_for_any_shortening_keeps_its_failure():
     # A non-verdict must never read as a verdict, however much is cut.
     failure = {"kind": "internal", "retryable": True, "message": "Retry it."}
-    result = {"status": "infrastructure_failure", "failure": failure}
-    result.update({f"field{n}": {"text": "x" * 500} for n in range(500)})
-    shown = compact(operation(result))
-    assert shown["result"] == {"status": "infrastructure_failure", "failure": failure}
+    coverage = {"complete": False, "through_line": 9}
+    for kept in (
+        {"status": "infrastructure_failure", "failure": failure},
+        {"status": "partial", "coverage": coverage},
+    ):
+        cut = {f"field{n}": {"text": "x" * 500} for n in range(500)}
+        assert compact(operation({**kept, **cut}))["result"] == kept
 
 
 def test_the_compact_form_says_whether_the_work_was_decided():
@@ -508,11 +565,12 @@ def test_the_compact_form_says_whether_the_work_was_decided():
     undecided = reported(operation({"status": "timeout", "failure": {"kind": "timeout"}}))
     shown = compact(undecided)
     assert (shown["success"], shown["decided"]) == (False, False)
-    # A single check's own time cannot be raised: it says where a longer one is.
-    assert shown["hint"] == (
-        "the file used all 60 seconds of Lean's work a single check has: check it with "
-        "`leanwarp check-files FILE --file-timeout 300` (adding `--draft` for a draft check)"
-    )
+    assert "`leanwarp check FILE --file-timeout 300`" in shown["hint"]
+    # The service's own message, where it has one, already says how to have more time.
+    told = {"kind": "timeout", "retryable": False, "message": "Give it more with ..."}
+    assert "hint" not in reported(operation({"status": "timeout", "failure": told}))
+    partial = {"status": "partial", "coverage": {"complete": False}, "diagnostics": []}
+    assert "no verdict on the file" in compact(reported(operation(partial)))["hint"]
     retryable = {"status": "timeout", "failure": {"kind": "time_limit", "retryable": True}}
     assert "hint" not in reported(operation(retryable))
     assert "hint" not in reported(operation({"status": "timeout"}, kind="check_files"))

@@ -2016,11 +2016,14 @@ def test_a_base_refusal_says_what_differs_and_what_to_do(lake, capsys, monkeypat
     from leanwarp_cloud import cli
 
     root, service, cloud, session = lake
-    # The command closes its client.
-    command = LeanWarpCloud(
-        "secret", base_url="https://api.example", transport=httpx.MockTransport(service.handle)
+    # Each command closes its client.
+    monkeypatch.setattr(
+        cli,
+        "load_client",
+        lambda **_: LeanWarpCloud(
+            "secret", base_url="https://api.example", transport=httpx.MockTransport(service.handle)
+        ),
     )
-    monkeypatch.setattr(cli, "load_client", lambda **_: command)
     session.connect()
     service.base_changes = ["lakefile.toml", "data/input.json"]
     session._forget(json.loads(session.path.read_text()))
@@ -2034,6 +2037,16 @@ def test_a_base_refusal_says_what_differs_and_what_to_do(lake, capsys, monkeypat
     assert "`leanwarp connect --base NAME` builds a separate base" in message
     assert "`leanwarp connect --new-base` replaces it for every folder that uses it" in message
     assert "same --base NAME" not in message and "last connected" not in message
+    # Only what LeanWarp builds with changed: an update, never the folder.
+    service.base_changes = ["LeanWarp"]
+    assert cli.main(["--project", str(root), "connect", "--no-build"]) == 2
+    updated = json.loads(capsys.readouterr().out)
+    assert updated["error"] == "base.changed" and updated["changed"] == ["LeanWarp"]
+    message = updated["message"]
+    assert message == (
+        "LeanWarp was updated; this project needs rebuilding: `leanwarp connect --new-base` "
+        "(`new_base` in MCP and Python), with every original --library flag"
+    )
     service.base_changes = []
     # Not named by a connect, as from submit_environment: nothing was built.
     reply = httpx.Response(

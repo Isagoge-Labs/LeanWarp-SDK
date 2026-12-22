@@ -92,7 +92,6 @@ a typical session:
   leanwarp doctor            show which environment this project runs on
   leanwarp files             list the Lean files that would upload
   leanwarp connect           connect the project (a new environment build uses credit)
-  leanwarp connect --new-base  refresh the base with the current files and build recipe
   leanwarp check Main.lean   compile a file and report Lean errors
   leanwarp verify Main.lean --declaration NAME --target 'STATEMENT'
   leanwarp stop              stop the worker when you are done
@@ -106,10 +105,11 @@ results:
   (infrastructure_failure), it was not checked (not_checked), or the operation
   failed. Retry those when "retryable" is true; do not change the proof. A
   timeout that is not retryable used the file's whole time (60 seconds of Lean's
-  work): check it with `leanwarp check-files FILE --file-timeout SECONDS`, and if
-  it times out again, the proof most likely never ends. The failure kind
-  incomplete_reading is an exception too: Lean stopped reading at an #exit or an
-  import after the header, so remove it. On Lean 4.32 and later, strict
+  work): check it with `leanwarp check FILE --file-timeout SECONDS`, and if
+  it times out again, the proof most likely never ends. Two failure kinds need a
+  change instead: incomplete_reading (Lean stopped reading at an #exit or an
+  import after the header, so remove it) and resource_limit (its message says what
+  to change). On Lean 4.32 and later, strict
   checks can independently check imports your environment built, and later
   edits can reuse checked imports. On earlier versions, or without confirmed
   coverage, a file that otherwise checks and imports from those packages gets
@@ -126,7 +126,8 @@ exit codes:
      `leanwarp wait`, never submit it again
   4  no verdict: the work timed out or could not be completed; retry it when
      "retryable" is true (failure kind incomplete_reading: remove the #exit or
-     the import after the header, then check again)
+     the import after the header; resource_limit: change what its message says;
+     then check again)
 
 in CI:
   leanwarp connect --ephemeral     a workspace for this job alone
@@ -378,6 +379,21 @@ def _wait_seconds(value: str) -> float:
     return seconds
 
 
+def _through(value: str) -> str | int:
+    if value == "edit":
+        return value
+    if value.isdecimal() and int(value) >= 1:
+        return int(value)
+    raise argparse.ArgumentTypeError("must be `edit` or a line number, from 1")
+
+
+def _position(value: str) -> dict[str, int]:
+    line, _, column = value.partition(":")
+    if not (line.isdecimal() and column.isdecimal() and int(line) and int(column)):
+        raise argparse.ArgumentTypeError("must be LINE:COLUMN, both from 1")
+    return {"line": int(line), "column": int(column)}
+
+
 def _entry_seconds(value: str) -> int:
     """A file's or proof's own time, refused here at the service's bound."""
     try:
@@ -565,8 +581,18 @@ def parser() -> argparse.ArgumentParser:
         type=_entry_seconds,
         metavar="SECONDS",
         help=(
-            "with --all: seconds of Lean's own work per file, not LeanWarp's re-check, "
-            "1 to 300 (default 60)"
+            "seconds of Lean's own work per file, not LeanWarp's re-check, 1 to 300 (default 60)"
+        ),
+    )
+    check.add_argument(
+        "--through",
+        type=_through,
+        metavar="edit|LINE",
+        help=(
+            "with --draft: stop after the command (theorem, def, ...) you changed, or the one "
+            "LINE is in, for the soonest answer. Unless that is the end of the file, the result "
+            "is `partial`, never a pass: exit 1 means an error up to there, exit 4 none, and "
+            "`coverage` says what was checked"
         ),
     )
     check.add_argument(
@@ -591,7 +617,8 @@ def parser() -> argparse.ArgumentParser:
     tactics = commands.add_parser(
         "try-tactics",
         help="try tactics at a sorry or ?_ without editing the file",
-        description="Try tactics from one captured goal. The default limit uses the sum of the "
+        description="Try tactics at a sorry or ?_ without editing the file. With --goals, see "
+        "the hole's goals and those each tactic leaves. The default limit uses the sum of the "
         "tactic budgets plus overhead. A shorter explicit limit scales budgets down.",
     )
     tactics.add_argument("file", metavar="FILE", help="a .lean file in the project")
@@ -607,6 +634,18 @@ def parser() -> argparse.ArgumentParser:
         required=True,
         metavar="TACTIC",
         help="a tactic to try; repeat for several. " + _MULTILINE_TACTIC,
+    )
+    tactics.add_argument(
+        "--tactic-timeout",
+        type=int,
+        metavar="MS",
+        help="milliseconds per tactic (default 30000; above 60000 counts as 60000)",
+    )
+    tactics.add_argument(
+        "--goals",
+        action="store_true",
+        help="show the hole's goals and those each tactic leaves, without waiting for the file "
+        "after the hole's declaration",
     )
 
     verify = commands.add_parser(
@@ -646,15 +685,16 @@ def parser() -> argparse.ArgumentParser:
         "--tactic",
         action="append",
         metavar="TACTIC",
-        help="a tactic to try instead of LeanWarp's ranked portfolio; repeat for several. "
-        + _MULTILINE_TACTIC,
+        help="a tactic to try instead of LeanWarp's own list, which never searches the "
+        "library: use 'exact?' for that; repeat for several. " + _MULTILINE_TACTIC,
     )
     suggest.add_argument(
         "--tactic-timeout",
         type=int,
         metavar="MS",
-        help="milliseconds per tactic; by default LeanWarp's learned budgets, and up to "
-        "30 seconds for exact?, apply? and rw?",
+        help="milliseconds per tactic; by default 5000, and 30000 for exact?, apply? "
+        "and rw?. Try the result's timed_out_tactics "
+        "again with a longer one, at most 60000",
     )
 
     holes = commands.add_parser(
@@ -662,6 +702,13 @@ def parser() -> argparse.ArgumentParser:
     )
     holes.add_argument("file", metavar="FILE", help="a .lean file in the project")
     holes.add_argument("--no-goals", action="store_true", help="list positions only (faster)")
+    holes.add_argument(
+        "--at",
+        action="append",
+        type=_position,
+        metavar="LINE:COLUMN",
+        help="only the hole at this position, with its goals; repeat for up to 8",
+    )
 
     states = commands.add_parser(
         "proof-states",
@@ -679,6 +726,13 @@ def parser() -> argparse.ArgumentParser:
         "declarations", help="list the declarations a file adds, with types and dependencies"
     )
     declarations.add_argument("file", metavar="FILE", help="a .lean file in the project")
+    declarations.add_argument(
+        "--name",
+        action="append",
+        metavar="NAME",
+        help="list only this declaration, with how it uses each dependency, the module that "
+        "provides it, and the axioms it depends on; repeat for up to 32",
+    )
 
     obligations = commands.add_parser(
         "sorry2lemma",
@@ -815,7 +869,8 @@ def parser() -> argparse.ArgumentParser:
     proofs.add_argument(
         "codes",
         metavar="FILE.jsonl",
-        help='one {"custom_id": ..., "proof": ...} object per line; - reads standard input',
+        help='one {"custom_id": ..., "proof": ...} object per line, with an optional "target" '
+        "to check the exact statement; - reads standard input",
     )
     proofs.add_argument(
         "--draft",
@@ -826,7 +881,8 @@ def parser() -> argparse.ArgumentParser:
         "--proof-timeout",
         type=_entry_seconds,
         metavar="SECONDS",
-        help="seconds of Lean's own work per proof, not LeanWarp's re-check, 1 to 300 (default 60)",
+        help="seconds of Lean's own work per proof, 1 to 300 (default 60); LeanWarp's re-check "
+        "counts too for a proof with a target",
     )
 
     commands.add_parser(
@@ -1207,6 +1263,8 @@ def _request(args: argparse.Namespace) -> tuple[str, dict[str, Any]]:
             payload["timeout_ms"] = args.tactic_timeout
     elif kind == "holes":
         payload["goals"] = not args.no_goals
+        if args.at:
+            payload["at"] = args.at
     elif kind == "proof_states":
         payload["cursor"] = args.cursor
         if args.max_bytes is not None:
@@ -1214,7 +1272,8 @@ def _request(args: argparse.Namespace) -> tuple[str, dict[str, Any]]:
                 raise UsageError("--max-bytes must be from 4096 to 524288")
             payload["max_bytes"] = args.max_bytes
     elif kind == "extract_decls":
-        pass
+        if args.name:
+            payload["names"] = args.name
     elif kind == "sorry2lemma":
         payload.update(max_extractions=args.max, strict_final_check=args.strict_final_check)
         if args.prefix is not None:
@@ -1242,10 +1301,18 @@ def _request(args: argparse.Namespace) -> tuple[str, dict[str, Any]]:
             payload["timeout"] = args.proof_timeout
     elif kind == "check":
         payload["strict"] = not args.draft
+        if args.through is not None:
+            payload["through"] = args.through
+        if args.file_timeout is not None:
+            payload["timeout"] = args.file_timeout
     elif kind in {"inspect", "try_tactics"}:
         payload.update(line=args.line, column=args.column)
         if kind == "try_tactics":
             payload["tactics"] = args.tactic
+            if args.goals:
+                payload["goals"] = True
+            if args.tactic_timeout is not None:
+                payload["timeout_ms"] = args.tactic_timeout
     else:
         kind = "verify_target"
         context = ""
@@ -1291,8 +1358,8 @@ def main(argv: list[str] | None = None) -> int:
         root.error("check --all always waits until it is done; drop --wait")
     if args.command == "check" and args.all and args.retention is not None:
         root.error("--retention applies to one file's check; drop it with --all")
-    if args.command == "check" and not args.all and args.file_timeout is not None:
-        root.error("check --file-timeout applies with --all; use check-files for some files")
+    if args.command == "check" and args.through is not None and (args.all or not args.draft):
+        root.error("check --through stops one file's check early, so it needs FILE and --draft")
     if args.command == "check" and not args.all and args.every_file:
         root.error("check --every-file applies with --all")
     if args.command == "check" and not args.all and args.no_cache:

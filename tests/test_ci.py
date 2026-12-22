@@ -156,6 +156,29 @@ def test_cli_explains_unchanged_proof_without_changing_result(project, capsys):
     assert json.loads(output.out)["result"]["result"] == result
 
 
+def test_cli_rewrite_out_of_time_before_any_target_is_no_verdict(project, capsys):
+    root, service = project
+    run(root, capsys, "connect")
+    # Every target listed, none tried: the time ran out first.
+    result = {
+        "status": "failed",
+        "source_changed": False,
+        "extracted": 0,
+        "skipped": 2,
+        "targets": [{"status": "skipped"}, {"status": "skipped"}],
+        "operation_timed_out": True,
+    }
+    service.result_for = lambda _: result
+    assert cli.main(["--project", str(root), "have2lemma", "Main.lean", "--max", "2"]) == 4
+    shown = json.loads(capsys.readouterr().out)
+    assert (shown["success"], shown["decided"]) == (False, False)
+    assert "--execution-timeout" in shown["hint"]
+    # One check of the whole file took too long: no target was found.
+    result.update(targets=[], skipped=0, timed_out="file", operation_timed_out=False)
+    assert cli.main(["--project", str(root), "sorry2lemma", "Main.lean"]) == 4
+    assert "split the file" in json.loads(capsys.readouterr().out)["hint"]
+
+
 def test_cli_declarations_and_status_show_source_order(project, capsys):
     root, service = project
     run(root, capsys, "connect")
@@ -329,7 +352,7 @@ def test_a_strict_check_asks_for_the_longest_limit_and_waits_for_it(
         ("check",),
         ("check", "Main.lean", "--all"),
         ("check", "--all", "--wait", "5"),
-        ("check", "Main.lean", "--file-timeout", "90"),
+        ("check", "Main.lean", "--through", "edit"),
     ],
 )
 def test_contradictory_waits_are_refused_before_anything_is_sent(project, capsys, arguments):
@@ -1708,6 +1731,10 @@ def test_a_batch_the_spending_cap_stopped_shows_the_rows_it_kept(
         "$0.222672 is left. The $0.077328 left cannot be used until the workspace's limit is "
         "raised."
     )
+    # `status` shows the stored operation with the same numbers.
+    stored = run(root, capsys, "status")[1]["operation"]
+    assert stored["operation_id"] == shown["operation_id"]
+    assert stored["money_stop"]["now"]["shortfall_microusd"] == "145344"
 
     # For check --all, a file no run checks, and Main.lean timed out among the others: its
     # check alone, after the batches, is one the stop leaves undone.

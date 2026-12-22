@@ -71,8 +71,7 @@ def test_cli_recovery_and_cancellation_preserve_operation_outcomes(
     monkeypatch.setattr(cli, "ProjectSession", lambda *_, **__: Session())
     assert cli.main([command]) == code
     shown = json.loads(capsys.readouterr().out)
-    # A check that used all its own time says where a longer one is.
-    assert ("check-files FILE --file-timeout 300" in shown.pop("hint", "")) == (status == "timeout")
+    # The service's message says how to give a check more time, so no hint repeats it.
     assert shown == {"success": success, "decided": decided, **operation}
 
 
@@ -607,10 +606,13 @@ def test_cli_reports_a_long_build_on_stderr_without_a_terminal(tmp_path, monkeyp
         # The project's own Lean files, not its path dependencies', and no cost.
         assert example.startswith("This project has 1 Lean file (0.0 MB). A base build is")
         assert "not an estimate" in example and "--no-build" in example and "$" not in example
-        assert "None was as large" not in example
+        # The time from start to ready, and what it waits for besides compiling.
+        assert "also waits for a worker, fetches the project's dependencies and saves" in example
+        assert "took 9 minutes from start to ready, 5 to 6 of them compiling" in example
+        assert "This project is larger" not in example
         larger = session_module.build_example(3_176, 26_000_000)
         assert larger.startswith("This project has 3,176 Lean files (26.0 MB).")
-        assert "None was as large as this project." in larger
+        assert "This project is larger." in larger
         # More readers than exclusions: the base can keep exact readers.
         failed = {
             "modules": 6,

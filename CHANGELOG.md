@@ -1,19 +1,109 @@
 # Changelog
 
+What changed in the `leanwarp` command, its MCP server and the Python library, by release.
 Update an installed SDK with `leanwarp update`.
+
+## 0.2.21
+
+**While you edit a proof, LeanWarp now answers from the declaration you are working on,
+without waiting for the rest of the file.** Edit, see the goals, try tactics, and see what
+is left:
+
+- `check FILE --draft --through edit` says whether the proof you just changed works. Lean
+  stops after the command you changed (`--through LINE`: the one that line is in).
+  Unless that is the file's end, the result is `partial`, never a pass; `coverage` says
+  what it covers, and an error there exits `1`. In MCP, Python and the HTTP API this is
+  `through`.
+- `try-tactics --goals` (`goals`) shows a hole's goals, and those each tactic would leave:
+  each is `closed`, `open`, `failed`, `timed_out` or `unavailable`.
+- `holes --at LINE:COLUMN` (`at`) lists only the holes at up to 8 positions, each with its
+  goals.
+
+Also new:
+
+- `check FILE --file-timeout SECONDS` (`timeout`) gives one file up to 300 seconds of
+  Lean's work; before, only `check-files` and `check --all` could.
+- The MCP server's instructions and tool descriptions are shorter and say which call to use
+  while editing. `connect`'s was longer than some clients show, so its end was cut off.
+- LeanWarp requires 0.2.20: older SDKs are refused new work with
+  `sdk_upgrade_required`; run `leanwarp update`.
+- After a file is added to the project or removed, a check no longer prepares unchanged
+  imports again, unless one of them could now mean another file.
+- `try-tactics` takes `--tactic-timeout MS`, and MCP's `try_tactics` takes
+  `timeout_ms`, as `suggest` does: a limit for each tactic, which only Python and the
+  HTTP API could set.
+- `suggest`'s `not_closed` result names in `timed_out_tactics` the tactics that ran out
+  of time, which may still close the hole: try them again with a longer
+  `--tactic-timeout`. They looked like tactics that do not work.
+- `suggest` and `try-tactics` no longer take the time spent preparing tactics from the
+  tactics' own limits, which could stop a quick tactic before it had run. When a worker
+  is too busy to reach them, they are reported as timed out; before, the operation failed.
+- `suggest` tries its tactics without waiting for the rest of the file, so it now finds one
+  in a long file too. Each tactic gets 5 seconds by default, and `exact?`, `apply?` and
+  `rw?` get 30. It no longer tries lemmas of the same file by itself: `--tactic 'exact?'`
+  finds those. When no tactic could be tried, it says `not_checked`, not `not_closed`.
+- `suggest` takes about half as long in a long file.
+- A tactic that turns off Lean's kernel check no longer closes a hole in `suggest`, and
+  `repair-proofs`, `simplify-proofs` and `have2lemma` refuse it: Lean's kernel checks each
+  audited declaration again. On Lean before 4.29, these tools refuse `native_decide` with
+  `axiom_audit_unavailable`, not `uses_unproved_or_extra_axiom`.
+- A rewrite (`sorry2lemma`, `have2lemma`, `simplify-proofs`, `repair-proofs`) whose time ran
+  out before it tried any target is no verdict (exit `4`) when its targets are all
+  `skipped`, listed or left out of a large result, as it already was with none found; it
+  was a failure (exit `1`). Its `hint` says to give it more time (`--execution-timeout`),
+  or to split the file when one check of the whole file took too long.
+- `try-tactics` without `--goals`, stopped by your own time limit, says so, as `inspect`
+  does; it said that more time would not help.
+- `option_unsupported` names which options of your request the Lean version may lack.
+- A `check` result says in `strict` whether it was a strict check: a draft's `ok` looked
+  the same, though it allows `sorry`.
+- On Lean 4.27.0-rc1 to 4.30.0-rc2, a project that uses Mathlib and another package can
+  connect; its build failed with `invalid_project_input`. An environment on one of these
+  versions that has its own built libraries is asked once to reconnect, and builds them
+  again.
+- `verify` no longer refuses a correct proof because of checks the worker ran
+  earlier.
+- A theorem that exceeds `maxHeartbeats` or `maxRecDepth` always returns Lean's error in
+  a strict check; some answered `internal` and retryable.
+- `declarations FILE --name NAME` (`names` in MCP, Python and the HTTP API) lists only
+  the named declarations, and says why each depends on what it does: whether its
+  statement or its proof uses each dependency, and the module that provides it.
+  `axiom_audits` gives the axioms behind each name, or says that its audit is
+  `unavailable` and why. Neither is a verdict on the file.
+- The reference and the `build_unavailable` message say that anything charged for a
+  build's failed start is credited back automatically. They said nothing was charged,
+  which holds only when no worker started.
+- Over a base whose build failed some modules, a strict `check --all` reuses a
+  recorded pass only while no project file changes, as before; its `note` now says
+  so, with how many modules failed, and that a new base built once they compile
+  keeps passes across edits.
+- `check --all` counts in `cache_older_sdk` the files checked again whose only
+  recorded passes an SDK before 0.2.20 wrote, without the check identity, and `note`
+  says why. They were checked again without a word.
+- `doctor`'s `build_example` says what a connect that builds a base waits for besides
+  compiling, and how long a past one took from start to ready. It cited compile
+  times alone.
+- While a worker runs, the `budget` summary names what it holds besides what new
+  work can commit, so the two figures add up. When no new worker can start, it says so,
+  and how much more a start needs; it said that work could spend $0.00.
+- `status` shows a money-stopped operation's `money_stop`, with what is available
+  now and what a start needs, as `wait` does.
+- A money stop no longer advises stopping an idle worker when the only one is this
+  workspace's own: under a workspace's limit it says nothing of it, and under the
+  shared limit or credit it names other workspaces' idle workers.
 
 ## 0.2.20
 
 - LeanWarp checks a file of up to 8 MiB, as the file limits allow; it refused one past about
   2 MB. Lean's time limit usually binds first, and the reference says how long a large file
-  takes. `verify-target` takes a file of up to 1 MiB and refuses a larger one with
+  takes. `verify` takes a file of up to 1 MiB and refuses a larger one with
   `resource_limit`, not retryable; it answered `internal`. A file Lean runs out of stack on,
   as with a deep recursion in `#eval`, is `resource_limit`, not retryable, and its message
   says what to change; it was `internal` and retryable.
 - LeanWarp requires 0.2.19: older SDKs are refused new work with
   `sdk_upgrade_required`; run `leanwarp update`.
 - A `lakefile.lean` that writes an option's value with its type, as
-  `⟨`maxRecDepth, (2000 : Nat)⟩`, has its options read; Booleans and strings too.
+  ``⟨`maxRecDepth, (2000 : Nat)⟩``, has its options read; Booleans and strings too.
   Such a value left every option of the lakefile unread, so a check could pass a file
   `lake build` rejects. When the SDK cannot read a lakefile's options, every check's
   result says so in `lean_options_note`, which names the lakefile and how to write
@@ -904,7 +994,8 @@ Update an installed SDK with `leanwarp update`.
 - `leanwarp setup --remove` undoes `leanwarp setup`, and `LEANWARP_FEEDBACK=off`
   turns off feedback.
 - The agent skill starts with setup (install, sign in, connect), so an agent can
-  set LeanWarp up from https://isagoge.in/leanwarp/skill.md.
+  set LeanWarp up from
+  `https://isagoge.in/leanwarp/skill.md`.
 - The SDK runs on Python 3.10 to 3.14 and accepts older releases of its
   dependencies.
 - When support for your SDK release is due to end, results show the date under

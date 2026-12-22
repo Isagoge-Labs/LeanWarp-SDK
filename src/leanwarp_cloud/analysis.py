@@ -378,7 +378,7 @@ def run(
             page = outcome.result or {}
             printed = (log + (page.get("log") or "")).encode()
             log = printed[-_LOG_BYTES:].decode(errors="ignore")
-            metrics = _added(metrics, page.get("metrics") or {})
+            metrics = _added(metrics, {**(page.get("metrics") or {}), **_building(operation)})
             page = {**page, "log": log, "metrics": metrics}
             if not outcome.terminal:
                 return _analysis(session, "running", store, operation, page, asked)
@@ -489,6 +489,14 @@ def _place(root: Path, request: Mapping[str, Any]) -> Path:
     name = analyzer.get("builtin") or Path(analyzer["file"]).stem
     named = hashlib.sha256(json.dumps(request, sort_keys=True).encode()).hexdigest()
     return root / f"{re.sub(r'[^A-Za-z0-9_.]', '_', name)}-{named[:8]}"
+
+
+def _building(operation: Mapping[str, Any]) -> dict[str, int]:
+    """What building the project's modules took before any was loaded, as a check's
+    `timing` says it."""
+    timing = operation.get("timing") or {}
+    names = ("local_imports_ms", "local_imports_rebuilt")
+    return {name: timing[name] for name in names if timing.get(name) is not None}
 
 
 def _ended(

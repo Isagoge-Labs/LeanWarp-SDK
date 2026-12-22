@@ -156,7 +156,7 @@ def test_cli_installed_project_workflow_and_skill(tmp_path):
         assert json.loads(creation.content)["max_spend_microusd"] == 2_000_001
         assert json.loads(command("connect"))["max_spend_microusd"] == 2_000_001
         mismatch = json.loads(command("connect", "--max-spend", "3", expected=2))
-        assert "different spending cap" in mismatch["message"]
+        assert "different spending limit" in mismatch["message"]
         assert json.loads(command("versions"))["toolchains"]
         assert json.loads(command("resources")) == {"worker": {"usage_based": False}}
         assert json.loads(command("sync"))["revision"] == 1
@@ -259,7 +259,7 @@ def test_mcp_stdio_uses_same_project_session_without_key_arguments(tmp_path):
                 assert body["max_spend_microusd"] == 2_000_001
                 conflict = await client.call_tool("connect", {"max_spend_microusd": 3_000_000})
                 assert conflict.isError
-                assert "different spending cap" in conflict.content[0].text
+                assert "different spending limit" in conflict.content[0].text
                 submitted = await client.call_tool("check", {"file": "Main.lean"})
                 assert not submitted.isError, submitted
                 # The default inline wait returns the finished result in the same call.
@@ -681,7 +681,46 @@ PROOFS = [
         ),
         (["holes", "Main.lean"], "holes", {"file": "Main.lean", "goals": True}),
         (["holes", "Main.lean", "--no-goals"], "holes", {"file": "Main.lean", "goals": False}),
+        (
+            ["holes", "Main.lean", "--at", "2:3", "--at", "5:1"],
+            "holes",
+            {
+                "file": "Main.lean",
+                "goals": True,
+                "at": [{"line": 2, "column": 3}, {"line": 5, "column": 1}],
+            },
+        ),
+        (
+            ["check", "Main.lean", "--draft", "--through", "edit", "--file-timeout", "90"],
+            "check",
+            {"file": "Main.lean", "strict": False, "through": "edit", "timeout": 90},
+        ),
+        (
+            ["check", "Main.lean", "--draft", "--through", "12"],
+            "check",
+            {"file": "Main.lean", "strict": False, "through": 12},
+        ),
         (["declarations", "Main.lean"], "extract_decls", {"file": "Main.lean"}),
+        (
+            ["declarations", "Main.lean", "--name", "a", "--name", "b"],
+            "extract_decls",
+            {"file": "Main.lean", "names": ["a", "b"]},
+        ),
+        (
+            [
+                *("try-tactics", "Main.lean", "--line", "2", "--column", "3"),
+                *("--tactic", "simp", "--tactic-timeout", "500", "--goals"),
+            ],
+            "try_tactics",
+            {
+                "file": "Main.lean",
+                "line": 2,
+                "column": 3,
+                "tactics": ["simp"],
+                "goals": True,
+                "timeout_ms": 500,
+            },
+        ),
         (
             ["sorry2lemma", "Main.lean", "--max", "3", "--prefix", "goal"],
             "sorry2lemma",
@@ -919,6 +958,7 @@ def test_edits_apply_only_to_the_exact_source_and_promised_result():
 
 V2 = {"policy": "fixed_target_kernel_check_v2", "candidate_declaration": "t"}
 V3 = {**V2, "policy": "fixed_target_kernel_check_v3"}
+_ERROR = {"severity": "error", "message": "unsolved goals"}
 
 
 @pytest.mark.parametrize(
@@ -927,6 +967,13 @@ V3 = {**V2, "policy": "fixed_target_kernel_check_v3"}
         ("check", {"status": "ok", "diagnostics": []}, True, True),
         ("inspect", {"status": "unavailable"}, False, True),
         ("try_tactics", {"results": []}, True, True),
+        ("try_tactics", {"results": [{"tactic": "t", "state": "timed_out"}]}, True, True),
+        ("try_tactics", {"results": [{"tactic": "t", "state": "unavailable"}]}, False, False),
+        ("try_tactics", {"status": "error", "unavailable": "no hole is there"}, False, False),
+        # A partial check never passes; an error in what it covered still refuses.
+        ("check", {"status": "partial", "diagnostics": [], "coverage": {}}, False, False),
+        ("check", {"status": "partial", "diagnostics": [_ERROR], "coverage": {}}, False, True),
+        ("check", {"status": "partial", "diagnostics": [_ERROR]}, False, False),
         ("verify_batch", _batch("failed", ["ok", "rejected", "timeout"]), False, True),
         ("check", {"status": "error", "diagnostics": []}, False, True),
         (
@@ -1077,15 +1124,35 @@ def test_a_result_without_its_kinds_fields_is_undecided(kind: str, result: dict[
             {"status": "failed", "targets": [], "operation_timed_out": True},
             (False, False, 4),
         ),
+        # Every target listed but none reached, as in a long file whose time ran out.
+        (
+            "have2lemma",
+            {
+                "status": "failed",
+                "targets": [{"status": "skipped"}] * 2,
+                "targets_omitted": 56,
+                "operation_timed_out": True,
+            },
+            (False, False, 4),
+        ),
         (
             "sorry2lemma",
             {"status": "failed", "targets": [{"status": "failed"}], "operation_timed_out": True},
             (False, True, 1),
         ),
         (
+            "simplify_proofs",
+            {
+                "status": "failed",
+                "targets": [{"status": "failed"}, {"status": "skipped"}],
+                "operation_timed_out": True,
+            },
+            (False, True, 1),
+        ),
+        (
             "have2lemma",
             {"status": "failed", "targets": [], "targets_omitted": 2, "operation_timed_out": True},
-            (False, True, 1),
+            (False, False, 4),
         ),
         (
             "simplify_proofs",

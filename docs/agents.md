@@ -91,8 +91,9 @@ The command line is built for agents:
 - Exit codes tell apart "did not pass" (`1`), "could not run" (`2`), "still
   running" (`3`) and "no verdict" (`4`: the check timed out or could not be
   completed; retry it when `failure.retryable` is true instead of changing the
-  proof, but for the failure kind `incomplete_reading` remove the `#exit` or the
-  `import` after the header).
+  proof; two failure kinds need a change instead: for
+  `incomplete_reading` remove the `#exit` or the `import` after the header, and for
+  `resource_limit` change what `failure.message` says).
   For `connect`, `3` means only its wait ended: run `connect` again with the
   same inputs, which rejoins any build under way.
 
@@ -154,7 +155,10 @@ The agent should first read the resources `leanwarp://guide` and
 - **Workspaces and account:** the rest.
 
 The [MCP reference](../src/leanwarp_cloud/skills/leanwarp/references/usage.md#mcp)
-lists every tool and its arguments. Proof tools wait up to 20 seconds for their
+lists every tool and its arguments. While editing, an agent mostly needs two:
+`check` with `draft: true` and `through: "edit"`, which says whether the proof it just
+changed works, and `try_tactics` with `goals: true`, which shows a hole's goals and what
+each tactic would leave. Neither waits for the rest of the file. Proof tools wait up to 20 seconds for their
 result by default; set `wait_seconds` up to 40. Every operation tool returns its
 `operation_id`, and `wait`, `status` and `cancel` accept one. A project runs one
 operation at a time: while one runs, another is refused with `operation_running`,

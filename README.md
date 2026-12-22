@@ -16,18 +16,18 @@ library.
 
 | Operation | What you get | CLI |
 | --- | --- | --- |
-| Check | Lean's errors and warnings for a file; `--draft` reuses Lean's work on the unchanged part while you edit. | `leanwarp check` |
+| Check | Lean's errors and warnings for a file. While you edit, `--draft` goes on from your edit instead of starting over, and `--draft --through edit` answers as soon as the proof you changed is checked. | `leanwarp check` |
 | Inspect | Lean’s goals and hypotheses at a tactic or proof hole. | `leanwarp inspect` |
-| Try tactics | Several tactics from the same captured goal: which close it, which leave goals, which fail. The file is not edited. | `leanwarp try-tactics` |
+| Try tactics | Several tactics at a `sorry` or `?_`, each on its own: which close it, which fail, and, with `--goals`, the goals each leaves. The file is not edited. | `leanwarp try-tactics` |
 | Verify | Whether a declaration proves exactly the statement you give, checked by Lean's kernel. | `leanwarp verify` |
 | Holes | Every `sorry` and `?_` in a file, with its position, and the goals of the first 16. | `leanwarp holes` |
 | Proof states | Every tactic in a file with its goals before and after, a page at a time, in one call instead of one `inspect` per tactic. | `leanwarp proof-states` |
-| Suggest | A tactic that closes a hole, accepted only if nothing else changes and the proof gains no unproved lemma or extra axiom. `apply` writes it into the file. | `leanwarp suggest`, `leanwarp apply` |
+| Suggest | A tactic that closes a hole, found by LeanWarp and accepted only if nothing else changes and the proof gains no unproved lemma or extra axiom. `apply` writes it into the file. | `leanwarp suggest`, `leanwarp apply` |
 | Sorry to lemma | The proof of each theorem that still has a `sorry` moved into a new named lemma the theorem then uses; the lemma keeps its `sorry`. `apply` writes it. | `leanwarp sorry2lemma` |
 | Have to lemma | Each named `have` in a theorem's proof moved into its own lemma, which the `have` then uses. `apply` writes it. | `leanwarp have2lemma` |
 | Simplify proofs | Theorem proofs replaced by shorter tactic proofs that still check. `apply` writes it. | `leanwarp simplify-proofs` |
 | Repair proofs | Try tactics on `sorry` holes within the repair limit and time budget. If `source_changed` is true, run `apply`, then `check` to see what remains. | `leanwarp repair-proofs` |
-| Declarations | The declarations a file adds, with their types and dependencies. | `leanwarp declarations` |
+| Declarations | The declarations a file adds, with their types and dependencies; for those you name, also how each dependency is used, the module that provides it, and the axioms behind it. | `leanwarp declarations` |
 | Check files | Up to 64 files checked in one operation. | `leanwarp check-files` |
 | Verify batch | Up to 64 inline proofs checked in one operation, without uploading them as files; each result keeps its `custom_id`. | `leanwarp verify-batch` |
 | Analyze | A Lean program of yours, or LeanWarp's `exports`, run over the built modules of the project or its packages (such as Mathlib), its records kept as JSON Lines on your machine; a rerun continues where it stopped. | `leanwarp analyze` |
@@ -45,10 +45,10 @@ the hypothesis `h : True`. A `goal_status` of `no_goals` means the selected
 tactic state has no remaining goals. With `omitted`, the goals did not fit
 and `context_omitted.goal_contexts` gives their count.
 
-From Python or the HTTP API, a per-tactic `timeout_ms` (default 30,000) above
-60,000 ms is capped at 60,000 ms.
+`--tactic-timeout` (`timeout_ms` in MCP, Python and the HTTP API) bounds each tactic:
+30,000 ms by default, and at most 60,000.
 Tactic trials default to 30 seconds plus the sum of those tactic
-budgets and 100 ms, rounded up and bounded to 120–600 seconds. An explicit
+budgets and 1 second, rounded up and bounded to 120–600 seconds. An explicit
 operation limit shorter than the sum scales down the per-tactic budgets.
 
 The [reference](https://isagoge.in/leanwarp/docs/reference#commands)
@@ -60,7 +60,7 @@ repair or simplification edits complete, with no axiom beyond Lean's own.
 
 ## Set up in three steps
 
-New connections require LeanWarp SDK 0.2.19 or later.
+New connections require LeanWarp SDK 0.2.20 or later.
 
 **1. Install.** In a terminal, with [uv](https://docs.astral.sh/uv/getting-started/installation/):
 
@@ -131,13 +131,15 @@ leanwarp verify LeanWarpExample.lean \
 Wait for that operation to finish too, then run `leanwarp stop` when you are done.
 
 Every command prints one JSON object. Results start with `success`: `true` when
-the check passed or the proof was verified, `false` when it did not, and `null`
+the check passed or the proof was verified (a draft check passes even with `sorry`),
+`false` when it did not, and `null`
 while the work is still running, in which case run `leanwarp wait`. `decided` is
 `false` when there was no verdict (a timeout, or a check LeanWarp could not
 complete): retry it when `failure.retryable` is true, rather than changing the
-proof. The exception is the failure kind `incomplete_reading`: Lean stopped
-reading the source before its end (for example at `#exit`, or an `import` after
-the header), so the rest was never checked; not retryable: change the source.
+proof. Two failure kinds are not retryable and need a change instead:
+`incomplete_reading`, where Lean stopped reading the source before its end (for
+example at `#exit`, or an `import` after the header), so the rest was never
+checked; and `resource_limit`, whose `failure.message` says what to change.
 The exit code says the same thing: `0` passed, `1` did not pass, `2` the command
 failed, `3` still running, `4` no verdict. For `connect`, exit `3` means only its
 wait ended: run `connect` again, not `wait`.
@@ -240,6 +242,11 @@ prepaid credit:
   replaces that base for every folder that uses it, another project's of the same
   name included.
 
+If `changed` names only `LeanWarp`, LeanWarp was updated and your files did not change, so
+there is nothing to choose: after `leanwarp stop` and `leanwarp disconnect` if connected,
+rebuild the base with `leanwarp connect --new-base` (with `--base NAME` for a base other
+than `default`).
+
 Give your `--max-spend` if you set one, and repeat every `--library PACKAGE/TARGET`
 from the original connect. A connect without `--base` always means `default`; a
 refusal names the base this folder last connected with when that is another. End
@@ -254,12 +261,17 @@ In a Lake project, a draft check (`check --draft`, `check-files --draft`), `insp
 reuse an older build of an imported file that reads another file as text (such as
 with `include_str`). A strict check, `verify` and every other operation never do.
 
-After an edit, a strict check or `verify` builds again the imports you changed
-and what imports them. Of the others that differ from the base, it keeps those already
-built on this worker, unless their code, or that of a project file or a package
-built for you that they import, could read another file: `include_str`, `#eval`,
-file access, or its own macros, elaborators or tactics. If the target of a
-`verify` could read one, it keeps none of them.
+After an edit, a strict check or `verify` builds again the imports you changed and, of
+the files that import them, those that see a difference, as `lake build` does. In a
+file that begins with `module`, a changed proof or private declaration shows only to
+files that say `import all` or have no `module` line, unless the proof uses other axioms
+than before, which newer Lean releases show to every importer. Any change to a file
+without that line shows to all that import it. Adding, removing or renaming a file
+builds again all that import it. Imports that differ from the base, or import a file you
+edited, may also be built again if their code, or that of a project file or a package built
+for you that they import, could read another file: `include_str`, `#eval`, file access,
+or its own macros, elaborators or tactics. If the target of a `verify` could read one,
+all that differ are.
 
 Files that Lean reads while compiling, such as with `include_str`, are not
 uploaded, so a check that needs one fails with a message saying so.

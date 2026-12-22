@@ -16,7 +16,7 @@ You can check whether a project will run on LeanWarp before you sign up: run
 `leanwarp doctor` in the project's folder. Without a key, it compares your
 project with the environments LeanWarp offers. It uploads nothing.
 
-New connections require LeanWarp SDK 0.2.19 or later. Check your installed version with `leanwarp --version`, and run `leanwarp update` if it is older.
+New connections require LeanWarp SDK 0.2.20 or later. Check your installed version with `leanwarp --version`, and run `leanwarp update` if it is older.
 
 ## 1. Sign in
 
@@ -91,9 +91,11 @@ some libraries but not Mathlib, make a Lake project that requires only those.
 A Lake project needs a `lake-manifest.json`; run `lake update` locally if it is
 missing. Git dependencies use pinned commits. To use a private GitHub repository,
 connect it in the dashboard with a GitHub account that administers it. If access
-is paused, reconnect it there to use your existing workspaces again. Path dependencies are sent
-by content. If a build fails, fix the reported problem and run
-`leanwarp connect --retry`.
+is paused, reconnect it there to use your existing workspaces again. Disconnecting the
+repository, removing LeanWarp's access to it on GitHub, or suspending or uninstalling the
+LeanWarp GitHub App deletes the environments built with that repository and the workspaces
+that use them. Path dependencies are sent by content. If a build fails, fix the reported
+problem and run `leanwarp connect --retry`.
 
 Each dependency's default libraries are built. To use a module from another of
 its libraries, name that library when connecting, such as
@@ -120,12 +122,16 @@ were built (`project`).
 Bases belong to your account and are found by the project's package name, so a
 base may have been built from another project of the same name. If a dependency,
 the configuration or a file the build read differs from the base, `connect` stops
-with `base.changed`, names what differs and builds nothing. Run `leanwarp stop` and
-`leanwarp disconnect` if connected, then choose; either way is charged from prepaid
-credit. `leanwarp connect --base NAME` builds a separate base and leaves the other as
+with `base.changed`, names what differs and builds nothing.
+Run `leanwarp stop` and `leanwarp disconnect` if connected, then choose; either way is
+charged from prepaid credit. `leanwarp connect --base NAME` builds a separate base and leaves the other as
 it is. `leanwarp connect --new-base`, with `--base NAME` for a base other than
 `default`, replaces that base for every folder that uses it, another project's of
-the same name included. Give your `--max-spend` if you set one, and repeat every
+the same name included. If `base.changed` names only `LeanWarp`, LeanWarp was updated
+and your files did not change, so there is nothing to choose: after `leanwarp stop` and
+`leanwarp disconnect` if connected, rebuild the base with `leanwarp connect --new-base`
+(with `--base NAME` for a base other than `default`).
+Give your `--max-spend` if you set one, and repeat every
 `--library PACKAGE/TARGET` from the original connect. A connect without `--base`
 always means `default`. End an `--ephemeral` workspace with `leanwarp stop --delete`
 instead: it is never moved to another base. Checks and syncs never
@@ -140,12 +146,17 @@ In a Lake project, a draft check (`check --draft`, `check-files --draft`), `insp
 reuse an older build of an imported file that reads another file as text (such as
 with `include_str`). A strict check, `verify` and every other operation never do.
 
-After an edit, a strict check or `verify` builds again the imports you changed
-and what imports them. Of the others that differ from the base, it keeps those already
-built on this worker, unless their code, or that of a project file or a package
-built for you that they import, could read another file: `include_str`, `#eval`,
-file access, or its own macros, elaborators or tactics. If the target of a
-`verify` could read one, it keeps none of them.
+After an edit, a strict check or `verify` builds again the imports you changed and, of
+the files that import them, those that see a difference, as `lake build` does. In a
+file that begins with `module`, a changed proof or private declaration shows only to
+files that say `import all` or have no `module` line, unless the proof uses other axioms
+than before, which newer Lean releases show to every importer. Any change to a file
+without that line shows to all that import it. Adding, removing or renaming a file
+builds again all that import it. Imports that differ from the base, or import a file you
+edited, may also be built again if their code, or that of a project file or a package built
+for you that they import, could read another file: `include_str`, `#eval`, file access,
+or its own macros, elaborators or tactics. If the target of a `verify` could read one,
+all that differ are.
 
 Files that Lean reads while compiling, such as with `include_str`, are not
 uploaded, so a check that needs one fails with a message saying so.
@@ -223,7 +234,8 @@ command uploads the files you changed, waits up to 30 seconds and prints the res
 How to read it:
 
 - `success` is `true` when the check passed or the proof was verified, and
-  `false` when it wasn't. Lean's messages are in `result.result`.
+  `false` when it wasn't (a draft check passes even with `sorry`). Lean's messages
+  are in `result.result`.
 - `decided` is `false` when there was no verdict: the check timed out
   (`timeout`), LeanWarp could not complete it (`infrastructure_failure`) or it
   was not checked (`not_checked`). The exit code is then `4`: run it again when
@@ -242,9 +254,24 @@ How to read it:
 - `timing` says where the time went.
 
 While you edit, use `leanwarp check --draft LeanWarpExample.lean`. The worker
-keeps the file open, so after each edit Lean rechecks only what changed, and
-`sorry` is just a warning. A plain `check` rechecks the whole file, as a final
-build would. Run it, or `verify`, when you're done.
+keeps the file open, so after each edit Lean goes on from the edit instead of starting
+over, and `sorry` is just a warning.
+
+In a longer file, ask only about the proof you are working on:
+
+```sh
+leanwarp check --draft --through edit Foo.lean
+leanwarp try-tactics Foo.lean --line 14 --column 5 --goals --tactic simp --tactic 'cases h'
+```
+
+The first stops after the theorem you just changed. Its `status` is then `partial`, which
+is never a pass: with it, exit code `4` means there is no error down to there, `1` that
+there is one. If that theorem is the file's last, you get an ordinary draft result instead.
+The second shows the goals at a `sorry` and the goals each tactic would leave, without
+editing the file. Neither waits for the rest of the file.
+
+A plain `check` rechecks the whole file, as a final build would. Run it, or `verify`,
+when you're done.
 
 ## 4. Verify a Mathlib statement
 

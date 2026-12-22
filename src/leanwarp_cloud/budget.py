@@ -31,6 +31,9 @@ def summarized(budget: Mapping[str, Any]) -> dict[str, Any]:
     amounts = {name: int(value) for name, value in available.items() if isinstance(value, str)}
     limited_by = min(_ORDER, key=lambda name: (amounts.get(name, float("inf")), _ORDER.index(name)))
     least = amounts[limited_by]
+    held = _held(workspace)
+    # What a running worker holds is out of `least`: said beside it, it adds up.
+    beside = f", besides the {usd(held)} this workspace's running worker holds" if held else ""
     if hold is None:
         usable = None
         reserve = (
@@ -40,10 +43,18 @@ def summarized(budget: Mapping[str, Any]) -> dict[str, Any]:
     else:
         final = _final_hold(budget)
         usable = _usable(workspace, least, hold, final)
+        if not held and least < hold:
+            spend = (
+                f"so no new worker can start: that needs {usd(hold - least)} more than is "
+                "available."
+            )
+        else:
+            who = "the running worker" if held else "a worker"
+            spend = f"so {who} can spend at least {usd(usable)} before it stops."
         reserve = (
             f"A worker needs {usd(hold)} to start and keeps up to that much reserved while it "
             "runs (its next few minutes at its highest rate): it stops when less than "
-            f"{usd(final)} is left, so work can spend at least {usd(usable)} before it stops."
+            f"{usd(final)} is left, {spend}"
         )
     return {
         **budget,
@@ -55,7 +66,8 @@ def summarized(budget: Mapping[str, Any]) -> dict[str, Any]:
                 _shared(account),
                 *(() if workspace is None else (_local(workspace),)),
                 f"Prepaid credit: {usd(amounts['credit'])} available.",
-                f"New work can commit at most {usd(least)} now, set by {_NAMES[limited_by]}.",
+                f"New work can commit at most {usd(least)} now, set by "
+                f"{_NAMES[limited_by]}{beside}.",
                 reserve,
             )
         ),
@@ -133,14 +145,18 @@ def _raised_by(budget: Mapping[str, Any], limit: str) -> str:
     return limit
 
 
+# Where a stop can free room: this workspace's own worker is already stopped, or is
+# the one that needs it.
+_OTHERS = "other workspaces' idle workers (`leanwarp stop` in their folders)"
+
+
 _RAISE = {
     "account": "Only the account owner raises the shared limit, in the dashboard; stopping "
-    "idle workers (`leanwarp stop`) frees room.",
+    f"{_OTHERS} frees room.",
     "workspace": "Only the account owner changes this workspace's limit, in the dashboard.",
     "agent": "An agent set this workspace's limit: `leanwarp budget set USD`, with a key "
     "for the whole account that can write and execute, raises it within what you were given.",
-    "credit": "The account owner adds credit in the dashboard; stopping idle workers "
-    "(`leanwarp stop`) frees some.",
+    "credit": f"The account owner adds credit in the dashboard; stopping {_OTHERS} frees some.",
 }
 
 
@@ -239,8 +255,8 @@ def money_stop(code: object, scope: object) -> dict[str, str] | None:
             "limit": "credit",
             "changed_by": "owner",
             "next": "Keep finished results and report the stop: the account owner adds "
-            "credit in the dashboard. Stopping idle workers (`leanwarp stop`) can free some. "
-            "Then run only the unfinished work again.",
+            f"credit in the dashboard. Stopping {_OTHERS} can free some. Then run only the "
+            "unfinished work again.",
         }
     if code != "leanwarp_budget_exceeded":
         return None
@@ -249,8 +265,8 @@ def money_stop(code: object, scope: object) -> dict[str, str] | None:
             "limit": "account",
             "changed_by": "owner",
             "next": "Keep finished results and report the stop: only the account owner raises "
-            "the shared limit, in the dashboard. Stopping idle workers (`leanwarp stop`) can "
-            "free room. Never switch keys or folders to continue.",
+            f"the shared limit, in the dashboard. Stopping {_OTHERS} can free room. Never "
+            "switch keys or folders to continue.",
         }
     return {
         "limit": "workspace",

@@ -684,7 +684,7 @@ class ProjectSession:
         build: bool = True,
     ) -> dict[str, Any]:
         """Connect the project to a workspace. A new environment build uses prepaid
-        credit separately from the workspace cap. ``progress`` reports build changes.
+        credit separately from the workspace's spending limit. ``progress`` reports build changes.
 
         A Lake project's own files are built with it once, as its base: the first
         connect builds the base named ``default``, and later ones use it. The workspace
@@ -712,10 +712,10 @@ class ProjectSession:
         differ; the result lists them. A file only the workspace has stays there and
         is listed under ``remote_only``.
 
-        A cap is a protected limit on the new workspace's total spending, what its
+        A spending limit bounds the new workspace's total spending, what its
         worker holds included: only the account owner changes it, in the dashboard. Pass
         one only for a limit the user gave; `set_budget` sets a task limit an agent may
-        change. On an existing connection an omitted cap keeps the current limit; a
+        change. On an existing connection an omitted one keeps the current limit; a
         supplied one must match a limit the owner set. The result's ``budget`` says what
         new work can spend, and ``spending_note`` warns when that is less than the
         worker's next hold.
@@ -1161,8 +1161,8 @@ class ProjectSession:
         if max_spend_microusd is None:
             return
         different = SessionError(
-            "this project's workspace has a different spending cap; ask the account "
-            "owner to change it in the dashboard, or omit the cap to keep it"
+            "this project's workspace has a different spending limit; ask the account "
+            "owner to change it in the dashboard, or omit the limit to keep it"
         )
         if workspace.get("max_spend_microusd") != max_spend_microusd:
             raise different
@@ -2222,11 +2222,21 @@ class ProjectSession:
     def status(self, *, operation_id: str | None = None) -> dict[str, Any]:
         """The workspace and an operation: the latest, or the one named. A folder
         never connected is told so, and left as it was; one whose workspace LeanWarp no
-        longer has raises `SessionError` ``workspace_gone``, naming `disconnect`."""
+        longer has raises `SessionError` ``workspace_gone``, naming `disconnect`. An
+        operation a spending limit or the credit stopped has its `money_stop`, priced as
+        `wait` prices it."""
         if not os.path.lexists(self.directory):
             self._workspace({})
         with self._locked() as state:
-            return self._status(state, operation_id)
+            shown = self._status(state, operation_id)
+        operation = shown.get("operation")
+        if isinstance(operation, dict) and financially_stopped(operation):
+            stop = money_stop(operation["error_code"], operation.get("error_scope"))
+            shown["operation"] = {
+                **operation,
+                "money_stop": self.priced(stop, operation.get("workspace_id")),
+            }
+        return shown
 
     def _target(self, state: dict[str, Any], operation_id: str | None) -> str:
         """The operation a command acts on: the one named, or this project's latest."""
@@ -2720,7 +2730,7 @@ class ProjectSession:
         `infrastructure_failures`, `not_checked`) count every file once, and every
         file has a row: one no batch reported on, because the run stopped before sending
         it or its operation failed, was cancelled or still runs, is `not_checked` with
-        ``failure.kind`` `not_reported`. A batch the workspace's spending cap or the account's
+        ``failure.kind`` `not_reported`. A batch the workspace's spending limit or the account's
         credit stopped counts the rows it kept, and the batches stop there, with
         ``stopped`` saying why. ``status`` is ``ok``, ``failed`` (a file was refused),
         ``incomplete`` or ``unchecked_packages`` (every file checked, some
@@ -2767,8 +2777,10 @@ class ProjectSession:
         counts the reused ones, within ``passed``, and then ``note`` says what such a
         result is worth: the record is a local speed-up, which anyone who can write
         the folder can change. ``cache_outdated`` counts the files checked again whose
-        passes were recorded only under another check identity, and ``note`` then says
-        so.
+        passes were recorded only under another check identity, ``cache_older_sdk`` those
+        whose only passes an SDK before 0.2.20 recorded, without an identity, and ``note``
+        then says so. Over a base whose build failed some modules, a pass is reused only in
+        the exact project tree it passed in, and ``note`` says how many failed.
         """
         _refuse_subfolder(self.root)
         # Before the sync below: a refused batch must not have published edits first.
@@ -2854,7 +2866,9 @@ class ProjectSession:
                     else self._file_keys(state, inputs, identity, files, snapshot, project, built)
                 )
                 self._command.capture = None
-                cached, outdated = record.answers(keys, identity) if cache else ({}, 0)
+                cached, outdated, older_sdk = (
+                    record.answers(keys, identity) if cache else ({}, 0, 0)
+                )
             pending = [path for path in files if path not in cached]
 
             def finish() -> None:
@@ -2908,8 +2922,11 @@ class ProjectSession:
                         progress(counts)
 
             total = len(files) + len(cannot_check)
+            partial = _partial_base_note(project) if keys else None
             notes = [
                 *([_outdated_note(outdated)] if outdated else []),
+                *([_older_sdk_note(older_sdk)] if older_sdk else []),
+                *([partial] if partial else []),
                 *([_CACHED_NOTE] if cached else []),
             ]
             report: dict[str, Any] = {
@@ -2926,6 +2943,7 @@ class ProjectSession:
                 "base_sha256": (_base(state) or {}).get("sha256"),
                 "cached": len(cached),
                 **({"cache_outdated": outdated} if outdated else {}),
+                **({"cache_older_sdk": older_sdk} if older_sdk else {}),
                 **({"note": " ".join(notes)} if notes else {}),
                 "operations": [],
                 "results": [*cached.values(), *skipped],
@@ -3972,6 +3990,29 @@ def _outdated_note(files: int) -> str:
     )
 
 
+def _older_sdk_note(files: int) -> str:
+    """Why ``files`` whose only passes an SDK before 0.2.20 recorded were checked again."""
+    return (
+        f"{files} file(s) had passes recorded only by an SDK before 0.2.20, which did not "
+        "note the check identity, so whether the file or LeanWarp changed cannot be told; "
+        "they are checked again, and new passes note it."
+    )
+
+
+def _partial_base_note(project: Mapping[str, Any]) -> str | None:
+    """Why a recorded pass holds only for the exact project tree it passed in, when the
+    base's build failed some modules (see `ProjectSession._file_keys`); None otherwise."""
+    modules, built = project.get("modules"), project.get("built")
+    if type(modules) is not int or type(built) is not int or built >= modules:
+        return None
+    return (
+        f"{modules - built} of the base's {modules} modules failed to build, so a recorded "
+        "pass is reused only while no project file changes. A new base built once they "
+        "compile keeps passes across edits; it is charged, so it is the user's choice "
+        "(`stop`, `disconnect`, then `connect --new-base`)."
+    )
+
+
 def _teardown_report(
     workspace_id: str | None, *, status: str, errors: list[dict[str, Any]]
 ) -> dict[str, Any]:
@@ -4163,10 +4204,10 @@ def _check_hold(cloud: LeanWarpCloud, cap: int, profile: str | None, ceiling: st
     room = -(-(hold + work) // 10_000) * 10_000
     room_for = "an hour of the worker at its starting price" if work != hold else "as much again"
     raise UsageError(
-        f"a spending cap of {usd(cap)} is below the worker's hold of {usd(hold)}, so "
-        "nothing could run: each worker start needs its hold free under the cap, so a cap "
-        "just above the hold also refuses restarts once the workspace has charged the "
-        f"difference. Pass a cap with room for work, such as {usd(room)} (the hold and "
+        f"a spending limit of {usd(cap)} is below the worker's hold of {usd(hold)}, so "
+        "nothing could run: each worker start needs its hold free under the limit, so a "
+        "limit just above the hold also refuses restarts once the workspace has charged the "
+        f"difference. Pass a limit with room for work, such as {usd(room)} (the hold and "
         f"{room_for}), or none"
     )
 

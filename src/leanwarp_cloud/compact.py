@@ -42,12 +42,17 @@ VERDICT_FIELDS = (
     # The lakefile's Lean options it ran without, and why when it ran with none.
     "lean_options_ignored",
     "lean_options_note",
-    # Where a check that used all its time can have longer.
+    # How a check that used all its time can have longer, or what a partial one is.
     "hint",
 )
 # Successively tighter (characters per text, entries per list) until it fits.
 _LIMITS = ((2000, 20), (600, 8), (200, 3))
 _BUDGET_BYTES = 16 * 1024
+# Lists that mislead when cut, however the cut is counted: which axioms a declaration
+# depends on, and whether its statement or its proof uses a dependency.
+_UNCUT = frozenset(
+    {"result.axiom_audits[].axioms", "result.declarations[].dependency_evidence[].roles"}
+)
 
 
 def summary(operation: Mapping[str, Any]) -> dict[str, Any]:
@@ -65,10 +70,16 @@ def compact(operation: Mapping[str, Any]) -> dict[str, Any]:
     shown = summary(operation)
     if not isinstance(result, Mapping):
         return shown
-    if operation.get("kind") == "inspect":
+    listed = result.get("holes")
+    chosen = isinstance(listed, list) and any(
+        isinstance(hole, Mapping) and "at" in hole for hole in listed
+    )
+    if operation.get("kind") == "inspect" or "axiom_audits" in result or "hole" in result or chosen:
+        # What was asked for by position or name comes whole when it fits.
         candidate = {**shown, "result": result}
         if len(json.dumps(candidate, ensure_ascii=False).encode("utf-8")) <= _BUDGET_BYTES:
             return candidate
+    if operation.get("kind") == "inspect":
         return {
             **shown,
             "omitted": {f"result.{key}": _size(value) for key, value in result.items()},
@@ -84,11 +95,11 @@ def compact(operation: Mapping[str, Any]) -> dict[str, Any]:
         if len(json.dumps(candidate, ensure_ascii=False)) <= _BUDGET_BYTES:
             return candidate
     # Still too large: keep only the result's own scalar fields, such as its status
-    # and counts, and its failure.
+    # and counts, its failure, and which part of the file it covers.
     scalars = {
         key: value
         for key, value in result.items()
-        if _scalar(value) or (key == "failure" and isinstance(value, Mapping))
+        if _scalar(value) or (key in {"failure", "coverage"} and isinstance(value, Mapping))
     }
     left_out = {
         f"result.{key}": _size(value) for key, value in result.items() if key not in scalars
@@ -121,6 +132,8 @@ def _rank(entry: Any) -> int:
         return 0 if entry["severity"] == "error" else 1
     if "outcome" in entry:
         return {"closed_proof": 0, "open_proof_state": 1}.get(str(entry["outcome"]), 2)
+    if "state" in entry and "tactic" in entry:
+        return {"closed": 0, "open": 1, "timed_out": 2}.get(str(entry["state"]), 3)
     if entry.get("unfinished") is True:
         return 0
     status = entry.get("status")
@@ -164,7 +177,8 @@ def _shorten(value: Any, path: str, text: int, entries: int, omitted: dict[str, 
         # Declarations are already in source order.
         if path.endswith("diagnostics") or (len(value) > entries and path != "result.declarations"):
             value = sorted(value, key=_rank)
-        value = value[:entries]
+        if path not in _UNCUT:
+            value = value[:entries]
         if original > len(value):
             omitted[path] = omitted.get(path, 0) + original - len(value)
         nested = max(1, entries // 4)

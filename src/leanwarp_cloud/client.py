@@ -62,9 +62,11 @@ from .project import LAKEFILES, listed_toolchains, newest_toolchain
 from .sources import (
     BASE_NAME,
     DEFAULT_BASE,
+    LEANWARP_UPDATE,
     inside_project,
     new_base_choices,
     project_base,
+    rebuild_after_update,
     too_large,
 )
 from .transport import DeadlineTransport
@@ -72,21 +74,23 @@ from .updates import record as record_releases
 
 # Local wait budget for building a new environment and checking it before attach.
 DEFAULT_CONNECT_TIMEOUT_SECONDS = 4 * 60 * 60
-# The most Lean files of any past base build `build_example` cites.
+# The Lean files of the past base build `build_example` cites.
 _EXAMPLE_FILES = 209
 
 
 def build_example(files: int, size: int) -> str:
     """What a base build of a project of ``files`` Lean files and ``size`` bytes is
-    charged for, how that grows, and how past builds compare: never an estimate."""
+    charged for, how that grows, what a connect that builds one waits for, and how long
+    a past one took from start to ready: never an estimate."""
     counted = f"{files:,} Lean file{'' if files == 1 else 's'} ({size / 1e6:.1f} MB)"
-    larger = " None was as large as this project." if files > _EXAMPLE_FILES else ""
+    larger = " This project is larger." if files > _EXAMPLE_FILES else ""
     return (
         f"This project has {counted}. A base build is charged for its worker's time, which "
-        "grows with the number and size of the modules it builds. In December 2026, base "
-        f"builds of 1 to {_EXAMPLE_FILES} files took 1.5 to 5 minutes (past examples, not an "
-        f"estimate).{larger} Reusing a ready base has no build charge, and --no-build "
-        "(build=false in MCP) requires reuse."
+        "grows with the number and size of the modules it builds. A connect that builds one "
+        "also waits for a worker, fetches the project's dependencies and saves the base: in "
+        f"December 2026, one of {_EXAMPLE_FILES} files took 9 minutes from start to ready, "
+        f"5 to 6 of them compiling (a past example, not an estimate).{larger} Reusing a "
+        "ready base has no build charge, and --no-build (build=false in MCP) requires reuse."
     )
 
 
@@ -1604,7 +1608,7 @@ class LeanWarpCloud:
         """Create a workspace without compute in a ready environment, optionally
         capped in exact microdollars.
 
-        The cap covers total spending plus reserved credit; None means no cap.
+        The limit covers total spending plus reserved credit; None means no limit.
         """
         # Omitted profiles use the service's reviewed default.
         # Explicit null prevents an older API's implicit zero-dollar cap from
@@ -1843,14 +1847,29 @@ class LeanWarpCloud:
         *,
         expected_revision: int,
         strict: bool = True,
+        through: Literal["edit"] | int | None = None,
+        timeout: int | None = None,
         retention: Retention | None = None,
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
+        """Check a file: strictly, or as a draft with ``strict=False``.
+
+        A draft with ``through`` stops after one command: ``"edit"``, the one holding
+        the last change, or the last one on a line. Unless that is the file's last command,
+        its result is ``partial``, never a success, and ``coverage`` says what it covers.
+        ``timeout`` is the seconds of Lean's own work the file may take (1 to 300, 60 by
+        default).
+        """
+        payload: dict[str, Any] = {"file": file, "strict": strict}
+        if through is not None:
+            payload["through"] = through
+        if timeout is not None:
+            payload["timeout"] = timeout
         return self.submit(
             workspace_id,
             "check",
             expected_revision=expected_revision,
-            payload={"file": file, "strict": strict},
+            payload=payload,
             retention=retention,
             idempotency_key=idempotency_key,
         )
@@ -1885,9 +1904,12 @@ class LeanWarpCloud:
         column: int,
         tactics: list[str],
         timeout_ms: int = 30_000,
+        goals: bool = False,
         retention: Retention | None = None,
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
+        """Try tactics at a hole. With ``goals``, each row says by its ``state`` what a
+        check of the edited command would, and gives the ``goals`` the tactic leaves."""
         return self.submit(
             workspace_id,
             "try_tactics",
@@ -1898,6 +1920,7 @@ class LeanWarpCloud:
                 "column": column,
                 "tactics": tactics,
                 "timeout_ms": timeout_ms,
+                **({"goals": True} if goals else {}),
             },
             retention=retention,
             idempotency_key=idempotency_key,
@@ -1950,9 +1973,10 @@ class LeanWarpCloud:
         Apply the patch with ``leanwarp_cloud.edits.edited_source`` or, for a local
         project, ``ProjectSession.apply``; it binds to the exact source it read.
 
-        Without tactics, LeanWarp ranks its own portfolio for the hole. Without
-        timeout_ms, each tactic gets LeanWarp's learned budget; exact?, apply? and
-        rw? get up to 30 seconds.
+        Without tactics, LeanWarp tries its own list. Without timeout_ms, each
+        tactic gets 5 seconds; exact?, apply? and rw? get 30. A ``not_closed``
+        result's ``timed_out_tactics`` may still close the hole: try them again with a
+        longer timeout_ms, at most 60000.
         """
         payload: dict[str, Any] = {"file": file, "line": line, "column": column}
         if tactics is not None:
@@ -1974,14 +1998,19 @@ class LeanWarpCloud:
         *,
         expected_revision: int,
         goals: bool = True,
+        at: list[dict[str, int]] | None = None,
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
-        """List every `sorry` and `?_`, with goals for the first 16."""
+        """List every `sorry` and `?_`, with goals for the first 16; or with ``at`` (1 to
+        8 ``{"line", "column"}``), only the holes there, each with its goals."""
+        payload: dict[str, Any] = {"file": file, "goals": goals}
+        if at is not None:
+            payload["at"] = at
         return self.submit(
             workspace_id,
             "holes",
             expected_revision=expected_revision,
-            payload={"file": file, "goals": goals},
+            payload=payload,
             idempotency_key=idempotency_key,
         )
 
@@ -2021,14 +2050,25 @@ class LeanWarpCloud:
         file: str,
         *,
         expected_revision: int,
+        names: list[str] | None = None,
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
-        """The declarations a file adds, with types and dependencies."""
+        """The declarations a file adds, with types and dependencies.
+
+        ``names`` (1 to 32) lists only those declarations, each with
+        ``dependency_evidence``: how it uses each dependency and the module that
+        provides it. ``axiom_audits`` then gives the axioms behind each name, or
+        ``status`` ``unavailable`` with a ``reason``, which says nothing about axioms.
+        Neither is a verdict: use a strict check or `verify_target`.
+        """
+        payload: dict[str, Any] = {"file": file}
+        if names is not None:
+            payload["names"] = names
         return self.submit(
             workspace_id,
             "extract_decls",
             expected_revision=expected_revision,
-            payload={"file": file},
+            payload=payload,
             idempotency_key=idempotency_key,
         )
 
@@ -2054,7 +2094,7 @@ class LeanWarpCloud:
         ``targets_omitted`` counts skipped entries left out of a result too large to
         return; ``skipped`` still counts all. ``timed_out`` on the result itself is
         ``file``: one check of the whole file took too long, so no targets were found.
-        That, or ``operation_timed_out`` with no targets, is no answer: not decided.
+        That, or ``operation_timed_out`` with no target tried, is no answer: not decided.
         """
         payload: dict[str, Any] = {
             "file": file,
@@ -2090,7 +2130,7 @@ class LeanWarpCloud:
         ``targets_omitted`` counts skipped entries left out of a result too large to
         return; ``skipped`` still counts all. ``timed_out`` on the result itself is
         ``file``: one check of the whole file took too long, so no targets were found.
-        That, or ``operation_timed_out`` with no targets, is no answer: not decided.
+        That, or ``operation_timed_out`` with no target tried, is no answer: not decided.
         """
         payload: dict[str, Any] = {"file": file, "max_extractions": max_extractions}
         if name_prefix is not None:
@@ -2123,7 +2163,7 @@ class LeanWarpCloud:
         ``targets_omitted`` counts skipped entries left out of a result too large to
         return; ``skipped`` still counts all. ``timed_out`` on the result itself is
         ``file``: one check of the whole file took too long, so no targets were found.
-        That, or ``operation_timed_out`` with no targets, is no answer: not decided.
+        That, or ``operation_timed_out`` with no target tried, is no answer: not decided.
         """
         payload: dict[str, Any] = {
             "file": file,
@@ -2160,7 +2200,7 @@ class LeanWarpCloud:
         time ran out; with reason ``recheck_incomplete``, in LeanWarp's audit.
         ``targets_omitted`` counts skipped entries left out of a result too large to
         return; ``skipped`` still counts all. ``failed`` with ``operation_timed_out``
-        and no targets is no answer: not decided.
+        and no target tried is no answer: not decided.
         """
         payload: dict[str, Any] = {"file": file, "max_repairs": max_repairs}
         if timeout_ms is not None:
@@ -2789,7 +2829,7 @@ def _base_refusal(code: str, error: Mapping[str, Any]) -> tuple[str, dict[str, A
         return (
             "the base this connect names does not exist, and a connect with --no-build or "
             "--ephemeral only uses an existing one. A base build is charged from prepaid "
-            "credit, separately from --max-spend, which caps workspace use, so it is your "
+            "credit, separately from --max-spend, which limits workspace use, so it is your "
             "choice. `leanwarp connect` naming the same base, without --no-build or "
             "--ephemeral and with your --max-spend, builds it and leaves a lasting "
             "workspace; an --ephemeral connect builds only a separate base, with "
@@ -2826,17 +2866,20 @@ def base_changed(
 ) -> str:
     """What differs from the base, and how to make another. A connect names the
     ``project`` and ``base`` it asked for; a connected project's own base changed.
-    ``found`` names the paths its build found ``absent`` or an ``empty`` folder."""
+    ``found`` names the paths its build found ``absent`` or an ``empty`` folder. Only
+    ``LEANWARP_UPDATE`` changed: LeanWarp was updated, not the folder."""
     shown = _shown(names, found)
     if connected:
         return (
             f"changed since the project's base was built: {shown}. Nothing was built or sent. "
             "A new base is charged from prepaid credit, separately from --max-spend, which "
-            "caps workspace use, so build one only by choice: `leanwarp stop`, "
+            "limits workspace use, so build one only by choice: `leanwarp stop`, "
             "`leanwarp disconnect`, then `leanwarp connect --new-base` with the same "
             "--base NAME and --max-spend. Repeat every original --library flag. End an "
             "--ephemeral workspace with `leanwarp stop --delete` instead"
         )
+    if list(names) == [LEANWARP_UPDATE]:
+        return rebuild_after_update(base)
     # Bases are this account's, by project name: another folder's may hold the name.
     which = (
         f"base `{base}` of project `{project}`"

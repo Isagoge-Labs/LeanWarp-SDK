@@ -1321,12 +1321,12 @@ def test_a_cap_below_the_workers_hold_is_refused_before_anything_is_built(projec
     with pytest.raises(UsageError) as refused:
         session.connect(max_spend_microusd=50_000)
     assert str(refused.value).startswith(
-        "a spending cap of $0.05 is below the worker's hold of $0.222672"
+        "a spending limit of $0.05 is below the worker's hold of $0.222672"
     )
     # The cap it names leaves room for restarts: the hold and an hour of the worker.
     assert str(refused.value).endswith(
-        "a cap just above the hold also refuses restarts once the workspace has charged the "
-        "difference. Pass a cap with room for work, such as $0.94 (the hold and an hour of "
+        "limit just above the hold also refuses restarts once the workspace has charged the "
+        "difference. Pass a limit with room for work, such as $0.94 (the hold and an hour of "
         "the worker at its starting price), or none"
     )
     # Without a price, as much again as the hold.
@@ -1354,7 +1354,16 @@ def test_a_cap_below_the_workers_hold_is_refused_before_anything_is_built(projec
     # What work can spend before the worker stops, when less than its final hold is
     # left: the running worker's hold is already out of what is available; a stopped
     # one's next start takes it.
-    assert session.budget()["usable_microusd"] == "210931"
+    running = session.budget()
+    assert running["usable_microusd"] == "210931"
+    # Said beside what new work can commit, so the two figures add up.
+    assert (
+        "New work can commit at most $0.077328 now, set by the workspace's limit, besides the "
+        "$0.222672 this workspace's running worker holds." in running["summary"]
+    )
+    assert running["summary"].endswith(
+        "so the running worker can spend at least $0.210931 before it stops."
+    )
     service.held = 0
     budget = session.budget()
     assert (budget["available_microusd"], budget["usable_microusd"]) == ("300000", "210931")
@@ -1371,11 +1380,16 @@ def test_a_cap_below_the_workers_hold_is_refused_before_anything_is_built(projec
     assert budget["summary"].endswith(
         "A worker needs $0.222672 to start and keeps up to that much reserved while it runs "
         "(its next few minutes at its highest rate): it stops when less than $0.089069 is "
-        "left, so work can spend at least $0.210931 before it stops."
+        "left, so a worker can spend at least $0.210931 before it stops."
     )
-    # Less than the hold, with no worker running: none can start.
+    # Less than the hold, with no worker running: none can start, and it says so.
     service.max_spend_microusd = 200_000
-    assert session.budget()["usable_microusd"] == "0"
+    refused = session.budget()
+    assert refused["usable_microusd"] == "0"
+    assert refused["summary"].endswith(
+        "it stops when less than $0.089069 is left, so no new worker can start: that needs "
+        "$0.022672 more than is available."
+    )
     # Credit is a limit as well.
     service.max_spend_microusd, service.credit, service.held = None, 300_000, 222_672
     assert "set by prepaid credit" in str(session.spending_note())
@@ -1513,7 +1527,7 @@ def test_an_agent_edits_its_own_task_limit_and_never_the_owners(project):
     # The owner's limit: a reconnect may name it, and no key changes it.
     service.max_spend_microusd, service.agent_managed = 4_000_000, False
     assert session.connect(max_spend_microusd=4_000_000)["max_spend_microusd"] == 4_000_000
-    with pytest.raises(SessionError, match="different spending cap"):
+    with pytest.raises(SessionError, match="different spending limit"):
         session.connect(max_spend_microusd=5_000_000)
     with pytest.raises(LeanWarpCloudError) as protected:
         session.set_budget(9_000_000)
@@ -1527,7 +1541,7 @@ def test_an_agent_edits_its_own_task_limit_and_never_the_owners(project):
         return original(request)
 
     service._budget = changed  # type: ignore[method-assign]
-    with pytest.raises(SessionError, match="different spending cap"):
+    with pytest.raises(SessionError, match="different spending limit"):
         session.connect(max_spend_microusd=4_000_000)
 
 
@@ -1557,7 +1571,7 @@ def test_reconnect_rejects_conflicting_cap_without_mutation(project, saved, requ
     _, service, _, session = project
     session.connect(max_spend_microusd=saved)
     journal = session.path.read_bytes()
-    with pytest.raises(SessionError, match="different spending cap"):
+    with pytest.raises(SessionError, match="different spending limit"):
         session.connect(max_spend_microusd=requested)
     assert session.path.read_bytes() == journal
     assert service.workspace_count == 1

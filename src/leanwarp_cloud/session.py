@@ -61,6 +61,7 @@ from .environment import (
 from .errors import (
     UNREAD_CODES,
     EditError,
+    EnvironmentBuildError,
     LeanWarpCloudError,
     LeanWarpError,
     LeanWarpTransportError,
@@ -138,6 +139,27 @@ _BUILDING_MESSAGE = (
     "a build's progress"
 )
 _BUSY_MESSAGE = "another LeanWarp command is using this project; let it finish"
+_NO_OPERATION = "this project has not submitted an operation"
+# Why `cancel` sends nothing while a request to start work is unsettled.
+_UNSETTLED_REQUEST = (
+    "this project's last request to start work may not have reached LeanWarp, so nothing "
+    "was cancelled. `leanwarp recover` settles it (if LeanWarp never got the request, this "
+    "sends it), then `leanwarp cancel` stops the work"
+)
+_STOP_WHILE_BUILDING = (
+    "LeanWarp is still building this project's environment, so there is no worker to stop. "
+    "The build keeps running, and the same `leanwarp connect` rejoins it; "
+    "`leanwarp cancel` ends it for every folder of this account that waits on it"
+)
+# What `cancel` says of this project's base build, which ends after its cleanup.
+_BUILD_CANCEL_REQUESTED = (
+    "LeanWarp accepted the cancel, and the build is ending: it may show `building` until "
+    "its cleanup is done, then `cancelled`. A `connect` waiting for it stops then"
+)
+_BUILD_ALREADY_FAILED = (
+    "nothing was cancelled: the build had already failed{}, and is finishing its cleanup. "
+    "`environment.error` says why; it then shows `failed`"
+)
 # `disconnect` right after `stop` waits this long for the worker to finish stopping.
 _STOPPING_WAIT_SECONDS = 120.0
 _STOPPING_POLL_SECONDS = 2.0
@@ -148,6 +170,9 @@ MAX_OPERATION_LIMIT_SECONDS = 1800
 #: What a strict check asks for when its caller names no limit: all of it, so that
 #: LeanWarp's re-check of a large file can finish. A check that ends sooner is no slower.
 STRICT_CHECK_SECONDS = MAX_OPERATION_LIMIT_SECONDS
+#: What a draft `check` asks for when its caller names no limit: a first draft on a new
+#: worker builds the file's imports, which the service's default of 120 s often cut off.
+DRAFT_CHECK_SECONDS = 600
 _CHECK_KINDS = frozenset({"check", "check_files", "verify_batch"})
 # The service's own limit for each, when a request names none.
 _SERVICE_CHECK_SECONDS = {"check": 120, "check_files": 600, "verify_batch": 600}
@@ -215,6 +240,9 @@ class ProjectSession:
         # The base this folder was last connected to, written as it disconnects: only
         # named in a refusal of another. Beside the journal, so older clients read it.
         self.last_base = self.directory / "last-base"
+        # The base build this folder's connect waits on, while it runs: `cancel` reads it
+        # without the lock that connect holds, and cancels that build and no other.
+        self.build = self.directory / "build.json"
         # The project folder each command holding a lock began with, in that command's
         # own thread: its journal is written there alone, never in a folder put at its
         # path since, whatever another command of this session holds.
@@ -826,6 +854,8 @@ class ProjectSession:
 
             def report(observed: Mapping[str, Any]) -> None:
                 said.extend(observed.get("notes") or ())
+                if observed.get("state") == "building":
+                    self._record_build(observed)
                 if progress is not None:
                     progress(observed)
 
@@ -864,7 +894,13 @@ class ProjectSession:
                 if message == error.message:
                     raise
                 raise reworded(error, message) from None
+            except EnvironmentBuildError:
+                # Ended, so `cancel` no longer finds it: cancelled, it says so here.
+                self._in_folder()
+                self.build.unlink(missing_ok=True)
+                raise
             self._in_folder()
+            self.build.unlink(missing_ok=True)
             # Nothing is connected or being created, so any earlier mark is stale.
             self.ephemeral.unlink(missing_ok=True)
             journal = [
@@ -2246,7 +2282,7 @@ class ProjectSession:
         self._settle(state)
         latest = state.get("operation_id")
         if not isinstance(latest, str):
-            raise SessionError("this project has not submitted an operation")
+            raise SessionError(_NO_OPERATION)
         return latest
 
     def wait(self, *, timeout: float = 300, operation_id: str | None = None) -> dict[str, Any]:
@@ -2270,17 +2306,119 @@ class ProjectSession:
 
         A named operation is read and bound to this project's workspace before
         anything is sent, so an operation elsewhere is never cancelled.
+
+        Unless one is named, this project's base build that still runs is cancelled
+        instead, also while `connect` waits for it: the one this folder's connect
+        recorded, read first, so a finished build, or another project's, is never
+        cancelled. The result is then ``status`` `cancel_requested`, or `already_failed`
+        for a build that failed and is finishing its cleanup, a ``message``, and the
+        build, as ``environment``. With no such build and no operation of its own, or
+        while `connect` has not yet recorded its build, nothing is cancelled, and the
+        error names the builds the account runs.
         """
-        with self._locked() as state:
-            target = self._target(state, operation_id)
-            try:
-                if operation_id is not None:
-                    self._checked_named(state, operation_id, self.cloud.operation(target))
-                return self._checked_named(state, operation_id, self.cloud.cancel(target))
-            except LeanWarpCloudError as error:
-                if error.status == 404 and error.code == "not_found":
-                    raise SessionError(_OPERATION_EXPIRED) from error
-                raise
+        if operation_id is None and (build := self._running_build()) is not None:
+            environment = self.cloud.cancel_environment(
+                build["environment_id"], build["attempt_id"]
+            )
+            # LeanWarp refuses to cancel a build that has ended, but accepts, and leaves
+            # as it is, one that failed and is still cleaning up: that one has an error.
+            error = environment.get("error")
+            if error:
+                code = error.get("code") if isinstance(error, dict) else None
+                return {
+                    "status": "already_failed",
+                    "message": _BUILD_ALREADY_FAILED.format(
+                        f" with `{code}`" if isinstance(code, str) else ""
+                    ),
+                    "environment": environment,
+                }
+            return {
+                "status": "cancel_requested",
+                "message": _BUILD_CANCEL_REQUESTED,
+                "environment": environment,
+            }
+        try:
+            with self._locked() as state:
+                pending = state.get("pending") or {}
+                if operation_id is None and pending.get("method") in {"submit", "run"}:
+                    # Resending it could start the very work this is meant to stop: only
+                    # `recover` resends it. A legacy subfolder is refused first, as ever.
+                    self._refuse_subfolder_resend(pending)
+                    raise SessionError(_UNSETTLED_REQUEST)
+                target = self._target(state, operation_id)
+                try:
+                    if operation_id is not None:
+                        self._checked_named(state, operation_id, self.cloud.operation(target))
+                    return self._checked_named(state, operation_id, self.cloud.cancel(target))
+                except LeanWarpCloudError as error:
+                    if error.status == 404 and error.code == "not_found":
+                        raise SessionError(_OPERATION_EXPIRED) from error
+                    raise
+        except SessionError as error:
+            if operation_id is None and str(error) in (_BUILDING_MESSAGE, _NO_OPERATION):
+                self._refuse_unknown_build(error)
+            raise
+
+    def _record_build(self, environment: Mapping[str, Any]) -> None:
+        """Note the build this folder's connect waits on, for `cancel`."""
+        build = {key: environment.get(key) for key in ("environment_id", "attempt_id")}
+        if build != self._recorded_build() and all(isinstance(v, str) for v in build.values()):
+            self._write(self.build, json.dumps(build).encode("utf-8"))
+
+    def _recorded_build(self) -> dict[str, str] | None:
+        """The build this folder's connect last noted, if it holds one this SDK wrote."""
+        build = _read_mark(self.build)
+        if (
+            isinstance(build, dict)
+            and set(build) == {"environment_id", "attempt_id"}
+            and all(isinstance(value, str) and value for value in build.values())
+        ):
+            return build
+        return None
+
+    def _running_build(self) -> dict[str, str] | None:
+        """The build this folder's connect noted, if LeanWarp says that very attempt still
+        builds: a cancel names the attempt, so it never ends a later one either."""
+        build = self._recorded_build()
+        if build is None:
+            return None
+        try:
+            read = self.cloud.environment(build["environment_id"])
+        except LeanWarpCloudError as error:
+            if _absent(error):
+                return None
+            raise
+        if read.get("state") == "building" and read.get("attempt_id") == build["attempt_id"]:
+            return build
+        return None
+
+    def _refuse_unknown_build(self, error: SessionError) -> None:
+        """Refuse to guess which build to cancel when this folder noted none that runs:
+        name those the account runs, if any, which only the dashboard cancels."""
+        running = [
+            environment
+            for environment in self.cloud.environments()["environments"]
+            if isinstance(environment, dict) and environment.get("state") == "building"
+        ]
+        if not running:
+            return
+
+        def named_build(environment: Mapping[str, Any]) -> str:
+            base = (environment.get("base") or {}).get("name")
+            return (
+                f"{environment.get('environment_id')} ({f'base {base}' if base else 'no base'}, "
+                f"started {environment.get('created_at')})"
+            )
+
+        named = "; ".join(named_build(environment) for environment in running)
+        raise SessionError(
+            f"{error}. This folder's connect has noted no build that still runs, so none is "
+            f"cancelled; builds that run for this account: {named}. Cancel the one you mean "
+            "in the dashboard, or wait until `leanwarp connect` here shows its build's ID "
+            "and run `leanwarp cancel` again",
+            code=error.code,
+            retryable=error.retryable,
+        ) from error
 
     def disconnect(self) -> dict[str, Any]:
         """Forget a stopped connection so this project can connect to another environment.
@@ -2355,16 +2493,7 @@ class ProjectSession:
 
     def _ephemeral_mark(self) -> dict[str, str] | None:
         """The ephemeral mark, or None if absent or not one this SDK wrote."""
-        try:
-            fd = os.open(self.ephemeral, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        except OSError:
-            return None
-        with os.fdopen(fd, "rb") as stream:
-            raw = stream.read(_MAX_CACHE_BYTES + 1) if stat.S_ISREG(os.fstat(fd).st_mode) else b""
-        try:
-            mark = json.loads(raw)
-        except ValueError:
-            return None
+        mark = _read_mark(self.ephemeral)
         if (
             isinstance(mark, dict)
             and len(mark) == 1
@@ -2582,15 +2711,21 @@ class ProjectSession:
         Stopping changes no source or operation, so an unresolved request stays
         recorded instead of keeping compute running; it is not resent, which could
         start the work this is ending. A workspace whose creation is unresolved has
-        never run anything, so there is nothing to stop.
+        never run anything, so there is nothing to stop. Nor is there before the
+        workspace exists, while the build this folder's connect noted still runs: that
+        build is shared with every folder of the account that waits on it, so it is left
+        running, and only `cancel` ends it.
         """
         if delete:
             if generation is not None:
                 raise SessionError("a generation-scoped stop cannot delete the workspace")
             return self._tear_down()
         with self._locked() as state:
-            if not state.get("workspace_id") and state.get("pending") is not None:
-                return {"status": "no_worker", "recovery_required": True}
+            if not state.get("workspace_id"):
+                if state.get("pending") is not None:
+                    return {"status": "no_worker", "recovery_required": True}
+                if self._running_build() is not None:
+                    return {"status": "no_worker", "note": _STOP_WHILE_BUILDING}
             workspace_id = self._workspace(state)
             try:
                 result = self.cloud.stop(workspace_id, generation=generation)
@@ -2732,7 +2867,11 @@ class ProjectSession:
         it or its operation failed, was cancelled or still runs, is `not_checked` with
         ``failure.kind`` `not_reported`. A batch the workspace's spending limit or the account's
         credit stopped counts the rows it kept, and the batches stop there, with
-        ``stopped`` saying why. ``status`` is ``ok``, ``failed`` (a file was refused),
+        ``stopped`` saying why; so does a cancelled batch, and then no second look is sent
+        either. An interruption (Ctrl-C) while a batch is sent or waited for ends the
+        report there, the batch as still running, and ``stopped`` says how to cancel it:
+        it is raised as `CheckAllInterrupted`, a ``KeyboardInterrupt`` with ``report``.
+        ``status`` is ``ok``, ``failed`` (a file was refused),
         ``incomplete`` or ``unchecked_packages`` (every file checked, some
         without confirmed independent package coverage). Independently checked
         package imports count toward a normal pass. The worker can reuse checked
@@ -3014,26 +3153,42 @@ class ProjectSession:
                 )
                 return {**latest, "waited_seconds": seconds}
 
+            # Set once an interruption ended the run: its report is then raised with it.
+            interrupted = False
+
             def run(files: list[str], previous: Mapping[str, Any] | None = None) -> dict[str, Any]:
                 """One ``check_files`` operation of ``files``, waited for; one that
                 outlived its wait comes back unfinished."""
+                nonlocal interrupted
                 if previous is not None:
                     told(retrying={"files": files.copy(), "reason": _retry_reason(previous)})
-                operation = self.submit_and_wait(
-                    "check_files",
-                    {
-                        "files": files,
-                        "strict": strict,
-                        **({} if file_timeout is None else {"timeout": file_timeout}),
-                    },
-                    wait_seconds=0,
-                    timeout_seconds=timeout_seconds,
-                    _pinned=pinned,
-                    _folder=folder,
-                )
+                try:
+                    operation = self.submit_and_wait(
+                        "check_files",
+                        {
+                            "files": files,
+                            "strict": strict,
+                            **({} if file_timeout is None else {"timeout": file_timeout}),
+                        },
+                        wait_seconds=0,
+                        timeout_seconds=timeout_seconds,
+                        _pinned=pinned,
+                        _folder=folder,
+                    )
+                except KeyboardInterrupt:
+                    interrupted = True
+                    raise _Interrupted(_INTERRUPTED_SENDING) from None
                 if OperationOutcome(operation).terminal:
                     return operation
-                finished = waited(operation)
+                started = time.monotonic()
+                try:
+                    finished = waited(operation)
+                except KeyboardInterrupt:
+                    # It still runs, and is paid for: the report ends on it, named.
+                    interrupted = True
+                    report["stopped"] = _interrupted_waiting(operation["operation_id"])
+                    seconds = round(time.monotonic() - started)
+                    return {**operation, "state": "unknown", "waited_seconds": seconds}
                 if finished is None:
                     raise SessionError(_OPERATION_EXPIRED)
                 return finished
@@ -3092,8 +3247,9 @@ class ProjectSession:
                         report["stopped"] = str(error)
                     return error.code == "workspace_busy"
                 # Another command holds the project, its operation is still running, or
-                # another checkout took its path: nothing of this batch was sent.
-                if isinstance(error, _Unentered) or (
+                # another checkout took its path: nothing of this batch was sent. Or an
+                # interruption came while it was sent.
+                if isinstance(error, _Unentered | _Interrupted) or (
                     isinstance(error, SessionError)
                     and error.code in ("project_busy", "operation_running")
                 ):
@@ -3114,9 +3270,9 @@ class ProjectSession:
                 valid = [count for count in counts if type(count) is int and count >= 0]
                 completed = outcome.operation.get("state") == "completed"
                 if not (
-                    # A batch the money ran out on keeps the rows it finished, the
-                    # rest `not_checked`, as a completed one has them all.
-                    (completed or financially_stopped(operation))
+                    # A batch the money ran out on, or one cancelled, keeps the rows
+                    # it finished, the rest `not_checked`, as a completed one has them all.
+                    (completed or financially_stopped(operation) or _cancelled(operation))
                     # Another command may reconnect meanwhile: a batch counts only if it
                     # ran where the report says.
                     and outcome.operation.get("workspace_id") == workspace
@@ -3153,6 +3309,8 @@ class ProjectSession:
             looked = 0
             # Whether the spending cap or the credit stopped the batches.
             unpaid = False
+            # The batch whose cancellation stopped them, if one was cancelled.
+            cancelled: str | None = None
             # The batches to send, in order, each with whether it holds files a batch's
             # time limit cut off: the project's, then those files again.
             queue: deque[tuple[list[str], bool]] = deque(
@@ -3174,6 +3332,8 @@ class ProjectSession:
                     }
                 )
                 finish()
+                if interrupted:
+                    raise CheckAllInterrupted(report)
                 return report
 
             def unsent(
@@ -3198,7 +3358,13 @@ class ProjectSession:
                 chunk, repeated = queue.popleft()
                 try:
                     operation = run(chunk, cut_rows[chunk[0]] if repeated else None)
-                except (_Superseded, LeanWarpCloudError, SessionError, _Unentered) as error:
+                except (
+                    _Superseded,
+                    LeanWarpCloudError,
+                    SessionError,
+                    _Unentered,
+                    _Interrupted,
+                ) as error:
                     unsent(chunk)
                     unsent_queue()
                     if not stopped(error):
@@ -3226,10 +3392,11 @@ class ProjectSession:
                     )
                 else:
                     # The files its time limit cut off go again, in batches of their
-                    # own, unless the spending cap or the credit stopped it.
+                    # own, unless the spending cap or the credit stopped it, or it was
+                    # cancelled.
                     cut = (
                         set()
-                        if financially_stopped(operation)
+                        if financially_stopped(operation) or _cancelled(operation)
                         else {entry["file"] for entry in entries if cut_off(entry)}
                     )
                     decided = any(entry["status"] in _DECIDED for entry in entries)
@@ -3262,15 +3429,23 @@ class ProjectSession:
                     # Never sent again as they are: only once `money_stop`'s limit allows.
                     unsent_queue(retryable=False)
                     break
+                if _cancelled(operation):
+                    # Whoever cancelled it meant to stop paying for this run: nothing
+                    # more is sent, nor any second look.
+                    cancelled = operation["operation_id"]
+                    unsent_queue(retryable=False)
+                    break
             else:
                 for done, index in enumerate(again):
                     looked = done
                     before = report["results"][index]
                     try:
                         operation = run([before["file"]], before)
-                    except (_Superseded, LeanWarpError) as error:
+                    except (_Superseded, _Interrupted, LeanWarpError) as error:
                         # The batches' rows stand: only this second look failed.
-                        if (why := superseded(error, again[done:])) is not None:
+                        if isinstance(error, _Interrupted):
+                            report["stopped"] = str(error)
+                        elif (why := superseded(error, again[done:])) is not None:
                             report["stopped"] = why
                         break
                     if not OperationOutcome(operation).terminal:
@@ -3300,7 +3475,9 @@ class ProjectSession:
                                 before["status"] in statuses
                             )
                     told(finished=operation)
-                    if "stopped" in report:
+                    if _cancelled(operation):
+                        cancelled = operation["operation_id"]
+                    if "stopped" in report or cancelled:
                         break
             # The second looks a limit left undone, counted before finish() sorts the rows.
             second = sum("rechecked" not in report["results"][index] for index in again[looked:])
@@ -3310,22 +3487,32 @@ class ProjectSession:
                 {"status": status, **{name: report[name] for name in _COUNTS}}, entries=total
             )
             report.update(status=status, success=judgement.success, decided=judgement.decided)
-            if unpaid:
+            if unpaid or cancelled:
                 # Left: the files no batch reached, and those whose second look alone the
                 # stop left undone; not those no run can check (`cannot_check`).
                 left = report["not_checked"] - len(cannot_check) + second
-                report["stopped"] = report["stopped"].rstrip(".") + (
+                report["stopped"] = (
+                    report["stopped"].rstrip(".")
+                    if unpaid
+                    else f"batch {cancelled} was cancelled, so this run sent no more"
+                ) + (
                     f". Finished: {total - len(cannot_check) - left} file(s), each with its "
                     f"row in `results`. Left: {left}"
                     + (f", {second} of them to check again alone" if second else "")
-                    + "; run `leanwarp check --all` again once the limit or the credit that "
-                    "stopped it allows (`money_stop` says which, and who changes it)"
+                    + (
+                        "; run `leanwarp check --all` again once the limit or the credit that "
+                        "stopped it allows (`money_stop` says which, and who changes it)"
+                        if unpaid
+                        else "; run `leanwarp check --all` again to check them"
+                    )
                     + (
                         f". `cannot_check` lists {len(cannot_check)} more that no run checks"
                         if cannot_check
                         else ""
                     )
                 )
+            if interrupted:
+                raise CheckAllInterrupted(report)
             return report
 
     def _refuse_unheld(
@@ -3640,6 +3827,21 @@ def _create_whole(path: Path) -> None:
         raise
 
 
+def _read_mark(path: Path) -> Any:
+    """The JSON a small file in .leanwarp holds, never through a link; None if there is
+    none to read."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    with os.fdopen(fd, "rb") as stream:
+        raw = stream.read(_MAX_CACHE_BYTES + 1) if stat.S_ISREG(os.fstat(fd).st_mode) else b""
+    try:
+        return json.loads(raw)
+    except ValueError:
+        return None
+
+
 def _held_by_build(fd: int) -> bool:
     """Whether the lock file open as ``fd`` says a connect holds the lock."""
     try:
@@ -3946,6 +4148,26 @@ def _not_reported_row(path: str, why: str, retryable: bool) -> dict[str, Any]:
     }
 
 
+def _cancelled(operation: Mapping[str, Any]) -> bool:
+    """Whether someone cancelled ``operation``: not LeanWarp, a limit or the credit."""
+    return operation.get("state") == "cancelled"
+
+
+# What `check --all` says when it is interrupted while a batch is sent, or waited for.
+_INTERRUPTED_SENDING = (
+    "interrupted while it sent a batch, which may have started and is then paid for until "
+    "it ends: `leanwarp recover` settles it (if LeanWarp never got the batch, this sends "
+    "it), then `leanwarp cancel` stops it"
+)
+
+
+def _interrupted_waiting(operation_id: str) -> str:
+    return (
+        f"interrupted while it waited for batch {operation_id}, which still runs and is paid "
+        "for until it ends: `leanwarp cancel` stops it, or `leanwarp wait` collects it"
+    )
+
+
 def _deadline_stopped(operation: Mapping[str, Any]) -> bool:
     """Whether LeanWarp's own deadline ended ``operation`` before it kept any row."""
     return operation.get("state") == "failed" and operation.get("error_code") == "operation_timeout"
@@ -4085,10 +4307,13 @@ def execution_timeout(
     kind: str, payload: Mapping[str, Any], timeout_seconds: int | None
 ) -> int | None:
     """The limit an operation asks for: the caller's, else `STRICT_CHECK_SECONDS` for a
-    strict check, else None, which leaves the service's default for its kind."""
-    if timeout_seconds is None and kind in _CHECK_KINDS and payload.get("strict", True) is True:
+    strict check, `DRAFT_CHECK_SECONDS` for a draft `check`, else None, which leaves the
+    service's default for its kind."""
+    if timeout_seconds is not None or kind not in _CHECK_KINDS:
+        return timeout_seconds
+    if payload.get("strict", True) is True:
         return STRICT_CHECK_SECONDS
-    return timeout_seconds
+    return DRAFT_CHECK_SECONDS if kind == "check" else None
 
 
 def block_seconds(timeout_seconds: int | None) -> float:
@@ -4126,10 +4351,10 @@ def _same_submission(
 
     limited = sent(arguments.get("timeout_seconds")) == sent(body.get("timeout_seconds"))
     if "timeout_seconds" not in arguments and arguments.get("kind") in _SERVICE_CHECK_SECONDS:
-        # 0.2.16 left a strict check's limit out, so the service gave it its kind's
-        # default; this SDK names its own. Running the same command after upgrading,
-        # or asking for the limit the work ran with, is still the saved request, which
-        # keeps that limit: paid once, not twice.
+        # 0.2.16 left a strict check's limit out, and 0.2.21 a draft `check`'s, so the
+        # service gave it its kind's default; this SDK names its own. Running the same
+        # command after upgrading, or asking for the limit the work ran with, is still
+        # the saved request, which keeps that limit: paid once, not twice.
         limited = asked in (None, _SERVICE_CHECK_SECONDS[arguments["kind"]])
     return (
         pending["method"] in {"submit", "run"}
@@ -4243,6 +4468,18 @@ def _pin(state: Mapping[str, Any]) -> _Pin | None:
 
 class _Superseded(Exception):
     """The project's workspace, base or files changed since a submission was pinned."""
+
+
+class _Interrupted(Exception):
+    """`check --all` was interrupted while it sent a batch; the message says what to do."""
+
+
+class CheckAllInterrupted(KeyboardInterrupt):
+    """An interruption that ended `ProjectSession.check_all`, with its ``report`` so far."""
+
+    def __init__(self, report: dict[str, Any]) -> None:
+        super().__init__("check_all was interrupted")
+        self.report = report
 
 
 def _same_base(state: Mapping[str, Any], result: Mapping[str, Any]) -> bool:

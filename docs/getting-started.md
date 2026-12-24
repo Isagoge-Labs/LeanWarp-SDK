@@ -16,7 +16,7 @@ You can check whether a project will run on LeanWarp before you sign up: run
 `leanwarp doctor` in the project's folder. Without a key, it compares your
 project with the environments LeanWarp offers. It uploads nothing.
 
-New connections require LeanWarp SDK 0.2.20 or later. Check your installed version with `leanwarp --version`, and run `leanwarp update` if it is older.
+New connections require LeanWarp SDK 0.2.21 or later. Check your installed version with `leanwarp --version`, and run `leanwarp update` if it is older.
 
 ## 1. Sign in
 

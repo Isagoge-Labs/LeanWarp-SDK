@@ -60,7 +60,7 @@ repair or simplification edits complete, with no axiom beyond Lean's own.
 
 ## Set up in three steps
 
-New connections require LeanWarp SDK 0.2.20 or later.
+New connections require LeanWarp SDK 0.2.21 or later.
 
 **1. Install.** In a terminal, with [uv](https://docs.astral.sh/uv/getting-started/installation/):
 
@@ -136,10 +136,12 @@ the check passed or the proof was verified (a draft check passes even with `sorr
 while the work is still running, in which case run `leanwarp wait`. `decided` is
 `false` when there was no verdict (a timeout, or a check LeanWarp could not
 complete): retry it when `failure.retryable` is true, rather than changing the
-proof. Two failure kinds are not retryable and need a change instead:
+proof. Two failure kinds need a change instead:
 `incomplete_reading`, where Lean stopped reading the source before its end (for
 example at `#exit`, or an `import` after the header), so the rest was never
-checked; and `resource_limit`, whose `failure.message` says what to change.
+checked; and `resource_limit`, whose `failure.message` says what to change (when
+the file's imports did not fit the worker's disk, the proof is not the cause, and
+the message says how to check it again).
 The exit code says the same thing: `0` passed, `1` did not pass, `2` the command
 failed, `3` still running, `4` no verdict. For `connect`, exit `3` means only its
 wait ended: run `connect` again, not `wait`.
@@ -255,6 +257,12 @@ to another base.
 
 A base holds up to 4,096 `.lean` files and 128 MiB, 8 MiB each. The differences are
 limited to 1,024 paths and 4 MiB. For more, email contact@isagoge.in.
+
+`leanwarp cancel` stops a base build of this project while it runs, also from another
+terminal while `connect` waits for it. `leanwarp delete-environment ID` shows what
+deleting an environment (its built libraries and base, from `leanwarp environments`)
+takes with it: the workspaces that use it. It deletes them only when run again with
+`--confirm-workspaces N`. A later `connect` builds a new one, charged from prepaid credit.
 
 In a Lake project, a draft check (`check --draft`, `check-files --draft`), `inspect`,
 `try-tactics`, `holes` and `proof-states` may
@@ -407,7 +415,7 @@ setup for your team, email contact@isagoge.in or tell us with `leanwarp feedback
 
 | Term | Meaning |
 | --- | --- |
-| Environment | The Lean toolchain and libraries a workspace uses. Plain Lean files use a ready environment with Mathlib, or core Lean alone with `--no-mathlib`. |
+| Environment | The Lean toolchain and libraries a workspace uses, and a Lake project's base. Plain Lean files use a ready environment with Mathlib, or core Lean alone with `--no-mathlib`. |
 | Workspace | Your project's files on LeanWarp. One per folder, so each Git worktree has its own. |
 | Worker | The machine that runs Lean for a workspace. It starts when you connect or run an operation, and stays warm. |
 | Operation | One request, such as a check or a verification, and its result. |

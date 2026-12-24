@@ -201,13 +201,17 @@ def test_a_saved_standard_retention_resends_like_an_omitted_one(project, lost):
         ("/run", None, True, "cli"),
         ("/run", 600, True, "python"),
         ("/operations", 1800, False, "cli"),
+        ("/run", None, True, "draft"),
+        ("/operations", 120, True, "draft"),
+        ("/run", 600, False, "draft"),
     ],
 )
 def test_a_request_saved_without_its_default_time_limit_resends_as_the_same(
     project, monkeypatch, capsys, lost, asked, same, via
 ):
     """0.2.16 left a strict check's limit out, so the service gave it its kind's
-    default, 600 s for `check_files`; this SDK names its own. Running the same command
+    default, 600 s for `check_files`, and 0.2.21 a draft `check`'s, 120 s; this SDK
+    names its own. Running the same command
     after upgrading, or asking for the limit the work ran with, is the resent work,
     paid once; asking for another limit is new work."""
     from leanwarp_cloud import cli
@@ -227,7 +231,8 @@ def test_a_request_saved_without_its_default_time_limit_resends_as_the_same(
                 "check_files", request, timeout_seconds=limit
             )["operation_id"]
         limited = [] if limit is None else ["--execution-timeout", str(limit)]
-        cli.main(["--project", str(root), "check-files", "Main.lean", *limited])
+        command = ["check", "--draft"] if via == "draft" else ["check-files"]
+        cli.main(["--project", str(root), *command, "Main.lean", *limited])
         return json.loads(capsys.readouterr().out.splitlines()[-1]).get("operation_id")
 
     with pytest.raises(LeanWarpTransportError) if via == "python" else contextlib.nullcontext():
@@ -235,7 +240,8 @@ def test_a_request_saved_without_its_default_time_limit_resends_as_the_same(
     original = service.operation["operation_id"]
     # As 0.2.16 saved and sent it: no timeout_seconds.
     saved = journal(root)
-    assert saved["pending"]["arguments"].pop("timeout_seconds") == 1800
+    default = 600 if via == "draft" else 1800
+    assert saved["pending"]["arguments"].pop("timeout_seconds") == default
     (root / ".leanwarp/session.json").write_text(json.dumps(saved))
     for key, (body, result) in list(service.receipts.items()):
         if "kind" in body:

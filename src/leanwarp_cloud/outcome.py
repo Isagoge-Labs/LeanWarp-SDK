@@ -412,8 +412,9 @@ def _succeeded(kind: str, result: dict[str, Any]) -> bool:
         return status == "closed"
     if kind in _LISTINGS:
         # A listing of a file that does not compile yet is still a listing;
-        # its status and diagnostics say whether the file compiles.
-        return isinstance(result.get(_LISTINGS[kind]), list)
+        # its status and diagnostics say whether the file compiles. A name asked for
+        # that the file does not declare fails it.
+        return isinstance(result.get(_LISTINGS[kind]), list) and not not_found(result)
     if kind == "analyze":
         return status != "failed"
     if kind in REWRITE_SUCCESSES:
@@ -558,6 +559,8 @@ def reported(operation: dict[str, Any]) -> dict[str, Any]:
         shown["hint"] = _CHECK_TIMEOUT_HINT
     if operation.get("kind") == "check" and result.get("status") == "partial":
         shown["hint"] = _PARTIAL_HINT
+    if operation.get("kind") == "extract_decls" and (missing := not_found(result)):
+        shown["not_found"] = missing
     if (
         operation.get("kind") in REWRITE_SUCCESSES
         and isinstance(result.get("targets"), list)
@@ -567,6 +570,16 @@ def reported(operation: dict[str, Any]) -> dict[str, Any]:
             _REWRITE_FILE_HINT if result.get("timed_out") == "file" else _REWRITE_TIMEOUT_HINT
         )
     return shown
+
+
+def not_found(result: Mapping[str, Any]) -> list[str]:
+    """The names a declarations listing was asked for that its file does not declare."""
+    audits = result.get("axiom_audits")
+    return [
+        str(audit.get("declaration"))
+        for audit in (audits if isinstance(audits, list) else ())
+        if isinstance(audit, dict) and audit.get("reason") == "declaration_not_found"
+    ]
 
 
 def _stopped_batch(outcome: OperationOutcome) -> str:

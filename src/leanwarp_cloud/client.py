@@ -424,6 +424,8 @@ class _Exchange:
     pin: Pin | None = None
     # Once a build this connect waited on is ready: it is kept, whatever is refused after.
     ready: bool = False
+    # Each build attempt this connect saw running, as (environment_id, attempt_id).
+    watched: set[tuple[Any, Any]] = field(default_factory=set)
     # The connect makes a workspace in the environment: the service refuses a build
     # first if the account has no room for one.
     new_workspace: bool = False
@@ -1192,6 +1194,19 @@ class LeanWarpCloud:
             retry=True,
         )
 
+    def delete_environment(
+        self, environment_id: str, *, expected_workspaces: int
+    ) -> dict[str, Any]:
+        """Delete an environment with every workspace that uses it, only while that is
+        ``expected_workspaces`` of them (its ``affected_workspaces``): otherwise LeanWarp
+        refuses with `preview_changed`, naming the count now in ``details`` as
+        ``affected_workspaces`` when it gives one. Returns the deletion."""
+        return self._request(
+            "DELETE",
+            f"environments/{quote(environment_id, safe='')}"
+            f"?{urlencode({'expected_workspaces': expected_workspaces})}",
+        )
+
     def connect_environment(
         self,
         root: str | Path,
@@ -1290,6 +1305,11 @@ class LeanWarpCloud:
                     return self._connect(root, exchange, poll_seconds, read, own, attached=attached)
                 except EnvironmentBuildError as error:
                     failed = error.environment
+                    attempt = failed.get("environment_id"), failed.get("attempt_id")
+                    if failed.get("state") == "cancelled" and attempt in exchange.watched:
+                        # Cancelled while this connect waited on it: stopped, as asked.
+                        # A retry is of a build already ended when the connect began.
+                        raise
                     # A build another client retried while this one waited out the
                     # failed build's cleanup: judged as this connect's own retry is.
                     retried = None
@@ -1485,6 +1505,11 @@ class LeanWarpCloud:
             while environment.get("state") == "building":
                 # Whoever answers its reads, a build this waits on may be shared.
                 confirm_ready = True
+                if environment.get("phase") != "retiring":
+                    # A cancel that cleanup still ends came before this connect.
+                    exchange.watched.add(
+                        (environment.get("environment_id"), environment.get("attempt_id"))
+                    )
                 exchange.report(environment)
                 exchange.check()
                 if environment.get("input_requests"):
@@ -1642,9 +1667,9 @@ class LeanWarpCloud:
         retry: bool | None = None,
     ) -> dict[str, Any]:
         """The workspace; with ``check_inputs`` what a strict check here reads, and with
-        ``capacity_note`` a warning when its project's libraries leave less room than
-        usual for several checks at once. ``deadline`` and ``retry`` are as for every
-        request (see ``_request``)."""
+        ``capacity_note`` a warning when its project's libraries are so large that checks
+        that run at the same time may take longer than usual. ``deadline`` and ``retry``
+        are as for every request (see ``_request``)."""
         asked = {"check_inputs": check_inputs, "capacity_note": capacity_note}
         query = urlencode({name: "true" for name, wanted in asked.items() if wanted})
         path = f"workspaces/{_segment(workspace_id)}" + (f"?{query}" if query else "")
@@ -2936,6 +2961,14 @@ def _refusal(response: httpx.Response, idempotency_key: str | None) -> LeanWarpC
     if error.get("scope") in {"account", "workspace"}:
         # Which limit stopped the work: the account's shared one or the workspace's.
         details["scope"] = error["scope"]
+    affected = error.get("affected_workspaces")
+    if (
+        code == "preview_changed"
+        and isinstance(affected, str)
+        and re.fullmatch(r"\d{1,9}", affected)
+    ):
+        # How many workspaces the deletion would take now.
+        details["affected_workspaces"] = int(affected)
     minimum = error.get("minimum_microusd")
     if isinstance(minimum, str) and minimum.isdigit() and len(minimum) <= 19:
         # The least a limit can be set to now: what it already counts.

@@ -15,7 +15,9 @@ from typing import Any
 import httpx
 import pytest
 from leanwarp_cloud import OperationOutcome
+from leanwarp_cloud.compact import compact
 from leanwarp_cloud.config import load_client
+from leanwarp_cloud.outcome import Judgement, reported
 from leanwarp_cloud.session import SessionError
 
 from .test_session import AccountWorkspaces, Service
@@ -610,6 +612,9 @@ def _completed(kind: str, result: dict[str, Any]) -> OperationOutcome:
     )
 
 
+MISSING = {"declaration": "missing", "status": "unavailable", "reason": "declaration_not_found"}
+
+
 @pytest.mark.parametrize(
     ("kind", "result", "success"),
     [
@@ -627,6 +632,8 @@ def _completed(kind: str, result: dict[str, Any]) -> OperationOutcome:
         ("extract_decls", {"status": "ok", "declarations": []}, True),
         ("extract_decls", {"status": "error", "declarations": []}, True),
         ("extract_decls", {"status": "timeout", "declarations": []}, False),
+        # A name asked for that the file does not declare fails it.
+        ("extract_decls", {"status": "ok", "declarations": [], "axiom_audits": [MISSING]}, False),
         ("sorry2lemma", {"status": "extracted", "targets": [], "source_changed": True}, True),
         ("sorry2lemma", {"status": "no_targets", "targets": [], "source_changed": False}, True),
         ("sorry2lemma", {"status": "failed", "targets": [], "source_changed": False}, False),
@@ -639,6 +646,10 @@ def test_source_tool_outcomes_report_success_only_for_usable_results(kind, resul
     outcome = _completed(kind, result)
     assert outcome.successful is success
     assert not outcome.verified
+    if "axiom_audits" in result:
+        # Decided, and naming what is missing, also once shortened for MCP.
+        assert outcome.judgement == Judgement(success=False, decided=True)
+        assert compact(reported(outcome.operation))["not_found"] == ["missing"]
 
 
 PROOFS = [

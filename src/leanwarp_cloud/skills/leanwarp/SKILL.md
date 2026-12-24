@@ -325,7 +325,10 @@ a batch):
   header) and `resource_limit` (a size limit, Lean ran out of stack, or matching
   the statement to a fixed target took too long); `failure.message` says what to
   change: simplify the proof, split the file, check the files it imports, make a
-  deep recursion shallower, or state the theorem exactly as the target does.
+  deep recursion shallower, or state the theorem exactly as the target does. The
+  exception is a `resource_limit` whose imports did not fit the worker's disk, which
+  the proof does not cause: when `failure.retryable` is true, check the file again on
+  its own; otherwise run `leanwarp stop` and check it again on a new worker.
 
 **`verify` passed** only when `success` is `true`.
 
@@ -358,7 +361,9 @@ a batch):
 - `holes` and `declarations`: they succeed even when the file does not compile,
   so also read `status`. Never treat a hole whose `state` is `unknown` as
   proved.
-- `declarations --name`: in `axiom_audits`, `unavailable` says nothing about a
+- `declarations --name`: a name the file does not declare fails the listing
+  (`success: false`, exit `1`); `not_found` lists it, and the names it found are
+  still listed. In `axiom_audits`, `unavailable` says nothing about a
   declaration's axioms. It is not a verdict; `check` and `verify` are.
 - `suggest`: `closed` means a tactic closed that hole and passed the recheck.
   `verification` `declaration` is an editing aid, not a verdict. `not_closed`: no
@@ -392,6 +397,9 @@ finish, or be cancelled with `leanwarp cancel` and waited for, first. Workers
 bill per second while they run, idle time included. Closing the terminal or
 the SDK client does not stop a worker. Stopping keeps files and results; the
 next operation starts a new worker. Don't stop between steps of the same task.
+
+A base build you no longer want: `leanwarp cancel` ends it, also from another
+terminal while `connect` waits for it. `stop` does not end a build.
 
 ## When something fails
 

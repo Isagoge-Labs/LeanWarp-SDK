@@ -2,20 +2,27 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.Isagoge-Labs/leanwarp",
   "title": "LeanWarp",
-  "description": "Check and verify Lean 4 proofs on hosted, warm Lean and Mathlib workers.",
+  "description": "Check and verify Lean 4 proofs, try tactics, with Mathlib or your own Lake project, on hosted Lean.",
   "websiteUrl": "https://isagoge.in/leanwarp",
+  "icons": [
+    {
+      "src": "https://isagoge.in/icon-192.png",
+      "mimeType": "image/png",
+      "sizes": ["192x192"]
+    }
+  ],
   "repository": {
     "url": "https://github.com/Isagoge-Labs/LeanWarp-SDK",
     "source": "github",
     "id": "1447677520"
   },
-  "version": "0.2.21",
+  "version": "0.2.22",
   "packages": [
     {
       "registryType": "pypi",
       "registryBaseUrl": "https://pypi.org",
       "identifier": "leanwarp",
-      "version": "0.2.21",
+      "version": "0.2.22",
       "runtimeHint": "uvx",
       "transport": {
         "type": "stdio"

@@ -15,6 +15,7 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -315,7 +316,7 @@ def test_wait_block_waits_for_the_latest_operation(project, capsys, monkeypatch)
     [
         (("check", "Main.lean", "--block"), 1800),
         (("check", "Main.lean", "--block", "--execution-timeout", "60"), 60),
-        (("check", "Main.lean", "--block", "--draft"), None),
+        (("check", "Main.lean", "--block", "--draft"), 600),
         (("check-files", "Main.lean", "--block"), 1800),
         (("check-files", "Main.lean", "--block", "--draft"), None),
         (("verify-batch", "codes.jsonl", "--block"), 1800),
@@ -891,7 +892,7 @@ def sent_batches(service: CIService) -> list[list[str]]:
     ]
 
 
-@pytest.mark.parametrize("stop", [None, "cap", "running"])
+@pytest.mark.parametrize("stop", [None, "cap", "cancelled", "running", "interrupted"])
 def test_check_all_sends_the_files_a_time_limit_cut_off_again(project, capsys, monkeypatch, stop):
     """A batch's time limit cut off 47 of 64 files: they go again as one batch, and
     in smaller ones each time they are cut off again. Each file is counted once."""
@@ -902,18 +903,35 @@ def test_check_all_sends_the_files_a_time_limit_cut_off_again(project, capsys, m
     submitted = service._submit
 
     def answered(body: dict[str, Any]) -> dict[str, Any]:
-        if stop == "running" and len(body["payload"]["files"]) == 47:
-            # The first batch sent again outlives the run's wait.
+        if stop in ("running", "interrupted") and len(body["payload"]["files"]) == 47:
+            # The first batch sent again outlives the run's wait, or Ctrl-C ends it.
             service.pending_polls = 1_000_000
-        return answer(body)
+        result = answer(body)
+        if stop == "cancelled":
+            # A file that ran out of its own time beside the others, for a second look.
+            result["results"][0] = {"file": "F000.lean", "status": "timeout"}
+            result.update(passed=16, timed_out=1, status="incomplete")
+        return result
 
     def capped(body: dict[str, Any]) -> dict[str, Any]:
         operation = submitted(body)
         if stop == "cap" and len(body["payload"]["files"]) == 47:
             # The spending cap stops the first batch sent again, keeping its rows.
             operation.update(state="failed", error_code="leanwarp_budget_exceeded")
+        if stop == "cancelled":
+            # Cancelled from another terminal, the first batch keeps its rows.
+            operation.update(state="cancelled")
         return operation
 
+    if stop == "interrupted":
+        waiting_for = LeanWarpCloud.wait
+
+        def interrupted(self: LeanWarpCloud, *args: Any, **kwargs: Any) -> Any:
+            if service.pending_polls:
+                raise KeyboardInterrupt
+            return waiting_for(self, *args, **kwargs)
+
+        monkeypatch.setattr(LeanWarpCloud, "wait", interrupted)
     service.result_for = answered
 
     service._submit = capped
@@ -941,6 +959,24 @@ def test_check_all_sends_the_files_a_time_limit_cut_off_again(project, capsys, m
         assert sent_batches(service) == [names[:64], names[64:], names[17:64]]
         assert code == 4 and report["stopped"].startswith("leanwarp_budget_exceeded")
         assert (report["passed"], report["not_checked"]) == (40, 30)
+    elif stop == "cancelled":
+        # Nothing more is sent: not the next batch, nor the files the cancelled one
+        # never reached, nor the second look of the one that timed out. Its rows count.
+        (cancelled,) = (op["operation_id"] for op in report["operations"])
+        assert sent_batches(service) == [names[:64]]
+        assert code == 4 and (report["passed"], report["timed_out"]) == (16, 1)
+        assert report["stopped"] == (
+            f"batch {cancelled} was cancelled, so this run sent no more. Finished: 16 "
+            "file(s), each with its row in `results`. Left: 54, 1 of them to check again "
+            "alone; run `leanwarp check --all` again to check them"
+        )
+        # The files it never sent are not to be sent again by a reader on its own.
+        unsent = [row for row in report["results"] if row["file"] in names[64:]]
+        assert {(row["failure"]["kind"], row["failure"]["retryable"]) for row in unsent} == {
+            ("not_reported", False)
+        }
+        assert sorted(row["file"] for row in report["results"]) == names
+        return
     else:
         # Its files say so, for `wait` to collect, not to send again; their cut-off stays
         # as an earlier attempt.
@@ -948,6 +984,36 @@ def test_check_all_sends_the_files_a_time_limit_cut_off_again(project, capsys, m
         assert code == 3 and (report["passed"], report["not_checked"]) == (23, 47)
         first, _, running = (op["operation_id"] for op in report["operations"])
         assert report["running"] == running
+        if stop == "interrupted":
+            # Ctrl-C: the report, naming the batch still paid for and how to stop it.
+            assert report["stopped"] == (
+                f"interrupted while it waited for batch {running}, which still runs and is "
+                "paid for until it ends: `leanwarp cancel` stops it, or `leanwarp wait` "
+                "collects it"
+            )
+            monkeypatch.setattr(LeanWarpCloud, "wait", waiting_for)
+            assert run(root, capsys, "cancel")[1]["state"] == "cancelled"
+            assert service.cancelled == [running]
+            # Ctrl-C once a batch is saved to be sent, before LeanWarp answers: whether it
+            # arrived is not known, so `cancel` sends nothing and says how to settle it.
+            with monkeypatch.context() as patch:
+                patch.setattr(LeanWarpCloud, "submit", Mock(side_effect=KeyboardInterrupt))
+                patch.setattr(LeanWarpCloud, "run", Mock(side_effect=KeyboardInterrupt))
+                code, sending = run(root, capsys, "check", "--all")
+            assert code == 4 and sending["stopped"] == session_module._INTERRUPTED_SENDING
+            assert run(root, capsys, "status")[1]["recovery_required"] is True
+            sent = len(service.requests)
+            code, refused = run(root, capsys, "cancel")
+            assert code == 2 and refused["message"] == session_module._UNSETTLED_REQUEST
+            assert service.requests[sent:] == []
+            # `recover` settles it, as the advice says, and `cancel` then stops it.
+            settled = run(root, capsys, "recover")[1]["operation_id"]
+            assert run(root, capsys, "cancel")[1]["state"] == "cancelled"
+            assert service.cancelled == [running, settled]
+            # Before any batch: no traceback either, and what to run.
+            monkeypatch.setattr(ProjectSession, "_sync", Mock(side_effect=KeyboardInterrupt))
+            code, refused = run(root, capsys, "check", "--all")
+            assert (code, refused["error"]) == (2, "interrupted")
         rows = [row for row in report["results"] if row["status"] != "ok"]
         assert [row["file"] for row in rows] == names[17:64]
         assert all(
@@ -1233,6 +1299,49 @@ def test_a_finished_operation_is_noted_only_in_the_folder_that_asked(project, ca
             assert cache.get("finished_operation") is None
         shutil.rmtree(root)
         gone.rename(root)
+
+
+def test_delete_environment_shows_what_goes_and_deletes_only_that_many(project, capsys):
+    root, service = project
+    handle = service.handle
+
+    def environments(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/environments/e"):
+            service.requests.append(request)
+            if request.method == "GET":
+                return httpx.Response(200, json={**service.environment, "affected_workspaces": 2})
+            if request.url.params["expected_workspaces"] != "2":
+                # The service always gives the count; without it, defensively, for 3.
+                error = {"code": "preview_changed", "message": "changed since you looked"}
+                if request.url.params["expected_workspaces"] == "1":
+                    error["affected_workspaces"] = "2"
+                return httpx.Response(409, json={"error": error})
+            deletion = {"deletion_id": "d", "environment_id": "e", "state": "fenced"}
+            return httpx.Response(202, json={**deletion, "workspaces": 2})
+        return handle(request)
+
+    service.handle = environments  # type: ignore[method-assign]
+    # Shown first, nothing deleted: what goes, and how to delete it.
+    code, shown = run(root, capsys, "delete-environment", "e")
+    assert code == 0 and (shown["deleted"], shown["affected_workspaces"]) == (False, 2)
+    assert "`leanwarp delete-environment e --confirm-workspaces 2` deletes" in shown["next"]
+    assert not [r for r in service.requests if r.method == "DELETE"]
+    # Deleted only with the count it showed.
+    # Another number deletes nothing, and says the count now when LeanWarp gives it,
+    # never that something changed.
+    code, refused = run(root, capsys, "delete-environment", "e", "--confirm-workspaces", "1")
+    assert (code, refused["error"], refused["affected_workspaces"]) == (2, "preview_changed", 2)
+    assert refused["message"] == (
+        "the number you gave (1) is not the number of workspaces this would delete now (2), "
+        "so nothing was deleted. `leanwarp delete-environment e` shows what it takes with it"
+    )
+    code, refused = run(root, capsys, "delete-environment", "e", "--confirm-workspaces", "3")
+    assert (code, "affected_workspaces" in refused) == (2, False)
+    assert refused["message"].startswith(
+        "the number you gave (3) is not the number of workspaces this would delete now, so"
+    )
+    code, deleted = run(root, capsys, "delete-environment", "e", "--confirm-workspaces", "2")
+    assert (code, deleted["state"], deleted["workspaces"]) == (0, "fenced", 2)
 
 
 def test_stop_delete_refuses_a_workspace_that_is_not_ephemeral(project, capsys):

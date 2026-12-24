@@ -43,6 +43,7 @@ from .errors import (
     OperationTimeout,
     SessionError,
     UsageError,
+    reworded,
 )
 from .outcome import (
     BATCH_COUNTERS,
@@ -58,9 +59,11 @@ from .outcome import (
 )
 from .resources import published_worker_resources
 from .session import (
+    DRAFT_CHECK_SECONDS,
     MAX_INLINE_WAIT_SECONDS,
     MAX_OPERATION_LIMIT_SECONDS,
     STRICT_CHECK_SECONDS,
+    CheckAllInterrupted,
     ProjectSession,
     block_seconds,
     check_project,
@@ -109,7 +112,9 @@ results:
   it times out again, the proof most likely never ends. Two failure kinds need a
   change instead: incomplete_reading (Lean stopped reading at an #exit or an
   import after the header, so remove it) and resource_limit (its message says what
-  to change). On Lean 4.32 and later, strict
+  to change), except a resource_limit whose imports did not fit the worker's disk:
+  check the file alone when "retryable" is true, otherwise run `leanwarp stop` and
+  check it again on a new worker. On Lean 4.32 and later, strict
   checks can independently check imports your environment built, and later
   edits can reuse checked imports. On earlier versions, or without confirmed
   coverage, a file that otherwise checks and imports from those packages gets
@@ -126,7 +131,7 @@ exit codes:
      `leanwarp wait`, never submit it again
   4  no verdict: the work timed out or could not be completed; retry it when
      "retryable" is true (failure kind incomplete_reading: remove the #exit or
-     the import after the header; resource_limit: change what its message says;
+     the import after the header; resource_limit: do what its message says;
      then check again)
 
 in CI:
@@ -925,7 +930,8 @@ def parser() -> argparse.ArgumentParser:
             help=(
                 "stop the operation on the server after this long, 1 to "
                 f"{MAX_OPERATION_LIMIT_SECONDS} (default: {STRICT_CHECK_SECONDS} for a strict "
-                "check, otherwise the operation's own; see the reference)"
+                f"check, {DRAFT_CHECK_SECONDS} for a draft check, otherwise the operation's own; "
+                "see the reference)"
             ),
         )
 
@@ -958,7 +964,9 @@ def parser() -> argparse.ArgumentParser:
     )
     commands.add_parser("status", help="show the workspace and the latest operation")
     commands.add_parser("sync", help="upload changed files (operations also sync automatically)")
-    commands.add_parser("cancel", help="cancel the latest operation")
+    commands.add_parser(
+        "cancel", help="cancel the latest operation, or this project's base build while it runs"
+    )
     stop = commands.add_parser("stop", help="stop the worker; saved files are kept")
     stop_options = stop.add_mutually_exclusive_group()
     stop_options.add_argument("--generation", type=int, help="retry the close for this generation")
@@ -1036,6 +1044,21 @@ def parser() -> argparse.ArgumentParser:
         )
     commands.add_parser(
         "environments", help="list this account's environments and their build status"
+    )
+    delete_environment = commands.add_parser(
+        "delete-environment",
+        help="show what deleting an environment (its built libraries and base) takes with "
+        "it: every workspace that uses it; with --confirm-workspaces, delete them (cannot be "
+        "undone)",
+    )
+    delete_environment.add_argument(
+        "environment_id", metavar="ID", help="the environment, from `leanwarp environments`"
+    )
+    delete_environment.add_argument(
+        "--confirm-workspaces",
+        type=int,
+        metavar="N",
+        help="delete it and its workspaces, if they are still the N it showed",
     )
     commands.add_parser(
         "versions", help="list the Lean toolchains LeanWarp supports (no key needed)"
@@ -1147,9 +1170,50 @@ def _stopped(root: Path, code: str, scope: object) -> dict[str, Any]:
         return {"money_stop": stop}
 
 
+# What Ctrl-C during `connect` says: like `stop` while a build runs.
+_CONNECT_INTERRUPTED = (
+    "interrupted: the build this connect waited for, if any, keeps running; the same "
+    "`leanwarp connect` rejoins it, and `leanwarp cancel` ends it"
+)
+
+
 def _error(code: str, message: str, **details: object) -> int:
     _emit({"error": code, "message": message, **details})
     return 2
+
+
+def _delete_environment(
+    cloud: LeanWarpCloud, environment_id: str, confirmed: int | None
+) -> dict[str, Any]:
+    """What deleting an environment takes with it, deleting nothing; with ``confirmed``,
+    the deletion, only while that is still the number of its workspaces."""
+    if confirmed is not None:
+        try:
+            return cloud.delete_environment(environment_id, expected_workspaces=confirmed)
+        except LeanWarpCloudError as error:
+            if error.code != "preview_changed":
+                raise
+            # Most often a mistyped number, not a change since the preview.
+            now = error.details.get("affected_workspaces")
+            raise reworded(
+                error,
+                f"the number you gave ({confirmed}) is not the number of workspaces this "
+                f"would delete now{f' ({now})' if now is not None else ''}, so nothing was "
+                f"deleted. `leanwarp delete-environment {environment_id}` shows what it "
+                "takes with it",
+            ) from None
+    environment = cloud.environment(environment_id)
+    count = environment.get("affected_workspaces")
+    return {
+        "deleted": False,
+        "environment_id": environment_id,
+        "state": environment.get("state"),
+        "base": environment.get("base"),
+        "affected_workspaces": count,
+        "next": f"`leanwarp delete-environment {environment_id} --confirm-workspaces {count}` "
+        f"deletes this environment and the {count} workspace(s) that use it, with their "
+        "files and results. This cannot be undone",
+    }
 
 
 def _exit_code(operation: dict[str, Any]) -> int:
@@ -1228,7 +1292,8 @@ def _operation(project: ProjectSession, args: argparse.Namespace) -> dict[str, A
     # The limit it asks for, which a blocking wait outlasts.
     limit = execution_timeout(kind, payload, args.execution_timeout)
     # A strict check, which can outlast what is left to spend.
-    notes = _warn_notes(project) if execution_timeout(kind, payload, None) is not None else None
+    strict = execution_timeout(kind, payload, None) == STRICT_CHECK_SECONDS
+    notes = _warn_notes(project) if strict else None
     try:
         operation = project.submit_and_wait(
             kind,
@@ -1451,6 +1516,9 @@ def main(argv: list[str] | None = None) -> int:
                 # Newest first: the build in progress leads.
                 _emit({**listed, "environments": listed["environments"][::-1]})
                 return 0
+            if args.command == "delete-environment":
+                _emit(_delete_environment(cloud, args.environment_id, args.confirm_workspaces))
+                return 0
             if args.command == "budget":
                 # Reads the journal only: outside a project, and during a build, too.
                 project = ProjectSession(cloud, args.project)
@@ -1472,20 +1540,25 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             project = ProjectSession(cloud, args.project, warn=_warn)
             if args.command == "connect":
-                connected = project.connect(
-                    max_spend_microusd=args.max_spend,
-                    workspace_id=args.workspace,
-                    ephemeral=args.ephemeral,
-                    timeout=args.timeout,
-                    retry=args.retry,
-                    mathlib=args.mathlib,
-                    libraries=args.libraries,
-                    base=args.base,
-                    new_base=args.new_base,
-                    build=args.build,
-                    # A build can take hours: say where it is, to an agent's shell too.
-                    progress=_build_progress(project.root),
-                )
+                try:
+                    connected = project.connect(
+                        max_spend_microusd=args.max_spend,
+                        workspace_id=args.workspace,
+                        ephemeral=args.ephemeral,
+                        timeout=args.timeout,
+                        retry=args.retry,
+                        mathlib=args.mathlib,
+                        libraries=args.libraries,
+                        base=args.base,
+                        new_base=args.new_base,
+                        build=args.build,
+                        # A build can take hours: say where it is, to an agent's shell too.
+                        progress=_build_progress(project.root),
+                    )
+                except KeyboardInterrupt:
+                    # Only the waiting stops: the build runs on LeanWarp.
+                    _error("interrupted", _CONNECT_INTERRUPTED)
+                    return 130
                 _warn_left_out_modules(connected)
                 _warn_not_started(connected)
                 _warn_workspaces_left(cloud, connected)
@@ -1547,6 +1620,15 @@ def main(argv: list[str] | None = None) -> int:
                         cache=not args.no_cache,
                         every_file=args.every_file,
                         progress=_check_progress,
+                    )
+                except CheckAllInterrupted as interrupted:
+                    report = interrupted.report
+                except KeyboardInterrupt:
+                    # Not while a batch was sent or waited for: its report says that.
+                    return _error(
+                        "interrupted",
+                        "interrupted before this run had a report: `leanwarp status` says "
+                        "whether a batch still runs, and `leanwarp cancel` stops it",
                     )
                 finally:
                     notes()

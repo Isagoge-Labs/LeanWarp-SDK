@@ -99,6 +99,8 @@ class Service:
             "dependencies": [],
         }
         self.environment_requests: list[dict[str, Any]] = []
+        # The account's other environments, as its listing names them.
+        self.other_environments: list[dict[str, Any]] = []
         # The base of each environment a submission answered with, by its ID, and the
         # configuration it was submitted with.
         self.environment_bases: dict[str, dict[str, Any]] = {}
@@ -256,6 +258,24 @@ class Service:
             return httpx.Response(200, json={**self.environment, **view})
         if path.endswith("/base"):
             return httpx.Response(200, content=self.blobs[str(self.base_sha256)])
+        if "/environments/" in path and path.endswith("/cancel"):
+            # Only the attempt that still builds is cancelled, as the service does.
+            if self.environment["state"] != "building" or (
+                json.loads(request.content)["attempt_id"] != self.environment["attempt_id"]
+            ):
+                return httpx.Response(409, json={"error": {"code": "attempt_finished"}})
+            # While it retires, cancelling changes nothing it shows.
+            if self.environment.get("phase") != "retiring":
+                self.environment = {**self.environment, "state": "cancelled", "phase": "cancelled"}
+            return httpx.Response(200, json=self.environment)
+        if "/environments/" in path and path.endswith("/retry"):
+            # A finished attempt is built again: here, at once.
+            self.environment = {**self.environment, "state": "ready", "phase": None}
+            return httpx.Response(202, json=self.environment)
+        if path.endswith("/environments") and request.method == "GET":
+            return httpx.Response(
+                200, json={"environments": [self.environment, *self.other_environments]}
+            )
         if "/environments/" in path and request.method == "GET":
             served = path.rsplit("/", 1)[-1]
             if (known := self.environment_bases.get(served)) is not None:

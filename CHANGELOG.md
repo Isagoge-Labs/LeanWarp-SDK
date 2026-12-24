@@ -3,6 +3,57 @@
 What changed in the `leanwarp` command, its MCP server and the Python library, by release.
 Update an installed SDK with `leanwarp update`.
 
+## 0.2.22
+
+**Paid work can be stopped from the tool.**
+
+- `cancel` (MCP `cancel`) cancels this project's base build while it runs, also from a
+  second terminal while `connect` waits for it, and answers `status: cancel_requested`:
+  the build may show `building` until its cleanup is done. `connect` then fails with
+  `build_cancelled`, says the build was cancelled, and does not build it again, even with
+  `--retry`. A build that had already failed and is still cleaning up is not cancelled:
+  `status` is `already_failed`. It cancels only the build this folder's `connect`
+  started, and only while that build still runs. When it cannot tell which build is
+  meant, it cancels nothing and names the account's running builds.
+- Ctrl-C during `connect` says the build keeps running, that the same `connect` rejoins
+  it and that `cancel` ends it, and exits `130`. Before, it printed a traceback.
+- `stop` (MCP `stop`) while this project's base build still runs and no workspace exists
+  yet, as after a `connect` that timed out or was interrupted, answers `no_worker` and
+  says the build keeps running and `cancel` ends it for every folder of this account that
+  waits on it. Before, it said the project was not connected.
+- `check --all` stops at a cancelled batch: nothing more is sent, not the next batch, not
+  the files it cut off, not a second look. Its finished rows count, and `stopped` says
+  what was left.
+- Ctrl-C during `check --all` prints the report with the finished rows, names the batch
+  that still runs and how to cancel it, and exits non-zero. Before, it printed a
+  traceback. Interrupted while a batch was being sent, it says to run `recover` first,
+  and `cancel` sends nothing until then. In Python, `check_all` raises
+  `CheckAllInterrupted`, a `KeyboardInterrupt` that carries the same `report`.
+
+Also new:
+
+- `delete-environment ID` shows what deleting an environment (its built libraries and
+  base) takes with it: every workspace that uses it. Nothing is deleted until you run it
+  again with `--confirm-workspaces N`, N being the count it showed. Another N fails with
+  `preview_changed`, which gives the count now as `affected_workspaces`.
+- A draft `check` with no `--execution-timeout` (`timeout_seconds`) asks for 600 seconds,
+  not the service's 120, so a first draft on a new worker can build the file's imports.
+  A draft request saved by 0.2.21 and sent again is still the same request.
+- `declarations --name` (`names`) with a name the file does not declare fails (exit `1`,
+  `success: false`) and lists it in `not_found`. The names it found are still listed.
+- The MCP `resources` tool and the guide say what the worker's numbers mean: CPU is in
+  physical cores, two vCPUs each (`"2"` is 4 vCPUs), and `memory_request_mib` is the
+  starting size, which a usage-based worker's project libraries raise. Nothing about the
+  worker or its price changed.
+- LeanWarp requires 0.2.21: older SDKs are refused new work with
+  `sdk_upgrade_required`; run `leanwarp update`.
+
+In the service, with any SDK:
+
+- A single file's operation that completed without a verdict now has its own
+  `retryable`, the same as its result's `failure.retryable`.
+- A sync over a large base no longer fails with `persistence_request_unavailable`.
+
 ## 0.2.21
 
 **While you edit a proof, LeanWarp now answers from the declaration you are working on,

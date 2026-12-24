@@ -58,8 +58,8 @@ a key or costs anything.
 Give each agent its own folder, such as a Git worktree: agents in one folder
 share one workspace, and each one's edits reach the other's checks. An MCP server
 works only in the folder it was started for, so subagents that share one session's
-MCP server should run the `leanwarp` command in their own folders instead. While LeanWarp is connected, the agent should check with
-LeanWarp rather than run Lean locally (`lean`, `lake build`).
+MCP server should run the `leanwarp` command in their own folders instead. The agent
+should use LeanWarp for all Lean work and never run Lean locally (`lean`, `lake build`).
 
 The skill also asks the agent to report real problems with LeanWarp itself
 through `leanwarp feedback`, and to tell you when it does. A report names the
@@ -93,7 +93,7 @@ The command line is built for agents:
   completed; retry it when `failure.retryable` is true instead of changing the
   proof; two failure kinds need a change instead: for
   `incomplete_reading` remove the `#exit` or the `import` after the header, and for
-  `resource_limit` change what `failure.message` says).
+  `resource_limit` do what `failure.message` says).
   For `connect`, `3` means only its wait ended: run `connect` again with the
   same inputs, which rejoins any build under way.
 

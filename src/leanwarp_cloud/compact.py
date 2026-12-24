@@ -44,6 +44,8 @@ VERDICT_FIELDS = (
     "lean_options_note",
     # How a check that used all its time can have longer, or what a partial one is.
     "hint",
+    # The names a declarations listing was asked for that the file does not declare.
+    "not_found",
 )
 # Successively tighter (characters per text, entries per list) until it fits.
 _LIMITS = ((2000, 20), (600, 8), (200, 3))

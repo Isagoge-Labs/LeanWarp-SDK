@@ -158,11 +158,21 @@ class EnvironmentBuildError(LeanWarpError):
         error = environment.get("error")
         error = error if isinstance(error, dict) else {}
         detail = ", ".join(f"{key} {error[key]}" for key in ("package", "file") if error.get(key))
+        # The build's own code, such as `build_interrupted`, for callers to branch on; a
+        # cancelled build has none of its own.
+        code = error.get("code")
+        if not isinstance(code, str):
+            code = "build_cancelled" if environment.get("state") == "cancelled" else None
         # The service explains each failure and what to do about it, as the dashboard shows.
         message = error.get("message")
         explanation = f". {message}" if isinstance(message, str) and message else ""
         if environment.get("phase") == "retiring":
             explanation += " Cleanup is in progress; `leanwarp connect --retry` waits for it."
+        elif not explanation and environment.get("state") == "cancelled":
+            explanation = (
+                ": its build was cancelled, so nothing was connected; `leanwarp connect "
+                "--retry` builds it again"
+            )
         elif not explanation:
             explanation = "; fix the cause, then run `leanwarp connect --retry`"
         super().__init__(
@@ -170,8 +180,7 @@ class EnvironmentBuildError(LeanWarpError):
             + (f": {error['code']}" if error.get("code") else "")
             + (f" ({detail})" if detail else "")
             + explanation,
-            # The build's own code, such as `build_interrupted`, for callers to branch on.
-            code=error["code"] if isinstance(error.get("code"), str) else None,
+            code=code,
             retryable=error.get("action") == "retry" and error.get("code") not in _MONEY_STOPS,
         )
         self.environment = environment

@@ -592,6 +592,117 @@ def test_lake_inputs_refuse_what_lake_would_not_build_from(tmp_path, monkeypatch
     )
 
 
+def test_cancel_ends_only_this_project_s_build_and_stop_leaves_it_running(
+    tmp_path, monkeypatch, capsys
+):
+    from leanwarp_cloud import cli
+
+    project = lake_project(tmp_path)
+    monkeypatch.setattr(session_module, "_LOCK_WAIT_SECONDS", 0)
+    with api() as (service, cloud):
+        monkeypatch.setattr(cli, "load_client", lambda **_: nullcontext(cloud))
+        other = {**service.environment, "environment_id": "other", "state": "building"}
+        service.other_environments = [other]
+        service.environment = {**service.environment, "state": "building", "phase": "compiling"}
+        cancelled: list[dict[str, Any]] = []
+
+        def poll(_seconds):
+            # From a second terminal, while connect holds the project and waits.
+            if not cancelled:
+                cancelled.append(ProjectSession(cloud, project).cancel())
+
+        monkeypatch.setattr(time, "sleep", poll)
+        # Even `--retry` stops there: a build it saw run was cancelled, not failed.
+        assert cli.main(["--project", str(project), "connect", "--retry"]) == 2
+        refused = json.loads(capsys.readouterr().out)
+        assert not any(r.url.path.endswith("/retry") for r in service.requests)
+        # This project's build, by the attempt connect waits on; never the other one.
+        (asked,) = [r for r in service.requests if r.url.path.endswith("/cancel")]
+        assert asked.url.path.endswith("/environments/e/cancel")
+        assert json.loads(asked.content) == {"attempt_id": "a"}
+        # Accepted, said plainly, whatever state the build shows while it ends.
+        assert cancelled[0]["status"] == "cancel_requested"
+        assert "accepted the cancel" in cancelled[0]["message"]
+        assert cancelled[0]["environment"]["state"] == "cancelled"
+        # Connect says so plainly, with a code of its own.
+        assert refused["error"] == "build_cancelled"
+        assert refused["message"] == (
+            "the environment is cancelled: its build was cancelled, so nothing was connected; "
+            "`leanwarp connect --retry` builds it again"
+        )
+        # Ended, the build is noted no more: another project's build is named, and nothing
+        # is cancelled, as which is meant is not certain. A finished one is never cancelled.
+        for noted in (None, {"environment_id": "e", "attempt_id": "a"}):
+            if noted is not None:
+                (project / ".leanwarp" / "build.json").write_text(json.dumps(noted))
+            assert cli.main(["--project", str(project), "cancel"]) == 2
+            shown = json.loads(capsys.readouterr().out)
+            assert "builds that run for this account: other (no base, started" in (shown["message"])
+        assert len([r for r in service.requests if r.url.path.endswith("/cancel")]) == 1
+        # With none running, the refusal is the one it always was.
+        service.other_environments = []
+        with pytest.raises(SessionError, match=r"^this project has not submitted an operation$"):
+            ProjectSession(cloud, project).cancel()
+        # Stop, with the noted build ended, finds a folder that is not connected; while
+        # that build runs, there is no worker yet, and the build, shared, keeps running.
+        assert json.loads((project / ".leanwarp" / "build.json").read_text()) == noted
+        assert cli.main(["--project", str(project), "stop"]) == 2
+        assert "this project is not connected" in json.loads(capsys.readouterr().out)["message"]
+        service.environment = {**service.environment, "state": "building"}
+        sent = len(service.requests)
+        assert cli.main(["--project", str(project), "stop"]) == 0
+        assert json.loads(capsys.readouterr().out) == {
+            "status": "no_worker",
+            "note": "LeanWarp is still building this project's environment, so there is no "
+            "worker to stop. The build keeps running, and the same `leanwarp connect` rejoins "
+            "it; `leanwarp cancel` ends it for every folder of this account that waits on it",
+        }
+        # Only the build was read.
+        assert [r.url.path for r in service.requests[sent:]] == ["/v1/leanwarp/environments/e"]
+
+        # Ctrl-C while connect waits stops only the waiting: no traceback, and how to
+        # rejoin the build or end it.
+        def interrupt(_seconds):
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(time, "sleep", interrupt)
+        assert cli.main(["--project", str(project), "connect"]) == 130
+        assert json.loads(capsys.readouterr().out) == {
+            "error": "interrupted",
+            "message": "interrupted: the build this connect waited for, if any, keeps running; "
+            "the same `leanwarp connect` rejoins it, and `leanwarp cancel` ends it",
+        }
+        assert len([r for r in service.requests if r.url.path.endswith("/cancel")]) == 1
+        # The build stays noted, so `leanwarp cancel` finds it.
+        assert json.loads((project / ".leanwarp" / "build.json").read_text()) == noted
+        # Cancelled while it cleans up, as the tester saw it: accepted, though it shows
+        # `building`. One that already failed and cleans up is not cancelled: it says so.
+        retiring = {**service.environment, "state": "building", "phase": "retiring"}
+        for error, status in ((None, "cancel_requested"), ({"code": "x"}, "already_failed")):
+            service.environment = {**retiring, "error": error}
+            assert cli.main(["--project", str(project), "cancel"]) == 0
+            shown = json.loads(capsys.readouterr().out)
+            assert (shown["status"], shown["environment"]["error"]) == (status, error)
+            if error is not None:
+                assert shown["message"].startswith(
+                    "nothing was cancelled: the build had already failed with `x`, and is "
+                    "finishing its cleanup"
+                )
+        service.environment = {k: v for k, v in retiring.items() if k != "error"}
+        # A build already cancelled when it starts is what `--retry` builds again, also
+        # while its cleanup still runs, as the service shows it: building, then cancelled.
+        service.environment = {**service.environment, "state": "building", "phase": "retiring"}
+
+        def cleaned_up(_seconds):
+            service.environment = {**service.environment, "state": "cancelled", "phase": None}
+
+        monkeypatch.setattr(time, "sleep", cleaned_up)
+        assert cli.main(["--project", str(project), "connect", "--retry"]) == 0
+        assert [r.url.path for r in service.requests if r.url.path.endswith("/retry")] == [
+            "/v1/leanwarp/environments/e/retry"
+        ]
+
+
 def test_cli_reports_a_long_build_on_stderr_without_a_terminal(tmp_path, monkeypatch, capsys):
     from leanwarp_cloud import cli
 

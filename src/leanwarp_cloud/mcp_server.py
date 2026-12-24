@@ -403,7 +403,10 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
     @server.tool(annotations=read)
     @safe_tool
     def resources() -> dict[str, Any]:
-        """Show the published worker's resources and pricing. Does not start compute."""
+        """Show the published worker's resources and pricing. Does not start compute.
+        CPU is in physical cores, two vCPUs each; `memory_request_mib` is the starting
+        size: a usage-based worker's memory is sized to its project's libraries, never
+        below it."""
         return published_worker_resources(client().resources())
 
     @server.tool(annotations=write)
@@ -444,8 +447,8 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
         lists the files the next sync uploads over it.
 
         In the result, budget says what new work can spend, spending_note warns when that
-        is less than the worker's next hold, and capacity_note, for the user, says that the
-        project's large libraries leave less room for several checks at once.
+        is less than the worker's next hold, and capacity_note, for the user, says that
+        checks run at the same time may take longer than usual or be retried.
         """
         import anyio
 
@@ -815,8 +818,8 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
         each direct dependency, its roles (type: the statement uses it; value: the proof does) and
         its provider_module, the module that declares it (null for one of this file).
         axiom_audits: every axiom behind each name, imports included; unavailable says
-        nothing about them. None of this is a verdict: check and verify_target are. May use
-        credit.
+        nothing about them. A name the file does not declare fails the listing; not_found lists it.
+        None of this is a verdict: check and verify_target are. May use credit.
         """
         payload: dict[str, Any] = {"file": file}
         if names is not None:
@@ -1140,10 +1143,10 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
         """Resend the saved create, sync or submit request after a lost response.
 
         Any other tool that writes resends it first, so this is needed only to see
-        the outcome on its own. An operation_id means the submission was recovered:
-        wait instead of resubmitting, or for an analysis call analyze again. A
-        workspace and revision only confirm create or sync: then run the intended
-        operation.
+        the outcome on its own, or before cancel, which never resends a submission.
+        An operation_id means the submission was recovered: wait instead of
+        resubmitting, or for an analysis call analyze again. A workspace and
+        revision only confirm create or sync: then run the intended operation.
         """
         result = session().recover()
         return shown(result, detail) if "operation_id" in result else _summarized(result)
@@ -1151,8 +1154,11 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
     @server.tool(annotations=write)
     @safe_tool
     def cancel(operation_id: str | None = None, detail: Detail = "compact") -> dict[str, Any]:
-        """Cancel an operation, the latest or operation_id; wait until it finishes."""
-        return shown(session().cancel(operation_id=operation_id), detail)
+        """Cancel an operation, the latest or operation_id; wait until it finishes. Without
+        operation_id, a base build of this project that still runs is cancelled instead,
+        also while connect waits for it."""
+        result = session().cancel(operation_id=operation_id)
+        return shown(result, detail) if "operation_id" in result else result
 
     @server.tool(annotations=write)
     @safe_tool

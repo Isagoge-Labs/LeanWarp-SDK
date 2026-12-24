@@ -33,7 +33,7 @@ Authorization: Bearer lw_live_…
    `"new_workspace": true`: a build is then refused with `workspace_limit_exceeded`
    before anything is uploaded or built while the account holds as many workspaces as
    it may. Every build is likewise refused first with `environment_limit_exceeded`
-   (100 environments per account) or `build_limit` (4 building at once).
+   (100 environments per account) or `build_limit` (too many building at once).
    Plain Lean files send `lean_toolchain`, with optional `"mathlib": false` for core Lean alone. A `409 upload_required` asks for the
    named files first: `POST /environment-uploads` with `{"blobs": {sha256:
    size}}` lists the ones missing, and `PUT
@@ -163,7 +163,7 @@ uploaded, so a check that needs one fails with a message saying so.
 | `GET` | `/account` | read | Balance, reserved and available credit, and credit returned after LeanWarp's own failures, in microdollars. |
 | `POST` | `/workspaces` | write | Create a workspace. |
 | `GET` | `/workspaces` | read | List the workspaces your key can see. |
-| `GET` | `/workspaces/{workspace_id}` | read | A workspace's state and current revision, and its `check_identity`: an opaque name for what a strict check there depends on besides the project's files, `null` while it cannot run. Over a project base, `source_dirs` names the directories below the project that its libraries name modules from (Lake's `srcDir`), other than its own folder (`null` when there are none): an operation may also name a file below one by a Lean module path from there, such as `vendor/arm-64/Arm/Decode.lean` for module `Arm.Decode`. A finished operation's `check_identity` is the one its worker named; a client may reuse a strict result only while the two are the same. With `?check_inputs=true`, an account-wide key can also get `check_inputs` for a runnable project base. It contains the build report (`project`), `base_sha256`, the `files` changes as below at this revision and optional `source_reads`. This maps each reader's source path to the other source paths it probed, including absent files. A missing map with a positive reader count means the dependencies are unknown. With `?capacity_note=true`, `capacity_note` is a sentence for the user when the project's libraries leave its worker less room than usual for several checks at once, so that some may take longer or be retried; it is `null` otherwise, and until a worker has measured the libraries. `change_limits` is what the workspace may hold over its base, in the measures of `changes_too_large`: `paths`, deleted ones included, and `bytes` as stored. |
+| `GET` | `/workspaces/{workspace_id}` | read | A workspace's state and current revision, and its `check_identity`: an opaque name for what a strict check there depends on besides the project's files, `null` while it cannot run. Over a project base, `source_dirs` names the directories below the project that its libraries name modules from (Lake's `srcDir`), other than its own folder (`null` when there are none): an operation may also name a file below one by a Lean module path from there, such as `vendor/arm-64/Arm/Decode.lean` for module `Arm.Decode`. A finished operation's `check_identity` is the one its worker named; a client may reuse a strict result only while the two are the same. With `?check_inputs=true`, an account-wide key can also get `check_inputs` for a runnable project base. It contains the build report (`project`), `base_sha256`, the `files` changes as below at this revision and optional `source_reads`. This maps each reader's source path to the other source paths it probed, including absent files. A missing map with a positive reader count means the dependencies are unknown. With `?capacity_note=true`, `capacity_note` is a sentence for the user when the project's libraries are so large that checks that run at the same time may take longer than usual, and some may be retried; it is `null` otherwise, and until a worker has measured the libraries. `change_limits` is what the workspace may hold over its base, in the measures of `changes_too_large`: `paths`, deleted ones included, and `bytes` as stored. |
 | `GET` | `/workspaces/{workspace_id}/files` | read | The current revision and each file's SHA-256, without contents. Over a base, only the differences, `null` for a deleted file, and `base_sha256`. |
 | `PUT` | `/workspaces/{workspace_id}/files` | write | Upload, delete or restore files. Returns the new revision. |
 | `POST` | `/workspaces/{workspace_id}/operations` | execute | Submit an operation. See [Operations](#operations). |
@@ -566,7 +566,7 @@ start), or null. Amounts are microdollar strings, limits integers. The
 (`minute_microusd`, or the starting price `minimum_minute_microusd` for
 usage-based billing), plus `default_resource_profile` and `idle_seconds`.
 CPU is counted in physical cores (`cpu_request_cores`, `customer_cpu_cores`): one core is
-two vCPUs.
+two vCPUs, so `"2"` is 2 physical cores (4 vCPUs).
 CLI and MCP `resources` show the default worker as `worker`: its starting
 allocation, starting minute price (`starting_minute_microusd`), billing mode
 (`usage_based`) and startup hold (`hold_microusd`), plus its idle timeout
@@ -574,8 +574,10 @@ allocation, starting minute price (`starting_minute_microusd`), billing mode
 microdollars. For larger workers or custom capacity, email contact@isagoge.in.
 
 When `usage_based` is true, the service sizes the worker's reserved memory to
-your project's libraries, starting from `memory_request_mib`, and CPU and RAM
-charges rise independently above their reserved baselines. The
+your project's libraries, never below `memory_request_mib`: that is the smallest
+reservation, the starting size the starting price is quoted at, not the memory
+every worker gets. CPU and RAM charges rise independently above their reserved
+baselines. The
 starting rate is the smallest reservation's; your project's reservation remains a
 paid minimum while the worker runs, including idle time. When
 `usage_based` is false, the starting minute quote is the fixed rate for the time
@@ -689,12 +691,12 @@ do next. It may change. Common codes:
 | `inputs_required` | 409 | Submit again with `inputs` for the listed paths outside the project. |
 | `private_host_unsupported` | 422 | A Git dependency is pinned by SSH on a host other than GitHub; private repositories are reached only on GitHub. Use a public HTTPS URL, or move it to GitHub. |
 | `grant_required` | 409 | A private GitHub dependency needs access, connected or reconnected in the dashboard. |
-| `preview_changed` | 409 | The deletion would now affect a different number of workspaces; `affected_workspaces` is the current one. |
+| `preview_changed` | 409 | The deletion would affect a different number of workspaces than the request names; `affected_workspaces` is the number now. |
 | `project_data_erasing` | 409 | Your project data is being erased; nothing new can be added until that completes. |
 | `source_storage_limit_exceeded` | 422 | Stored source reached the account's limit (64 MiB by default). It frees only when you delete files or workspaces, so it has no `Retry-After`. |
 | `workspace_limit_exceeded` | 422 | The account holds its limit of workspaces (100 by default). Delete one first. |
 | `environment_limit_exceeded` | 422 | The account holds 100 environments, the most it may. Delete one first, which deletes its workspaces too. |
-| `build_limit` | 409 | The account is building 4 environments, the most at once. Wait for one or cancel it. |
+| `build_limit` | 409 | The account is already building as many environments as it may at once. Wait for one or cancel it; to build more at once, email contact@isagoge.in. |
 | `request_too_large` | 413 | The body is over 8 MiB (64 KiB for a cancel, stop or delete). Send less in one request. |
 | `request_body_timeout` | 408 | The request's body arrived too slowly, and nothing in it was used. Send it again on a faster connection, or send less at once. |
 | `revision_conflict` | 409 | `expected_revision` is out of date. |
@@ -779,7 +781,8 @@ not a verdict, whatever the axioms: a strict `check` or `verify_target` gives th
 An accepted operation runs after the request returns. When it ends in state
 `failed`, it carries an `error_code`, an `error_message` and `retryable`: true
 when LeanWarp, not the work, stopped it, so the same request may succeed if
-submitted again (null for an operation that did not fail). For example:
+submitted again. An operation on one file that completed without a verdict has the
+`retryable` of its result's `failure`; any other is null. For example:
 
 - `leanwarp_insufficient_credit` means there wasn't enough credit to start or
   renew a worker.
@@ -835,10 +838,13 @@ about the proof: retry it when `retryable` is true; do not change the proof
 because of it. The exceptions are `incomplete_reading`: Lean stopped reading the
 source before its end (for example at `#exit`, or an `import` after the header),
 so the rest was never checked; and `resource_limit`, whose `failure.message` says
-what to change. Neither is retryable: make that change. Nor is
-`certification_incomplete`: Lean elaborated the file, but strict certification
-could not verify all its evidence, and a retry gives the same answer; report the
-operation ID.
+what to change. Neither is retryable: make that change. The exception is a
+`resource_limit` whose imports did not fit the worker's disk, which the proof does
+not cause: when `retryable` is true, check the file again on its own; otherwise stop
+the workspace and check it again on a new worker. Nor is `certification_incomplete`
+retryable: Lean elaborated the file, but strict certification could not verify all
+its evidence, and a retry gives the same answer; send the operation ID with
+`leanwarp feedback` or to contact@isagoge.in.
 Lean's own limits are verdicts, since the same source always gives the same
 answer: exceeding `maxHeartbeats` or `maxRecDepth` is `error` for a proof and
 `rejected` with `target_elaboration` for a target. Only wall-clock time, memory,

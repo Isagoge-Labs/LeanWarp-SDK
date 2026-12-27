@@ -333,29 +333,15 @@ def _warn_not_started(connected: Mapping[str, Any]) -> None:
         sys.stderr.flush()
 
 
-def _warn_workspaces_left(cloud: LeanWarpCloud, connected: Mapping[str, Any]) -> None:
-    """One line on stderr when the account can hold fewer than five more workspaces;
-    nothing when its usage cannot be read."""
-    workspace = connected.get("workspace_id")
-    if not isinstance(workspace, str):
+def _warn_workspaces_left(connected: Mapping[str, Any]) -> None:
+    """One line on stderr when the account can hold fewer than five more workspaces, as
+    connect's `workspaces_note` says."""
+    note = connected.get("workspaces_note")
+    if not isinstance(note, str):
         return
-    try:
-        usage = cloud.workspace_usage(workspace).get("account_workspaces")
-    except (LeanWarpCloudError, LeanWarpTransportError):
-        return
-    if not isinstance(usage, Mapping):
-        return
-    used, limit = usage.get("used"), usage.get("limit")
-    if type(used) is not int or type(limit) is not int or not 0 <= limit - used < 5:
-        return
-    line = (
-        f"leanwarp: this account can hold {limit - used} more workspace(s); "
-        "`leanwarp workspaces` lists them and `leanwarp delete --confirm ID` deletes one "
-        "no longer needed\n"
-    )
     # A note for whoever watches: a stream that cannot take it changes nothing.
     with contextlib.suppress(OSError, ValueError):
-        sys.stderr.write(line)
+        sys.stderr.write(f"leanwarp: {note}\n")
         sys.stderr.flush()
 
 
@@ -1259,7 +1245,8 @@ def _codes(source: str) -> list[dict[str, Any]]:
     if len(raw) > _MAX_JSONL_BYTES:
         raise UsageError(f"{source} is larger than 2 MiB")
     codes: list[dict[str, Any]] = []
-    for number, line in enumerate(raw.decode("utf-8").splitlines(), start=1):
+    # Only LF ends a line: a JSON string may hold U+2028 or U+0085 unescaped.
+    for number, line in enumerate(raw.decode("utf-8").split("\n"), start=1):
         if not line.strip():
             continue
         try:
@@ -1561,7 +1548,7 @@ def main(argv: list[str] | None = None) -> int:
                     return 130
                 _warn_left_out_modules(connected)
                 _warn_not_started(connected)
-                _warn_workspaces_left(cloud, connected)
+                _warn_workspaces_left(connected)
                 _emit(connected)
                 return 0
             if args.command == "workspaces":
@@ -1699,6 +1686,9 @@ def main(argv: list[str] | None = None) -> int:
             **_stopped(args.project, error.code, error.details.get("scope")),
         )
     except LeanWarpTransportError as error:
+        if not error.retryable:
+            # A proxy's refusal: it says what to fix.
+            return _error(error.code, str(error), retryable=False)
         return _error(
             error.code,
             "could not reach LeanWarp; check your connection and run the command again",

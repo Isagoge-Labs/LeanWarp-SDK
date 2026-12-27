@@ -106,9 +106,15 @@ class LeanWarpTransportError(LeanWarpError):
     default_code = "transport_error"
 
     def __init__(
-        self, message: str, *, timed_out: bool = False, idempotency_key: str | None = None
+        self,
+        message: str,
+        *,
+        timed_out: bool = False,
+        idempotency_key: str | None = None,
+        code: str | None = None,
+        retryable: bool = True,
     ) -> None:
-        super().__init__(message, retryable=True, idempotency_key=idempotency_key)
+        super().__init__(message, code=code, retryable=retryable, idempotency_key=idempotency_key)
         self.timed_out = timed_out
 
 

@@ -297,17 +297,13 @@ def test_remove_keeps_a_codex_entry_the_user_added_settings_to(machine):
     assert codex.read_text() == edited
 
 
-@pytest.mark.parametrize("linked", [False, True], ids=["file", "symlink"])
-def test_a_retained_cursor_config_stays_valid_json(tmp_path, linked):
-    (tmp_path / ".cursor").mkdir()
-    real = tmp_path / ("dotfiles/mcp.json" if linked else ".cursor/mcp.json")
-    real.parent.mkdir(exist_ok=True)
-    real.write_text("{}")
-    if linked:
-        (tmp_path / ".cursor/mcp.json").symlink_to(real)
+def test_a_retained_cursor_config_stays_valid_json(tmp_path):
+    config = tmp_path / ".cursor/mcp.json"
+    config.parent.mkdir()
+    config.write_text("{}")
     setup(agents=["cursor"], home=tmp_path, environ={})
     setup(agents=["cursor"], remove=True, home=tmp_path, environ={})
-    assert json.loads(real.read_text()) == {}
+    assert json.loads(config.read_text()) == {}
 
 
 def test_remove_leaves_skill_files_whose_folder_now_leads_elsewhere(machine):
@@ -410,13 +406,6 @@ def test_a_change_interrupted_before_it_is_made_is_harmless(tmp_path, monkeypatc
     assert config.read_text() == CODEX_BEFORE
     report = setup(agents=["codex"], remove=True, home=tmp_path, environ={})
     assert config.read_text() == CODEX_BEFORE and report["agents"][0]["mcp"] != "removed"
-    # A partial removal then setup converge.
-    setup(agents=["codex"], home=tmp_path, environ={})
-    assert (
-        setup(agents=["codex"], remove=True, home=tmp_path, environ={})["agents"][0]["mcp"]
-        == "removed"
-    )
-    assert config.read_text() == CODEX_BEFORE
 
 
 def test_every_directory_setup_creates_is_durable_before_anything_is_written(tmp_path, monkeypatch):

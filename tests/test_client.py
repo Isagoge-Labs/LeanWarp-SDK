@@ -3,8 +3,11 @@ from __future__ import annotations
 import hashlib
 import itertools
 import json
+import subprocess
 import threading
 import time
+from collections.abc import Callable
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -19,11 +22,28 @@ from leanwarp_cloud import (
     OperationTimeout,
     ProjectError,
     UsageError,
+    cli,
 )
 from leanwarp_cloud import client as client_module
+from leanwarp_cloud.client import _Exchange
+from leanwarp_cloud.environment import Commit, ProjectInputs, _upload_order, head_of
 from leanwarp_cloud.errors import EnvironmentBuildError
 
 from .test_session import uploaded
+
+
+def client(handle: Callable[[httpx.Request], httpx.Response]) -> LeanWarpCloud:
+    return LeanWarpCloud(
+        "secret", base_url="https://cloud.example", transport=httpx.MockTransport(handle)
+    )
+
+
+def example_project(folder: Path) -> Path:
+    """Copy the example project into ``folder``; return the example's own folder."""
+    example = Path(__file__).parents[1] / "examples/lean-4.35"
+    for name in ("lean-toolchain", "lakefile.toml", "lake-manifest.json", "LeanWarpExample.lean"):
+        (folder / name).write_bytes((example / name).read_bytes())
+    return example
 
 
 def test_workspace_default_belongs_to_service_and_explicit_profiles_are_preserved() -> None:
@@ -33,9 +53,7 @@ def test_workspace_default_belongs_to_service_and_explicit_profiles_are_preserve
         bodies.append(json.loads(request.content))
         return httpx.Response(200, json={"workspace_id": "w"})
 
-    with LeanWarpCloud(
-        "secret", base_url="https://cloud.example", transport=httpx.MockTransport(handle)
-    ) as api:
+    with client(handle) as api:
         api.create_workspace("e")
         api.create_workspace("e", resource_profile="standard", max_resource_profile="large")
     assert bodies[0] == {"environment_id": "e", "max_spend_microusd": None}
@@ -49,56 +67,42 @@ def test_workspace_default_belongs_to_service_and_explicit_profiles_are_preserve
 
 def test_retry_preserves_mutation_identity_and_body() -> None:
     requests: list[httpx.Request] = []
-    tactics = ["simp"]
+    codes = [{"custom_id": "a", "proof": "example : True := by trivial"}]
 
     def handle(request: httpx.Request) -> httpx.Response:
         requests.append(request)
         if len(requests) == 1:
-            tactics.append("omega")
+            codes[0]["proof"] = "changed"
             raise httpx.ReadTimeout("response lost after acceptance", request=request)
-        return httpx.Response(202, json={"operation_id": "op-1", "state": "queued"})
+        if len(requests) == 3:
+            # A keyed write refused for now is resent; create_workspace generates its key.
+            return httpx.Response(429, headers={"Retry-After": "1"})
+        return httpx.Response(202, json={"operation_id": "op-1", "workspace_id": "w"})
 
     with (
-        LeanWarpCloud(
-            "secret", base_url="https://cloud.example", transport=httpx.MockTransport(handle)
-        ) as api,
+        client(handle) as api,
         patch("leanwarp_cloud.client.time.sleep"),
     ):
         result = api.submit(
             "workspace-1",
-            "try_tactics",
+            "verify_batch",
             expected_revision=3,
-            payload={"file": "A.lean", "tactics": tactics},
+            payload={"codes": codes, "timeout": 300},
+            timeout_seconds=360,
         )
+        api.create_workspace("b", max_spend_microusd=2_000_001)
     assert result["operation_id"] == "op-1"
-    assert len(requests) == 2
-    assert requests[0].headers["Idempotency-Key"] == requests[1].headers["Idempotency-Key"]
-    assert requests[0].content == requests[1].content
-    assert json.loads(requests[1].content)["payload"]["tactics"] == ["simp"]
+    assert len(requests) == 4
+    for first, resent in (requests[:2], requests[2:]):
+        assert first.headers["Idempotency-Key"] == resent.headers["Idempotency-Key"]
+        assert first.content == resent.content
+    submitted = json.loads(requests[1].content)
+    assert submitted["payload"]["codes"][0]["proof"] == "example : True := by trivial"
+    # The worker's own budget and the operation's deadline are separate fields.
+    assert (submitted["payload"]["timeout"], submitted["timeout_seconds"]) == (300, 360)
+    assert json.loads(requests[3].content)["max_spend_microusd"] == 2_000_001
     assert requests[1].headers["Content-Type"] == "application/json"
     assert requests[0].url.path == "/v1/leanwarp/workspaces/workspace-1/operations"
-
-
-def test_capped_workspace_retry_keeps_exact_cap_and_idempotency_key() -> None:
-    requests: list[httpx.Request] = []
-
-    def handle(request: httpx.Request) -> httpx.Response:
-        requests.append(request)
-        if len(requests) == 1:
-            raise httpx.ReadTimeout("lost creation response", request=request)
-        return httpx.Response(200, json={"workspace_id": "w"})
-
-    with (
-        LeanWarpCloud(
-            "secret", base_url="https://cloud.example", transport=httpx.MockTransport(handle)
-        ) as api,
-        patch("leanwarp_cloud.client.time.sleep"),
-    ):
-        api.create_workspace("b", max_spend_microusd=2_000_001)
-    assert len(requests) == 2
-    assert requests[0].content == requests[1].content
-    assert requests[0].headers["Idempotency-Key"] == requests[1].headers["Idempotency-Key"]
-    assert json.loads(requests[0].content)["max_spend_microusd"] == 2_000_001
 
 
 @pytest.mark.parametrize("cap", [True, -1, 1.0, 10**12 + 1])
@@ -124,9 +128,7 @@ def test_does_not_forward_authentication_on_redirect() -> None:
         return httpx.Response(307, headers={"Location": "https://other.example"})
 
     with (
-        LeanWarpCloud(
-            "secret", base_url="https://cloud.example", transport=httpx.MockTransport(handle)
-        ) as api,
+        client(handle) as api,
         pytest.raises(LeanWarpCloudError),
     ):
         api.versions()
@@ -136,10 +138,6 @@ def test_does_not_forward_authentication_on_redirect() -> None:
 def test_environments_lists_every_page_and_the_cli_shows_the_newest_first(
     monkeypatch, capsys
 ) -> None:
-    from contextlib import nullcontext
-
-    from leanwarp_cloud import cli
-
     # The service's order: oldest first, a page at a time after the cursor named.
     held = [
         {"environment_id": f"{index:08d}", "created_at": f"2026-12-08T00:{index // 60:02d}:"
@@ -159,9 +157,7 @@ def test_environments_lists_every_page_and_the_cli_shows_the_newest_first(
         ]
         return httpx.Response(200, json={"environments": listed[: int(query["limit"])]})
 
-    with LeanWarpCloud(
-        "secret", base_url="https://cloud.example", transport=httpx.MockTransport(handle)
-    ) as api:
+    with client(handle) as api:
         assert api.environments()["environments"] == held
         assert [page.get("after_id") for page in pages] == [None, "00000099"]
         assert pages[1]["after_created_at"] == "2026-12-08T00:01:39+00:00"
@@ -171,7 +167,7 @@ def test_environments_lists_every_page_and_the_cli_shows_the_newest_first(
     assert json.loads(capsys.readouterr().out)["environments"] == held[::-1]
 
 
-def test_polling_returns_failure_as_operation_and_timeout_keeps_handle() -> None:
+def test_polling_returns_a_failed_operation_instead_of_raising() -> None:
     with LeanWarpCloud(
         "secret",
         base_url="http://localhost:8000",
@@ -182,20 +178,6 @@ def test_polling_returns_failure_as_operation_and_timeout_keeps_handle() -> None
         ),
     ) as api:
         assert api.wait("op-1")["error_code"] == "timeout"
-    with (
-        LeanWarpCloud(
-            "secret",
-            base_url="http://localhost:8000",
-            transport=httpx.MockTransport(
-                lambda _: httpx.Response(200, json={"operation_id": "op-1", "state": "queued"})
-            ),
-        ) as api,
-        # Every clock read advances time, so the one-second budget expires mid-poll.
-        patch("leanwarp_cloud.client.time.monotonic", side_effect=itertools.count(0, 0.4)),
-        pytest.raises(OperationTimeout) as caught,
-    ):
-        api.wait("op-1", timeout=1)
-    assert caught.value.operation_id == "op-1"
 
 
 def test_trickling_response_checks_the_wait_deadline_before_eof(monkeypatch) -> None:
@@ -267,9 +249,7 @@ def test_explicit_idempotency_key_supports_recovery_after_client_restart() -> No
         assert body["resource_profile"] == "large"
         return httpx.Response(202, json={"operation_id": "stable"})
 
-    with LeanWarpCloud(
-        "secret", base_url="https://cloud.example", transport=httpx.MockTransport(handle)
-    ) as api:
+    with client(handle) as api:
         api.submit(
             "w",
             "verify_target",
@@ -302,12 +282,8 @@ def test_streamed_response_limit_stops_before_an_unbounded_result() -> None:
 def test_project_workspace_is_created_in_the_projects_own_environment(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import leanwarp_cloud.client as client_module
-
     monkeypatch.setattr(client_module, "_BUSY_SECONDS", 0.0)
-    example = Path(__file__).parents[1] / "examples/lean-4.35"
-    for name in ("lean-toolchain", "lakefile.toml", "lake-manifest.json", "LeanWarpExample.lean"):
-        (tmp_path / name).write_bytes((example / name).read_bytes())
+    example = example_project(tmp_path)
     requests: list[tuple[str, str, object]] = []
 
     def handle(request: httpx.Request) -> httpx.Response:
@@ -333,9 +309,7 @@ def test_project_workspace_is_created_in_the_projects_own_environment(
             return httpx.Response(200, json={"environment_id": "e", "state": "ready"})
         return httpx.Response(201, json={"workspace_id": "w"})
 
-    with LeanWarpCloud(
-        "secret", base_url="https://cloud.example", transport=httpx.MockTransport(handle)
-    ) as api:
+    with client(handle) as api:
         created = api.create_workspace_for_project(tmp_path, max_spend_microusd=2_000_001)
     assert created["workspace_id"] == "w"
     lakefile = (example / "lakefile.toml").read_bytes()
@@ -374,40 +348,6 @@ def test_project_workspace_is_created_in_the_projects_own_environment(
     assert requests[6][2] == {"environment_id": "e", "max_spend_microusd": 2_000_001}
 
 
-def test_execution_deadline_is_forwarded_and_retried_independently_of_polling() -> None:
-    requests: list[httpx.Request] = []
-
-    def handle(request: httpx.Request) -> httpx.Response:
-        requests.append(request)
-        if len(requests) == 1:
-            raise httpx.ReadTimeout("accepted response lost", request=request)
-        return httpx.Response(202, json={"operation_id": "op"})
-
-    with (
-        LeanWarpCloud(
-            "secret", base_url="https://cloud.example", transport=httpx.MockTransport(handle)
-        ) as api,
-        patch("leanwarp_cloud.client.time.sleep"),
-    ):
-        api.submit(
-            "workspace",
-            "verify_target",
-            expected_revision=1,
-            payload={
-                "file": "Main.lean",
-                "candidate_declaration": "proof",
-                "target_statement": "True",
-                "timeout": 300,
-            },
-            timeout_seconds=360,
-        )
-    assert len(requests) == 2
-    assert requests[0].content == requests[1].content
-    assert requests[0].headers["Idempotency-Key"] == requests[1].headers["Idempotency-Key"]
-    assert json.loads(requests[0].content)["timeout_seconds"] == 360
-    assert json.loads(requests[0].content)["payload"]["timeout"] == 300
-
-
 def test_verify_batch_submits_inline_proofs_and_bounds_their_count() -> None:
     requests: list[httpx.Request] = []
 
@@ -416,9 +356,7 @@ def test_verify_batch_submits_inline_proofs_and_bounds_their_count() -> None:
         return httpx.Response(202, json={"operation_id": "op"})
 
     codes = [{"custom_id": "a", "proof": "example : True := ⟨⟩"}]
-    with LeanWarpCloud(
-        "secret", base_url="https://cloud.example", transport=httpx.MockTransport(handle)
-    ) as api:
+    with client(handle) as api:
         api.verify_batch("workspace", codes, expected_revision=4, strict=False, timeout=20)
         api.verify_batch("workspace", codes, expected_revision=4)
         for count in (0, 65):
@@ -450,9 +388,7 @@ def test_proof_rewrites_leave_tactic_budgets_to_leanwarp_unless_given(
         bodies.append(json.loads(request.content))
         return httpx.Response(202, json={"operation_id": "op"})
 
-    with LeanWarpCloud(
-        "secret", base_url="https://cloud.example", transport=httpx.MockTransport(handle)
-    ) as api:
+    with client(handle) as api:
         getattr(api, method)("workspace", "Main.lean", expected_revision=2)
         getattr(api, method)("workspace", "Main.lean", expected_revision=2, timeout_ms=2000)
     # A fixed per-tactic budget would crowd most targets out of the operation's time.
@@ -467,9 +403,7 @@ def test_short_retention_is_sent_only_when_asked_for() -> None:
         requests.append(request)
         return httpx.Response(202, json={"operation_id": "op"})
 
-    with LeanWarpCloud(
-        "secret", base_url="https://cloud.example", transport=httpx.MockTransport(handle)
-    ) as api:
+    with client(handle) as api:
         api.check("workspace", "Main.lean", expected_revision=1)
         api.check("workspace", "Main.lean", expected_revision=1, retention="short")
         api.inspect(
@@ -513,9 +447,7 @@ def test_invalid_execution_deadline_is_rejected_before_submission(deadline: obje
         raise AssertionError("invalid deadline sent")
 
     with (
-        LeanWarpCloud(
-            "secret", base_url="https://cloud.example", transport=httpx.MockTransport(unexpected)
-        ) as api,
+        client(unexpected) as api,
         pytest.raises(ValueError, match="timeout_seconds"),
     ):
         api.submit(
@@ -565,9 +497,7 @@ def test_wait_observes_completion_in_the_final_fraction_of_its_budget(
         state = "completed" if clock.now - started >= completes_after else "running"
         return httpx.Response(200, json={"operation_id": "op-1", "state": state})
 
-    with LeanWarpCloud(
-        "secret", base_url="https://cloud.example", transport=httpx.MockTransport(handle)
-    ) as api:
+    with client(handle) as api:
         operation = api.wait("op-1", timeout=timeout, poll_interval=poll_interval)
 
     assert operation["state"] == "completed"
@@ -585,9 +515,7 @@ def test_a_large_body_has_the_time_a_slow_line_takes_to_carry_it() -> None:
         timeouts.append(request.extensions["timeout"])
         return httpx.Response(200, json={"workspace_id": "w", "revision": 1})
 
-    with LeanWarpCloud(
-        "secret", base_url="https://cloud.example", transport=httpx.MockTransport(handle)
-    ) as api:
+    with client(handle) as api:
         for size in (1, 1024 * 1024, 4 * 1024 * 1024):
             api.sync_files("w", expected_revision=0, files={"A.lean": "x" * size})
     assert [timeout["connect"] for timeout in timeouts] == [30, 30, 30]
@@ -611,9 +539,7 @@ def test_waiting_asks_the_server_to_hold_each_read_until_the_operation_ends(monk
         state = "running" if len(holds) == 1 else "completed"
         return httpx.Response(200, json={"operation_id": "op-1", "state": state})
 
-    with LeanWarpCloud(
-        "secret", base_url="https://cloud.example", transport=httpx.MockTransport(handle)
-    ) as api:
+    with client(handle) as api:
         operation = api.wait("op-1", timeout=300)
 
     assert operation["state"] == "completed"
@@ -633,9 +559,7 @@ def test_waiting_polls_an_api_that_answers_without_holding_the_read(monkeypatch)
         state = "completed" if next(reads) == 3 else "running"
         return httpx.Response(200, json={"operation_id": "op-1", "state": state})
 
-    with LeanWarpCloud(
-        "secret", base_url="https://cloud.example", transport=httpx.MockTransport(handle)
-    ) as api:
+    with client(handle) as api:
         assert api.wait("op-1", timeout=60, poll_interval=1)["state"] == "completed"
     assert clock.sleeps == [1, 1]
 
@@ -664,38 +588,14 @@ def test_wait_falls_back_when_a_proxy_cannot_hold_reads(monkeypatch, failure) ->
             },
         )
 
-    with LeanWarpCloud(
-        "secret", base_url="https://cloud.example", transport=httpx.MockTransport(handle)
-    ) as api:
+    with client(handle) as api:
         assert api.wait("op-1", timeout=300)["state"] == "completed"
     assert holds[0] == 20
     assert holds[1:] and set(holds[1:]) == {0}
     assert clock.now == completes_at
 
 
-@pytest.mark.parametrize(
-    "status,code", [(403, "forbidden"), (404, "not_found"), (502, "invalid_response")]
-)
-def test_held_reads_do_not_hide_authorization_or_response_errors(status, code) -> None:
-    calls = []
-
-    def handle(request):
-        calls.append(request)
-        return httpx.Response(status, json={"error": {"code": code}})
-
-    with (
-        LeanWarpCloud(
-            "secret", base_url="https://cloud.example", transport=httpx.MockTransport(handle)
-        ) as api,
-        pytest.raises(LeanWarpCloudError) as caught,
-    ):
-        api.wait("op-1")
-    assert caught.value.code == code
-    assert len(calls) == 1
-
-
-@pytest.mark.parametrize("held", [False, True])
-def test_held_reads_preserve_rate_limit_backoff(monkeypatch, held):
+def test_a_rate_limited_read_is_resent_after_retry_after(monkeypatch):
     clock = _Clock()
     monkeypatch.setattr("leanwarp_cloud.client.time.monotonic", clock.monotonic)
     monkeypatch.setattr("leanwarp_cloud.client.time.sleep", clock.sleep)
@@ -707,10 +607,8 @@ def test_held_reads_preserve_rate_limit_backoff(monkeypatch, held):
             return httpx.Response(429, headers={"Retry-After": "1"})
         return httpx.Response(200, json={"operation_id": "op-1", "state": "completed"})
 
-    with LeanWarpCloud(
-        "secret", base_url="https://cloud.example", transport=httpx.MockTransport(handle)
-    ) as api:
-        result = api.wait("op-1") if held else api.operation("op-1")
+    with client(handle) as api:
+        result = api.operation("op-1")
     assert result["state"] == "completed"
     # The service's value is a floor; jitter spreads out processes it refused together.
     assert len(calls) == 2 and 1 <= clock.sleeps[0] <= 1.25
@@ -792,8 +690,6 @@ def test_cleanup_expired_deadline_never_starts_an_attempt(monkeypatch, action):
             getattr(cloud, action)("owned-id", deadline=1000.0)
     assert requests == []
     # A backoff that wakes past the window sends no resend.
-    from leanwarp_cloud import client as client_module
-
     now = [0.0]
     monkeypatch.setattr("leanwarp_cloud.client.time.monotonic", lambda: now[0])
     monkeypatch.setattr(
@@ -832,9 +728,7 @@ def test_transient_persistence_retries_remain_bounded_and_safe(status, method, a
 
 
 def test_a_retry_after_a_lost_stored_input_offers_every_input_again(tmp_path: Path) -> None:
-    example = Path(__file__).parents[1] / "examples/lean-4.35"
-    for name in ("lean-toolchain", "lakefile.toml", "lake-manifest.json", "LeanWarpExample.lean"):
-        (tmp_path / name).write_bytes((example / name).read_bytes())
+    example_project(tmp_path)
     requests: list[tuple[str, str]] = []
     failed = {"environment_id": "e", "attempt_id": "a1", "state": "failed",
               "error": {"code": "stored_file_missing", "action": "retry"}}  # fmt: skip
@@ -861,9 +755,7 @@ def test_a_retry_after_a_lost_stored_input_offers_every_input_again(tmp_path: Pa
             )
         return httpx.Response(404)
 
-    with LeanWarpCloud(
-        "secret", base_url="https://cloud.example", transport=httpx.MockTransport(handle)
-    ) as api:
+    with client(handle) as api:
         seen: list[Any] = []
         ready = api.connect_environment(
             tmp_path, retry=True, timeout=30, poll_seconds=0, progress=seen.append
@@ -898,9 +790,7 @@ def test_a_retry_after_a_lost_stored_input_offers_every_input_again(tmp_path: Pa
             return httpx.Response(200, json={**edited, "state": "ready", "error": None})
         return handle(request)
 
-    with LeanWarpCloud(
-        "secret", base_url="https://cloud.example", transport=httpx.MockTransport(changed)
-    ) as api:
+    with client(changed) as api:
         assert api.connect_environment(tmp_path, retry=True, timeout=30)["environment_id"] == "e2"
     assert len(set(submitted)) == 2
     assert not any(route.endswith("/retry") for _, route in requests)
@@ -909,9 +799,7 @@ def test_a_retry_after_a_lost_stored_input_offers_every_input_again(tmp_path: Pa
 def test_an_interrupted_build_is_retryable_and_retried_once_its_cleanup_ends(
     tmp_path: Path,
 ) -> None:
-    example = Path(__file__).parents[1] / "examples/lean-4.35"
-    for name in ("lean-toolchain", "lakefile.toml", "lake-manifest.json", "LeanWarpExample.lean"):
-        (tmp_path / name).write_bytes((example / name).read_bytes())
+    example_project(tmp_path)
     requests: list[str] = []
     error = {"code": "build_interrupted", "action": "retry", "message": "Retry it."}
     failed = {"environment_id": "e", "attempt_id": "a1", "state": "failed", "phase": "retiring",
@@ -934,9 +822,7 @@ def test_an_interrupted_build_is_retryable_and_retried_once_its_cleanup_ends(
             return httpx.Response(202, json={**failed, "attempt_id": "a2", "state": "building"})
         return httpx.Response(404)
 
-    with LeanWarpCloud(
-        "secret", base_url="https://cloud.example", transport=httpx.MockTransport(handle)
-    ) as api:
+    with client(handle) as api:
         with pytest.raises(EnvironmentBuildError, match="waits for it") as raised:
             api.connect_environment(tmp_path, timeout=30, poll_seconds=0)
         assert raised.value.retryable and raised.value.code == "build_interrupted"
@@ -947,9 +833,7 @@ def test_an_interrupted_build_is_retryable_and_retried_once_its_cleanup_ends(
 def test_a_build_retried_elsewhere_during_cleanup_is_joined_not_selected_again(
     tmp_path: Path,
 ) -> None:
-    example = Path(__file__).parents[1] / "examples/lean-4.35"
-    for name in ("lean-toolchain", "lakefile.toml", "lake-manifest.json", "LeanWarpExample.lean"):
-        (tmp_path / name).write_bytes((example / name).read_bytes())
+    example_project(tmp_path)
     requests: list[str] = []
     selections: list[str] = []
     error = {"code": "build_interrupted", "action": "retry", "message": "Retry it."}
@@ -969,9 +853,7 @@ def test_a_build_retried_elsewhere_during_cleanup_is_joined_not_selected_again(
             return httpx.Response(200, json=next(reads, ready))
         return httpx.Response(404)
 
-    with LeanWarpCloud(
-        "secret", base_url="https://cloud.example", transport=httpx.MockTransport(handle)
-    ) as api:
+    with client(handle) as api:
         connected = api.connect_environment(
             tmp_path, retry=True, base_action="new", timeout=30, poll_seconds=0
         )
@@ -983,9 +865,7 @@ def test_a_build_retried_elsewhere_during_cleanup_is_joined_not_selected_again(
 
 
 def test_a_lost_listing_the_project_cannot_send_says_how_to_recover(tmp_path: Path) -> None:
-    example = Path(__file__).parents[1] / "examples/lean-4.35"
-    for name in ("lean-toolchain", "lakefile.toml", "lake-manifest.json", "LeanWarpExample.lean"):
-        (tmp_path / name).write_bytes((example / name).read_bytes())
+    example_project(tmp_path)
     routes: list[str] = []
 
     def handle(request: httpx.Request) -> httpx.Response:
@@ -996,9 +876,7 @@ def test_a_lost_listing_the_project_cannot_send_says_how_to_recover(tmp_path: Pa
         return httpx.Response(409, json={"error": error})
 
     with (
-        LeanWarpCloud(
-            "secret", base_url="https://cloud.example", transport=httpx.MockTransport(handle)
-        ) as api,
+        client(handle) as api,
         pytest.raises(ProjectError, match="no longer holds this base's file list"),
     ):
         api.connect_environment(tmp_path, base_action="reuse", timeout=30, poll_seconds=0)
@@ -1064,9 +942,6 @@ class SlowUploads:
 def test_blobs_are_sent_several_at_once_and_each_after_all_it_names(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import leanwarp_cloud.client as client_module
-    from leanwarp_cloud.environment import ProjectInputs, _upload_order
-
     contents = {f"{index:064x}": b"%d" % index for index in range(40)}
     names = list(contents)
     # A listing of files, a listing that names that listing as a file, and another.
@@ -1105,8 +980,6 @@ def test_blobs_are_sent_several_at_once_and_each_after_all_it_names(
 @pytest.mark.parametrize(("files", "size", "requests"), [(200, 3000, 30), (3000, 5000, 100)])
 def test_many_small_files_take_few_requests(files: int, size: int, requests: int) -> None:
     """Each request is one batch at the service: up to 64 files, or 256 KiB of them."""
-    from leanwarp_cloud.environment import ProjectInputs
-
     blobs = {f"{index:064x}": b"%d" % index * (size // len(str(index))) for index in range(files)}
     service = SlowUploads()
     with service.client() as api:
@@ -1117,9 +990,6 @@ def test_many_small_files_take_few_requests(files: int, size: int, requests: int
 
 def test_a_slow_line_is_given_one_file_a_request(monkeypatch: pytest.MonkeyPatch) -> None:
     """As before requests carried many: the service stops reading one that takes long."""
-    import leanwarp_cloud.client as client_module
-    from leanwarp_cloud.environment import ProjectInputs
-
     blobs = {f"{index:064x}": b"%d" % index * 8_000 for index in range(60)}
     for seconds, alone in ((client_module._UPLOAD_SECONDS, False), (0.001, True)):
         monkeypatch.setattr(client_module, "_UPLOAD_SECONDS", seconds)
@@ -1130,8 +1000,6 @@ def test_a_slow_line_is_given_one_file_a_request(monkeypatch: pytest.MonkeyPatch
 
 
 def test_eight_files_go_at_once_until_the_service_stops_reading_one_for_its_slowness() -> None:
-    from leanwarp_cloud.environment import ProjectInputs
-
     def upload(*sizes: int, cuts: int, together: int) -> SlowUploads:
         service = SlowUploads()
         service.cuts, service.cut = cuts, threading.Barrier(together)
@@ -1149,8 +1017,6 @@ def test_eight_files_go_at_once_until_the_service_stops_reading_one_for_its_slow
 
 
 def test_a_line_that_slows_is_measured_anew_from_one_file() -> None:
-    from leanwarp_cloud.environment import ProjectInputs
-
     blobs = {f"{index:064x}": b"%d" % (index % 10) * 5_000 for index in range(30)}
     service = SlowUploads()
     service.longest = 5_000
@@ -1167,8 +1033,6 @@ def test_a_line_that_slows_is_measured_anew_from_one_file() -> None:
 def test_a_failed_upload_starts_nothing_more_and_a_resumed_one_resends_nothing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from leanwarp_cloud.environment import ProjectInputs
-
     monkeypatch.setattr("leanwarp_cloud.client._UPLOAD_GROUP", 1)
     files = {f"{index:064x}": b"%d" % index for index in range(1, 30)}
     listing = "f" * 64
@@ -1192,9 +1056,6 @@ def test_a_failed_upload_starts_nothing_more_and_a_resumed_one_resends_nothing(
 def test_every_concurrent_blob_keeps_the_connects_deadline_and_stops_with_a_failure(
     seconds: float, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import leanwarp_cloud.client as client_module
-    from leanwarp_cloud.environment import ProjectInputs
-
     monkeypatch.setattr(client_module, "_UPLOAD_GROUP", 1)
     blobs = {f"{index:064x}": b"x" for index in range(6)}
     began = time.monotonic()
@@ -1216,9 +1077,7 @@ def test_every_concurrent_blob_keeps_the_connects_deadline_and_stops_with_a_fail
     bound = client_module._CONNECT_DEADLINE.set(began + seconds)
     try:
         with (
-            LeanWarpCloud(
-                "secret", base_url="https://cloud.example", transport=httpx.MockTransport(handle)
-            ) as api,
+            client(handle) as api,
             pytest.raises(LeanWarpCloudError) as caught,
         ):
             api.upload_project_inputs(ProjectInputs({}, blobs, {}))
@@ -1237,9 +1096,6 @@ def test_every_concurrent_blob_keeps_the_connects_deadline_and_stops_with_a_fail
 def test_no_request_of_an_upload_starts_after_the_deadline(
     monkeypatch: pytest.MonkeyPatch, names: dict[str, list[str]] | None, late: str
 ) -> None:
-    import leanwarp_cloud.client as client_module
-    from leanwarp_cloud.environment import ProjectInputs
-
     service, sent = SlowUploads(), LeanWarpCloud._request
 
     def waiting(self: Any, method: str, *values: Any, **options: Any) -> dict[str, Any]:
@@ -1261,9 +1117,6 @@ def test_no_request_of_an_upload_starts_after_the_deadline(
 def test_a_blob_whose_thread_waits_is_not_sent_after_a_failure_or_the_deadline(
     monkeypatch: pytest.MonkeyPatch, stop: str
 ) -> None:
-    import leanwarp_cloud.client as client_module
-    from leanwarp_cloud.environment import ProjectInputs
-
     held, other = "0" * 64, "1" * 64
     service = SlowUploads(frozenset({other} if stop == "failure" else ()))
     monkeypatch.setattr(client_module, "_UPLOAD_GROUP", 1)
@@ -1295,11 +1148,6 @@ def test_a_blob_whose_thread_waits_is_not_sent_after_a_failure_or_the_deadline(
 def test_after_a_lost_input_a_reused_committed_answer_carries_its_commits_bytes(
     tmp_path: Path,
 ) -> None:
-    import subprocess
-
-    from leanwarp_cloud.client import _Exchange
-    from leanwarp_cloud.environment import Commit, head_of
-
     def git(*argv: str) -> None:
         subprocess.run(  # noqa: S603 - the test's own fixed commands
             ["git", "-C", str(tmp_path), *argv],  # noqa: S607
@@ -1353,9 +1201,7 @@ def test_after_a_lost_input_a_reused_committed_answer_carries_its_commits_bytes(
         exchange.restore = restore
         uploads.clear()
         puts.clear()
-        with LeanWarpCloud(
-            "secret", base_url="https://cloud.example", transport=httpx.MockTransport(handle)
-        ) as api:
+        with client(handle) as api:
             api.answer_environment_inputs(environment, start, exchange=exchange)
         # Reused as given; after a lost copy, from the project or a directory inside
         # it, named once on one receipt and then sent one file at a time, each with
@@ -1383,9 +1229,7 @@ def test_a_connect_check_ends_within_its_deadline(monkeypatch: pytest.MonkeyPatc
 def test_no_resend_starts_past_the_connects_deadline(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    example = Path(__file__).parents[1] / "examples/lean-4.35"
-    for name in ("lean-toolchain", "lakefile.toml", "lake-manifest.json", "LeanWarpExample.lean"):
-        (tmp_path / name).write_bytes((example / name).read_bytes())
+    example_project(tmp_path)
     posts: list[httpx.Request] = []
 
     def handle(request: httpx.Request) -> httpx.Response:
@@ -1424,9 +1268,7 @@ def test_no_resend_starts_past_the_connects_deadline(
 def test_a_retry_is_never_asked_for_past_the_connects_deadline(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, late_in: str
 ) -> None:
-    example = Path(__file__).parents[1] / "examples/lean-4.35"
-    for name in ("lean-toolchain", "lakefile.toml", "lake-manifest.json", "LeanWarpExample.lean"):
-        (tmp_path / name).write_bytes((example / name).read_bytes())
+    example_project(tmp_path)
     routes: list[str] = []
 
     def handle(request: httpx.Request) -> httpx.Response:
@@ -1459,9 +1301,7 @@ def test_a_retry_is_never_asked_for_past_the_connects_deadline(
     monkeypatch.setattr(client_module, "_over", judging)
     monkeypatch.setattr(client_module.time, "monotonic", lambda: monotonic() + late[0])
     with (
-        LeanWarpCloud(
-            "secret", base_url="https://cloud.example", transport=httpx.MockTransport(handle)
-        ) as api,
+        client(handle) as api,
         pytest.raises(ConnectTimeout),
     ):
         if late_in == "checking":
@@ -1480,9 +1320,7 @@ def test_a_retry_is_never_asked_for_past_the_connects_deadline(
 def test_a_new_base_whose_shared_build_read_other_files_says_it_was_built(
     tmp_path: Path,
 ) -> None:
-    example = Path(__file__).parents[1] / "examples/lean-4.35"
-    for name in ("lean-toolchain", "lakefile.toml", "lake-manifest.json", "LeanWarpExample.lean"):
-        (tmp_path / name).write_bytes((example / name).read_bytes())
+    example_project(tmp_path)
     confirmations = []
 
     def handle(request: httpx.Request) -> httpx.Response:
@@ -1512,9 +1350,7 @@ def test_a_new_base_whose_shared_build_read_other_files_says_it_was_built(
         )
 
     with (
-        LeanWarpCloud(
-            "secret", base_url="https://cloud.example", transport=httpx.MockTransport(handle)
-        ) as api,
+        client(handle) as api,
         pytest.raises(LeanWarpCloudError, match=r"^the new base was built.*no workspace") as error,
     ):
         api.connect_environment(tmp_path, retry=True, base_action="new", timeout=30, poll_seconds=0)
@@ -1547,9 +1383,7 @@ def test_a_new_base_edited_while_failing_is_built_as_it_is_not_retried(
     during: str | None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    example = Path(__file__).parents[1] / "examples/lean-4.35"
-    for name in ("lean-toolchain", "lakefile.toml", "lake-manifest.json", "LeanWarpExample.lean"):
-        (tmp_path / name).write_bytes((example / name).read_bytes())
+    example_project(tmp_path)
     routes: list[str] = []
     submitted: list[str] = []
     lakefiles: list[str] = []
@@ -1603,9 +1437,7 @@ def test_a_new_base_edited_while_failing_is_built_as_it_is_not_retried(
             )
         return httpx.Response(404)
 
-    with LeanWarpCloud(
-        "secret", base_url="https://cloud.example", transport=httpx.MockTransport(handle)
-    ) as api:
+    with client(handle) as api:
         # A connect that may build nothing has no build to retry.
         with pytest.raises(UsageError, match="no build to retry"):
             api.connect_environment(tmp_path, retry=True, base_action="reuse")

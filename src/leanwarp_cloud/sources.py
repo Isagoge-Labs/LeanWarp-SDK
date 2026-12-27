@@ -18,7 +18,7 @@ import time
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field, fields
-from functools import cached_property
+from functools import cache, cached_property
 from pathlib import Path
 from typing import Any
 
@@ -393,7 +393,8 @@ def read_sources(
     else:
         skipped = _dependency_directories(project) if whole else frozenset()
     ignore = _ignore_texts(project)
-    ignored_by = _ignore_matcher(ignore)
+    # Each path's answer is asked again by both passes and by imports: kept for this read.
+    ignored_by = cache(_ignore_matcher(ignore))
     if previous is not None and not _comparable(
         previous, project, whole, skipped, ignore, change_limits
     ):
@@ -719,11 +720,13 @@ def _walk(
             f"{error.filename} cannot be read: {error.strerror or 'unknown error'}"
         )
 
+    top = os.fspath(project)
     for directory, directories, names, descriptor in os.fwalk(
-        project, follow_symlinks=False, onerror=unreadable
+        top, follow_symlinks=False, onerror=unreadable
     ):
-        relative_directory = Path(directory).relative_to(project).as_posix()
-        prefix = "" if relative_directory == "." else f"{relative_directory}/"
+        # The walk names each directory as the top joined with its path below it.
+        relative_directory = directory[len(top) :].lstrip("/")
+        prefix = f"{relative_directory}/" if relative_directory else ""
         directories[:] = sorted(
             name
             for name in directories
@@ -734,7 +737,7 @@ def _walk(
             f"{prefix}{name} is a symlinked directory; LeanWarp uploads only regular files "
             "inside the project. Exclude it in .leanwarpignore if it is not needed"
             for name in directories
-            if (Path(directory) / name).is_symlink()
+            if _is_link(name, descriptor)
         )
         for name in sorted(names):
             if not _taken(prefix, name, whole):
@@ -743,6 +746,15 @@ def _walk(
                 sources.ignored += 1
                 continue
             yield f"{prefix}{name}", name, descriptor
+
+
+def _is_link(name: str, directory: int) -> bool:
+    """Whether the name in this directory's descriptor is a symbolic link: not if it is
+    gone or cannot be looked at, as the walk then finds."""
+    try:
+        return stat.S_ISLNK(os.lstat(name, dir_fd=directory).st_mode)
+    except OSError:
+        return False
 
 
 def _entered(prefix: str, name: str, whole: bool, skipped: Collection[str]) -> bool:
@@ -930,7 +942,9 @@ def _add(
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
         if base is not None:
-            return f"{relative} is not UTF-8 text"
+            return (
+                f"{relative} is not UTF-8 text; save it as UTF-8, or exclude it in .leanwarpignore"
+            )
         text = ""
     sources.files[relative] = (digest, len(raw))
     _note_imports(sources, relative, text, ignored_by)
@@ -1222,9 +1236,15 @@ def read_header(source: str) -> tuple[list[tuple[str, ...]], bool, int]:
 
 def _omitted(path: str, ignored_by: Callable[[str], bool]) -> bool:
     """Whether an ignore rule leaves out this path, or a directory above it."""
-    return ignored_by(path) or any(
-        ignored_by(f"{parent.as_posix()}/") for parent in Path(path).parents if parent != Path(".")
-    )
+    if ignored_by(path):
+        return True
+    parts = path.split("/")
+    if "" in parts or "." in parts:
+        # Not a plain relative path: its directories as a path names them.
+        parents = [parent.as_posix() for parent in Path(path).parents if parent != Path(".")]
+    else:
+        parents = ["/".join(parts[:end]) for end in range(len(parts) - 1, 0, -1)]
+    return any(ignored_by(f"{parent}/") for parent in parents)
 
 
 # The module roots the supported Lean toolchains supply.

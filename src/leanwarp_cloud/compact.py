@@ -79,7 +79,7 @@ def compact(operation: Mapping[str, Any]) -> dict[str, Any]:
     if operation.get("kind") == "inspect" or "axiom_audits" in result or "hole" in result or chosen:
         # What was asked for by position or name comes whole when it fits.
         candidate = {**shown, "result": result}
-        if len(json.dumps(candidate, ensure_ascii=False).encode("utf-8")) <= _BUDGET_BYTES:
+        if _fits(candidate):
             return candidate
     if operation.get("kind") == "inspect":
         return {
@@ -94,7 +94,7 @@ def compact(operation: Mapping[str, Any]) -> dict[str, Any]:
         omitted: dict[str, int] = {}
         shortened = _shorten(result, "result", text, entries, omitted)
         candidate = {**shown, "result": shortened, **({"omitted": omitted} if omitted else {})}
-        if len(json.dumps(candidate, ensure_ascii=False)) <= _BUDGET_BYTES:
+        if _fits(candidate):
             return candidate
     # Still too large: keep only the result's own scalar fields, such as its status
     # and counts, its failure, and which part of the file it covers.
@@ -107,6 +107,10 @@ def compact(operation: Mapping[str, Any]) -> dict[str, Any]:
         f"result.{key}": _size(value) for key, value in result.items() if key not in scalars
     }
     return {**shown, "result": scalars, "omitted": left_out}
+
+
+def _fits(candidate: Mapping[str, Any]) -> bool:
+    return len(json.dumps(candidate, ensure_ascii=False).encode("utf-8")) <= _BUDGET_BYTES
 
 
 def _scalar(value: Any) -> bool:

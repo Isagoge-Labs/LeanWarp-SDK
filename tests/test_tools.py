@@ -653,7 +653,7 @@ def test_source_tool_outcomes_report_success_only_for_usable_results(kind, resul
 
 
 PROOFS = [
-    {"custom_id": "p1", "proof": "example : True := ⟨⟩"},
+    {"custom_id": "p1", "proof": "example : True := ⟨⟩ -- a\u2028b\u0085c"},
     {"custom_id": "p2", "proof": "import Mathlib\nexample : 2 + 2 = 4 := by norm_num"},
 ]
 
@@ -840,7 +840,7 @@ def test_cli_verify_batch_reads_proofs_from_standard_input(tmp_path, monkeypatch
     service = Service()
     cli = _batch_cli(tmp_path, monkeypatch, service)
     capsys.readouterr()
-    lines = "".join(json.dumps(code) + "\n" for code in PROOFS).encode()
+    lines = "".join(json.dumps(code, ensure_ascii=False) + "\r\n" for code in PROOFS).encode()
     monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(lines)))
     # Lean refuses every proof: the batch did not pass, and that is a verdict.
     service.result_for = lambda body: {
@@ -969,6 +969,15 @@ def test_edits_apply_only_to_the_exact_source_and_promised_result():
 
 V2 = {"policy": "fixed_target_kernel_check_v2", "candidate_declaration": "t"}
 V3 = {**V2, "policy": "fixed_target_kernel_check_v3"}
+# A tactic search that closed nothing, having tried each of its two candidates.
+_SEARCH = {
+    "status": "not_closed",
+    "tried": 2,
+    "candidates": 2,
+    "rejections": [],
+    "timed_out_tactics": [],
+    "exhausted": "portfolio",
+}
 _ERROR = {"severity": "error", "message": "unsolved goals"}
 
 
@@ -1011,6 +1020,19 @@ _ERROR = {"severity": "error", "message": "unsolved goals"}
         ("verify_batch", {"status": "ok"}, False, False),
         # A tool's own answers are decided; a stopped preparation is not.
         ("suggest", {"status": "not_closed", "tried": 1, "rejections": []}, False, True),
+        # A search whose every tactic ran out of time learnt nothing of them; one that
+        # also saw a tactic fail did.
+        ("suggest", _SEARCH | {"tried": 2, "timed_out_tactics": ["a", "b"]}, False, False),
+        ("suggest", _SEARCH | {"tried": 2, "timed_out_tactics": ["a"]}, False, True),
+        # Over its whole list, one the engine could not try (not in `tried`) counts too.
+        ("suggest", _SEARCH | {"tried": 1, "timed_out_tactics": ["a", "b"]}, False, False),
+        ("suggest", _SEARCH | {"candidates": 3, "timed_out_tactics": ["a", "b"]}, False, True),
+        (
+            "suggest",
+            _SEARCH | {"timed_out_tactics": ["a", "b"], "rejections": [{"tactic": "c"}]},
+            False,
+            True,
+        ),
         # A listing of a file that does not compile still ran.
         ("holes", {"status": "error", "holes": []}, True, True),
         ("holes", {"status": "error", "error": {"code": "timeout"}}, False, False),
@@ -1039,6 +1061,25 @@ def test_outcome_tells_a_wrong_proof_from_no_verdict(
     outcome = _completed(kind, result)
     assert (outcome.successful, outcome.decided) == (successful, decided)
     assert outcome.verified is (kind == "verify_target" and successful)
+
+
+def test_a_search_that_learnt_nothing_says_how_to_give_its_tactics_longer() -> None:
+    result = _SEARCH | {"tried": 2, "timed_out_tactics": ["a", "b"]}
+    assert reported(_completed("suggest", result).operation)["hint"].startswith(
+        "every tactic tried ran out of its time, so this is no verdict on them"
+    )
+    decided = _SEARCH | {"tried": 2, "timed_out_tactics": ["a"]}
+    assert "hint" not in reported(_completed("suggest", decided).operation)
+
+
+def test_goals_a_crlf_file_cannot_give_say_how_to_go_on() -> None:
+    crlf = {"status": "error", "unavailable": "the source has CRLF line ends"}
+    assert reported(_completed("try_tactics", crlf).operation)["hint"] == (
+        "goals are not given for a file with CRLF line ends: leave `--goals` out (`goals` "
+        "false in MCP and Python), or convert the file to LF line ends"
+    )
+    other = {"status": "error", "unavailable": "more than one proof hole is at this position"}
+    assert "hint" not in reported(_completed("try_tactics", other).operation)
 
 
 def test_a_source_lean_stopped_reading_is_not_a_wrong_proof() -> None:

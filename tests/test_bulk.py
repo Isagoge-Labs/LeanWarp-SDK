@@ -25,6 +25,8 @@ from leanwarp_cloud import (
 )
 from leanwarp_cloud.bulk import _Run
 
+from .test_session import mock_cloud
+
 
 class Killed(Exception):
     """The process stopping between a chunk's submission and its result."""
@@ -224,9 +226,7 @@ def test_a_killed_run_resumes_sending_only_unfinished_items_and_never_charges_tw
     # One entry the batch's deadline leaves unchecked: it is sent again on its own.
     service.unchecked_once = {"p70"}
     dataset = items(200)
-    with LeanWarpCloud(
-        "secret", base_url="https://cloud.example", transport=httpx.MockTransport(service.handle)
-    ) as api:
+    with mock_cloud(service.handle) as api:
         with pytest.raises(Killed):
             api.verify_many(dataset, output=output, environment_id="b", workspaces=1)
         first = [json.loads(line) for line in output.read_text().splitlines()]
@@ -245,9 +245,7 @@ def test_a_killed_run_resumes_sending_only_unfinished_items_and_never_charges_tw
     assert not any("base_sha256" in line for line in lines)
     # Over a base, each verdict names the base it was reached on.
     service.base, based = "b" * 64, tmp_path / "based.jsonl"
-    with LeanWarpCloud(
-        "secret", base_url="https://cloud.example", transport=httpx.MockTransport(service.handle)
-    ) as api:
+    with mock_cloud(service.handle) as api:
         api.verify_many(items(3), output=based, environment_id="b", workspaces=1)
     assert {json.loads(line)["base_sha256"] for line in based.read_text().splitlines()} == {
         "b" * 64
@@ -260,9 +258,7 @@ def test_strict_resume_requires_package_coverage_before_accepting_untargeted_ite
     dataset = [{"id": "a", "proof": "import LocalLibrary\ntheorem a : True := good"}]
     output = tmp_path / "resume.jsonl"
     options = {"output": output, "workspace_ids": ["w7"], "require_target": False}
-    with LeanWarpCloud(
-        "secret", base_url="https://cloud.example", transport=httpx.MockTransport(service.handle)
-    ) as api:
+    with mock_cloud(service.handle) as api:
         with pytest.raises(Killed):
             api.verify_many(dataset, **options)
         # A saved operation from before the API reported package coverage.
@@ -293,9 +289,7 @@ def test_strict_resume_requires_package_coverage_before_accepting_untargeted_ite
 def test_dataset_runs_need_a_statement_unless_told_otherwise(tmp_path: Path) -> None:
     unbound = [{"id": "a", "proof": "theorem a : True := good"}]
     service = Service()
-    with LeanWarpCloud(
-        "secret", base_url="https://cloud.example", transport=httpx.MockTransport(service.handle)
-    ) as api:
+    with mock_cloud(service.handle) as api:
         with pytest.raises(UsageError, match="no target"):
             api.verify_many(unbound, output=tmp_path / "a.jsonl", environment_id="b")
         assert service.charged == []
@@ -485,9 +479,7 @@ def test_a_chunk_cut_off_while_writing_is_replayed_exactly_as_sent(
         raise Killed
 
     dataset = items(3)
-    with LeanWarpCloud(
-        "secret", base_url="https://cloud.example", transport=httpx.MockTransport(service.handle)
-    ) as api:
+    with mock_cloud(service.handle) as api:
         with monkeypatch.context() as patch:
             patch.setattr(_Run, "write", first_line_then_kill)
             with pytest.raises(Killed):
@@ -502,12 +494,7 @@ def test_a_chunk_cut_off_while_writing_is_replayed_exactly_as_sent(
     # A workspace that cannot be read fails the run instead of reporting success.
     service.unreadable = True
     with (
-        LeanWarpCloud(
-            "secret",
-            base_url="https://cloud.example",
-            retries=0,
-            transport=httpx.MockTransport(service.handle),
-        ) as api,
+        mock_cloud(service.handle, retries=0) as api,
         pytest.raises(LeanWarpError),
     ):
         api.verify_many(items(4), output=tmp_path / "other.jsonl", environment_id="b")
@@ -516,9 +503,7 @@ def test_a_chunk_cut_off_while_writing_is_replayed_exactly_as_sent(
 def test_lost_and_followed_chunks_send_only_unfinished_items(tmp_path: Path) -> None:
     service = Service()
     output = tmp_path / "verdicts.jsonl"
-    with LeanWarpCloud(
-        "secret", base_url="https://cloud.example", transport=httpx.MockTransport(service.handle)
-    ) as api:
+    with mock_cloud(service.handle) as api:
         # Stopped after the unchecked entry's follow-up is journaled, before its
         # predecessor is deleted: the resumed run sends the follow-up, not a lost chunk.
         service.unchecked_once, service.kill_on_delete = {"p1"}, True
@@ -575,9 +560,7 @@ def test_a_verdict_is_reused_only_for_the_proof_target_settings_and_environment_
     service = Service()
     output = tmp_path / "verdicts.jsonl"
     dataset = items(3)
-    with LeanWarpCloud(
-        "secret", base_url="https://cloud.example", transport=httpx.MockTransport(service.handle)
-    ) as api:
+    with mock_cloud(service.handle) as api:
         api.verify_many(dataset, output=output, environment_id="b", workspaces=1)
         written = output.read_text()
         assert json.loads(written.splitlines()[1])["passed"] is True
@@ -633,9 +616,7 @@ def test_a_check_without_a_verdict_is_written_undecided_and_a_missing_one_stops_
         "p3": "not_checked",
         "p4": "unchecked_packages",
     }
-    with LeanWarpCloud(
-        "secret", base_url="https://cloud.example", transport=httpx.MockTransport(service.handle)
-    ) as api:
+    with mock_cloud(service.handle) as api:
         summary = api.verify_many(items(5), output=output, environment_id="b", workspaces=1)
         assert (summary["passed"], summary["failed"], summary["undecided"]) == (0, 2, 3)
         lines = [json.loads(line) for line in output.read_text().splitlines()]
@@ -675,11 +656,7 @@ def test_a_check_without_a_verdict_is_written_undecided_and_a_missing_one_stops_
         service = Service()
         service.answer = answer
         output = tmp_path / f"malformed-{index}.jsonl"
-        with LeanWarpCloud(
-            "secret",
-            base_url="https://cloud.example",
-            transport=httpx.MockTransport(service.handle),
-        ) as api:
+        with mock_cloud(service.handle) as api:
             for _ in range(2):
                 with pytest.raises(LeanWarpCloudError, match="one result per item") as error:
                     api.verify_many(items(4), output=output, environment_id="b", workspaces=1)
@@ -885,9 +862,7 @@ def test_a_chunk_the_spending_cap_stopped_writes_its_kept_rows_and_resumes_the_r
     service = Service()
     service.financial, service.kept = "leanwarp_budget_exceeded", kept
     output = tmp_path / "verdicts.jsonl"
-    with LeanWarpCloud(
-        "secret", base_url="https://cloud.example", transport=httpx.MockTransport(service.handle)
-    ) as api:
+    with mock_cloud(service.handle) as api:
         # Not sent again at once: the cap would refuse it too.
         with pytest.raises(LeanWarpCloudError, match="spending cap") as stopped:
             api.verify_many(items(3), output=output, environment_id="b", workspaces=1)
@@ -936,9 +911,7 @@ def test_a_financial_stop_in_one_lane_sends_nothing_more_in_another(
 
     monkeypatch.setattr(bulk._Run, "record", recorded)
     output = tmp_path / "verdicts.jsonl"
-    with LeanWarpCloud(
-        "secret", base_url="https://cloud.example", transport=httpx.MockTransport(service.handle)
-    ) as api:
+    with mock_cloud(service.handle) as api:
         with pytest.raises(LeanWarpCloudError, match="spending cap"):
             api.verify_many(items(70), output=output, environment_id="b", workspaces=2)
         assert sorted(map(len, service.charged)) == [6, 64]

@@ -142,6 +142,12 @@ _LONGEST_BODY_SECONDS = 270.0
 _MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 # Failures before a connection is made: the request never left the client.
 _NOT_SENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+#: What a proxy's refusal of the tunnel says; never its address or credentials.
+_PROXY_REFUSED = (
+    "the proxy in HTTPS_PROXY or ALL_PROXY refused the connection or asked for credentials, "
+    "so nothing reached LeanWarp; check the proxy's address and credentials, then run the "
+    "command again"
+)
 #: Which SDK surface sends requests; the service reads it from the User-Agent.
 Interface = Literal["python", "cli", "mcp"]
 _INTERFACES = frozenset(get_args(Interface))
@@ -635,6 +641,9 @@ class LeanWarpCloud:
             raise UsageError("timeout must be positive and retries must be between zero and five")
         if interface not in _INTERFACES:
             raise UsageError("interface must be python, cli or mcp")
+        self._own_transport: DeadlineTransport | None = None
+        if transport is None:
+            transport = self._own_transport = DeadlineTransport(base_url)
         self._client = httpx.Client(
             base_url=base_url.rstrip("/") + "/",
             headers={
@@ -643,7 +652,7 @@ class LeanWarpCloud:
                 "User-Agent": f"leanwarp-sdk/{__version__} ({interface})",
             },
             timeout=timeout,
-            transport=transport if transport is not None else DeadlineTransport(base_url),
+            transport=transport,
             follow_redirects=False,
             trust_env=False,
         )
@@ -655,6 +664,9 @@ class LeanWarpCloud:
         )
         self.base_url = base_url.rstrip("/")
         self._owner: str | None = None
+        # Whether a submission may still ask the server to hold it: not once a held
+        # one was cut, as by a proxy that ends held requests (`_held_submission`).
+        self._holds_submissions = True
         # Proves an account binding was made with this key at this service, so a
         # project can trust its saved account without asking again.
         self._binding_secret = (
@@ -691,6 +703,18 @@ class LeanWarpCloud:
             yield
         finally:
             _ATTEMPT_CHECKS.reset(token)
+
+    def _open_early(self) -> None:
+        """Begin connecting to the API on a thread, so a request soon after does not
+        wait for it (see `DeadlineTransport.open_early`). It sends nothing; a transport
+        the caller gave is left alone."""
+        if self._own_transport is not None:
+            self._own_transport.open_early(self._timeout)
+
+    def _drop_early(self) -> None:
+        """Close a connection `_open_early` began that no request took."""
+        if self._own_transport is not None:
+            self._own_transport.drop_early()
 
     def close(self) -> None:
         self._client.close()
@@ -1146,11 +1170,11 @@ class LeanWarpCloud:
             return current
 
     def environment(self, environment_id: str) -> dict[str, Any]:
-        return self._request("GET", f"environments/{quote(environment_id, safe='')}")
+        return self._request("GET", f"environments/{_segment(environment_id)}")
 
     def environment_base(self, environment_id: str) -> dict[str, Any]:
         """The file list of the project's base an environment was built from."""
-        return self._request("GET", f"environments/{quote(environment_id, safe='')}/base")
+        return self._request("GET", f"environments/{_segment(environment_id)}/base")
 
     def environments(self) -> dict[str, Any]:
         """Every environment of this account, oldest first: the service's pages, each
@@ -1181,7 +1205,7 @@ class LeanWarpCloud:
         """Retry a failed or cancelled build, naming the attempt it failed in."""
         return self._request(
             "POST",
-            f"environments/{quote(environment_id, safe='')}/retry",
+            f"environments/{_segment(environment_id)}/retry",
             body={"attempt_id": attempt_id},
             idempotency_key=uuid4().hex,
         )
@@ -1189,7 +1213,7 @@ class LeanWarpCloud:
     def cancel_environment(self, environment_id: str, attempt_id: str) -> dict[str, Any]:
         return self._request(
             "POST",
-            f"environments/{quote(environment_id, safe='')}/cancel",
+            f"environments/{_segment(environment_id)}/cancel",
             body={"attempt_id": attempt_id},
             retry=True,
         )
@@ -1203,7 +1227,7 @@ class LeanWarpCloud:
         ``affected_workspaces`` when it gives one. Returns the deletion."""
         return self._request(
             "DELETE",
-            f"environments/{quote(environment_id, safe='')}"
+            f"environments/{_segment(environment_id)}"
             f"?{urlencode({'expected_workspaces': expected_workspaces})}",
         )
 
@@ -1693,10 +1717,15 @@ class LeanWarpCloud:
         path = f"workspaces/{_segment(workspace_id)}/operations?{urlencode(query)}"
         return self._request("GET", path)
 
-    def workspace_usage(self, workspace_id: str) -> dict[str, Any]:
+    def workspace_usage(
+        self, workspace_id: str, *, deadline: float | None = None, retry: bool | None = None
+    ) -> dict[str, Any]:
         """Each history cap with its current use; finished work makes room after an hour
-        (a day for a batch)."""
-        return self._request("GET", f"workspaces/{_segment(workspace_id)}/usage")
+        (a day for a batch). ``deadline`` and ``retry`` are as for every request (see
+        ``_request``)."""
+        return self._request(
+            "GET", f"workspaces/{_segment(workspace_id)}/usage", deadline=deadline, retry=retry
+        )
 
     def sync_files(
         self,
@@ -1771,12 +1800,14 @@ class LeanWarpCloud:
         idempotency_key: str | None = None,
         deadline: float | None = None,
         wait_seconds: float = 0,
+        _retry: bool | None = None,
     ) -> dict[str, Any]:
         """Upload changed sources and submit an operation on the revision they create.
 
         One request in place of ``sync_files`` and then ``submit``. The response is
         ``{"workspace_id", "revision", "operation"}``. With ``wait_seconds`` (at most
         20), the server holds it until the operation ends, as ``operation`` does.
+        ``_retry`` is as `_request` takes it.
         """
         if not 0 <= wait_seconds <= MAX_SERVER_WAIT_SECONDS:
             raise UsageError(f"wait_seconds must be between 0 and {MAX_SERVER_WAIT_SECONDS:g}")
@@ -1803,7 +1834,50 @@ class LeanWarpCloud:
             idempotency_key=idempotency_key or uuid4().hex,
             deadline=deadline,
             hold_seconds=wait_seconds,
+            retry=_retry,
         )
+
+    def _held_submission(
+        self,
+        held: Callable[[], dict[str, Any]],
+        unheld: Callable[[], dict[str, Any]],
+        before_resend: Callable[[], None],
+    ) -> dict[str, Any]:
+        """A submission the server holds until its operation ends (``held``, sent once),
+        or else the same request, with the same key, without the hold (``unheld``).
+
+        The same key names the same operation, so the resend never pays twice. It is
+        sent at once after a refusal to hold, such as a full held lane's 503, or a
+        failure on the way, ``before_resend`` first when the held one may have
+        reached the service. A held request cut short there, by a timeout or a
+        gateway's 502 or 504, is never sent with a hold again: no later submission of
+        this client asks for one. Without the hold, a submission is resent as any is.
+        """
+        if not self._holds_submissions:
+            return unheld()
+        try:
+            return held()
+        except LeanWarpTransportError as failure:
+            if not failure.retryable:
+                # A proxy's refusal: the same request without the hold meets it too.
+                raise
+            # Whether the held request may have taken effect.
+            reached = not isinstance(failure.__cause__, _NOT_SENT)
+            cut = failure.timed_out and reached
+        except LeanWarpCloudError as error:
+            if not error.retryable:
+                raise
+            reached = error.code not in UNREAD_CODES
+            cut = error.status in {502, 504}
+        if cut:
+            self._holds_submissions = False
+        if reached:
+            before_resend()
+        try:
+            return unheld()
+        except LeanWarpCloudError as error:
+            error.resent = error.resent or reached
+            raise
 
     def operation(
         self, operation_id: str, *, deadline: float | None = None, wait_seconds: float = 0
@@ -2292,9 +2366,10 @@ class LeanWarpCloud:
 
         A code may add ``"target": {"context": ..., "statement": ..., "declaration":
         ...}``: the proof must then prove that statement, checked by the checker,
-        and an accepted entry carries its ``receipt`` (strict only). Without one,
-        ``ok`` means the source compiles, its declarations pass the kernel and it
-        uses no extra axioms, not that it proves what you meant.
+        and an accepted entry carries its ``receipt`` (strict only). Without one, a
+        strict ``ok`` means the source compiles, its declarations pass the kernel and
+        it uses no extra axioms, and a draft one only that Lean found no errors; not
+        that it proves what you meant.
         """
         if not 1 <= len(codes) <= MAX_BATCH_PROOFS:
             raise UsageError(f"verify_batch takes 1 to {MAX_BATCH_PROOFS} proofs")
@@ -2355,6 +2430,9 @@ class LeanWarpCloud:
             try:
                 operation = self._read_operation(operation_id, deadline, hold, retry=False)
             except LeanWarpTransportError as failure:
+                if not failure.retryable:
+                    # A proxy's refusal: polling again meets it again.
+                    raise
                 # Some proxies end held reads before the API does; poll from then on.
                 use_held_reads = use_held_reads and not failure.timed_out
                 missed += 1
@@ -2499,14 +2577,16 @@ class LeanWarpCloud:
         content = None
         if body is not None:
             try:
-                encoded = json.dumps(
+                content = json.dumps(
                     body, ensure_ascii=False, allow_nan=False, separators=(",", ":")
-                )
+                ).encode("utf-8")
+            except UnicodeEncodeError as error:
+                # A lone surrogate, as Python reads an argument or file name not in UTF-8.
+                raise UsageError("a request holds text that is not valid UTF-8") from error
             except ValueError as error:
                 raise UsageError(
                     "a request holds NaN or infinity, which JSON cannot carry"
                 ) from error
-            content = encoded.encode("utf-8")
             headers["Content-Type"] = "application/json"
         elif raw is not None:
             content = raw
@@ -2563,6 +2643,16 @@ class LeanWarpCloud:
                         slow = min(patience, left)
                         timeout = httpx.Timeout(min(self._timeout, left), read=slow, write=slow)
                 response = self._send(method, path, content, headers, timeout, io_deadline)
+            except httpx.ProxyError as proxy_error:
+                # The proxy answered and refused the tunnel, or asked for credentials
+                # (407): nothing reached LeanWarp, and sending it again changes nothing.
+                _log_attempt(method, resource, "proxy_refused", attempt, started)
+                raise LeanWarpTransportError(
+                    _PROXY_REFUSED,
+                    code="proxy_refused",
+                    retryable=False,
+                    idempotency_key=idempotency_key,
+                ) from proxy_error
             except httpx.TransportError as transport_error:
                 _log_attempt(method, resource, "transport_error", attempt, started)
                 failure = LeanWarpTransportError(
@@ -3034,4 +3124,7 @@ def _set_retention(body: dict[str, Any], retention: Retention | None) -> None:
 def _segment(value: str) -> str:
     if not value or value in {".", ".."} or "/" in value or "\\" in value:
         raise UsageError("identifier must be a nonempty path segment")
-    return quote(value, safe="")
+    try:
+        return quote(value, safe="")
+    except UnicodeEncodeError:
+        raise UsageError("identifier must be valid UTF-8") from None

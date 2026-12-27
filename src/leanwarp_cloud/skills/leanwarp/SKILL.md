@@ -84,7 +84,8 @@ Skip any step that is already done.
    `leanwarp auth login` in their own terminal, then run your command again. It
    opens the dashboard, where they create a key, and asks them to paste it.
    Never ask for the key in chat or pass it as an argument. A running MCP server
-   picks up the new key without a restart. In automation the key comes from
+   picks up the key once the user signs in; after they sign in again with another
+   key, it keeps the old one until it restarts. In automation the key comes from
    `LEANWARP_API_KEY`.
 
 3. **Spending.** `leanwarp budget` (MCP: `budget`) shows available credit and
@@ -98,20 +99,21 @@ Skip any step that is already done.
    - Respect any limit the user or a parent agent gives. For a total the user
      gives for a new workspace, `leanwarp connect --max-spend 2` sets a $2 limit
      that only the account owner can change. Omit the flag on reconnect to keep
-     the saved limit.
+     the saved limit. Each worker start needs `startup_hold_microusd` free under
+     it, so a limit near the hold allows only one start. A new workspace, as after
+     a base change, counts from zero: for a total the user gave for the whole
+     task, pass what is left of it.
    - A key for the whole account that can read, write and execute can set an
      optional task total on a workspace with
      `leanwarp budget set USD [--workspace ID]`, or remove it with
      `leanwarp budget clear [--workspace ID]` (MCP: `set_budget`, in
      microdollars, $1 = 1,000,000, or null to clear). The total includes what
      the workspace has already charged and any active hold, so for $X of work
-     set what it has charged plus $X plus the hold. It cannot override
+     set what it has charged plus $X. It cannot override
      a limit the owner set or reserve credit for one agent. Ask whoever gave you
      a limit before going beyond it.
    - `leanwarp connect --no-build` builds nothing; it needs a base that already
      exists.
-   - Idle workers stop on their own after 10 minutes; `leanwarp stop` stops
-     them sooner.
 
    Within the budget the user or parent gives, use LeanWarp to the best of your
    abilities to reach the user's goal.
@@ -163,7 +165,7 @@ Skip any step that is already done.
 | List a file's declarations and their dependencies | `declarations FILE` | `extract_decls` |
 | See how a declaration uses each dependency, which module provides it, and the axioms behind it | `declarations FILE --name NAME …` | `extract_decls(names=[…])` |
 | **Data about many declarations** | | |
-| Run a Lean program over many built modules, such as `Mathlib.Order.*`, or list what each declares | `analyze FILE.lean MODULE …`, `analyze exports MODULE …` | `analyze`, then `analysis_records` |
+| Run a Lean program over many built modules, such as `Mathlib.Order.*`, or list what each declares. For a dependency graph, line ranges or unused declarations, use this, not `lean --run`, `#eval` or a `run_cmd` that writes files | `analyze FILE.lean MODULE …`, `analyze exports MODULE …` | `analyze`, then `analysis_records` |
 | **Final answers** | | |
 | Call a file done: no errors, no `sorry`, no extra axiom | `check FILE` | `check` |
 | Show a proof proves the user's exact statement | `verify FILE --declaration NAME --target STATEMENT` | `verify_target` |
@@ -175,8 +177,10 @@ Skip any step that is already done.
 | Check its libraries, as `lake build` builds them, and every file changed since its base | `check --all` (`--no-cache` in CI) | none |
 | Read past operations and their results | `export --output FILE` | `history` |
 
-Lines and columns are 1-based and count characters. `holes` gives valid
-positions: pass an entry's `start_line` and `start_column` unchanged. Run
+Positions you pass, and those LeanWarp gives (`holes`, `source_range`), are
+1-based and count characters; Lean's own messages (`Foo.lean:3:8`) and their
+`raw.pos` count columns from 0, so add 1 to such a column to pass it. `holes` gives
+valid positions: pass an entry's `start_line` and `start_column` unchanged. Run
 `leanwarp COMMAND --help` for a command's options.
 
 ## Examples
@@ -242,16 +246,23 @@ leanwarp check --all                             # strict; reuses passes it reco
   as they are, and give `--declaration` the full name, with any namespace.
 - The context file (MCP: `target_context`) holds the target's imports and
   definitions: imports LeanWarp serves, such as ready-built Mathlib, and
-  definitions you supply directly. It cannot import the project's own modules.
-  Leave it out when the statement needs only core Lean.
+  definitions you supply directly. It cannot import the project's own modules,
+  but the file you verify can. Leave it out when the statement needs only
+  `Init`. If the answer is `rejected` with `policy`, see "Verification policy" in
+  the reference. Verify several theorems with one call each, on the warm worker.
 - Never weaken the statement or the context to make a proof pass.
 - `verify` cannot check a statement whose context would need the project's own
-  modules, or a proof or context that reaches packages built for this account
-  (`rejected` with `failure.kind` `unchecked_packages`, on every Lean version).
-  Then run a strict `check`, report its actual verdict, and say that LeanWarp
-  did not verify the exact statement.
+  modules, or a context that reaches packages built for this account (`rejected`
+  with `failure.kind` `unchecked_packages`, on every Lean version): nothing shows
+  their compiled files match their source. The proof may use them, and the
+  checker re-checks them with Lean's kernel, except on a worker that can't
+  (`unchecked_packages` again). When `verify` can't check it, run a strict
+  `check`, report its actual verdict, and say that LeanWarp did not verify the
+  exact statement.
 - In a batch, an entry without a target is `ok` when it only compiles soundly
   (`theorem x : True := trivial` is `ok`), which says nothing about the intended
+  statement. In a draft batch, `ok` means only that Lean found no errors: a
+  `sorry` or an extra axiom passes. Only a strict entry with a target checks the
   statement.
 
 ## Timing
@@ -264,13 +275,17 @@ pass `detail="full"`):
 - `worker_ms`: getting a ready worker; small when one was running. After a stop, a
   new worker can start from a saved copy with its libraries ready (`start_kind`
   `copy`). A `cold` start is slower: no copy was ready or could be used, as on a new
-  environment's first start.
-- `local_imports_ms`: building the project's own files this one imports. The worker
-  keeps what it built, so an edit to a file that many modules import costs the most.
+  environment's first start. It says nothing about the project; if starts stay cold,
+  send their operation IDs with `leanwarp feedback`.
+- `local_imports_ms`: preparing the project's own files this one imports, and
+  building those that changed, so it is a few seconds even when
+  `local_imports_rebuilt` is 0. The worker keeps what it built, so an edit to a file
+  that many modules import costs the most.
   A strict check also builds an unchanged import again if its code, or that of a
   project file it imports, could read another file (`#eval`, `include_str`, its own
   macros, elaborators or tactics). A new worker builds again what changed since the
-  base.
+  base. Plain files have no base: a new worker builds again every project file the
+  checked one imports.
 - `elaboration_ms`: Lean's own work on the file, the part to compare with a local
   `lean` run. That run loads its imports every time; `imports_ms` is that part here.
 - `export_ms` and `checker_ms`: a strict check's independent second check, which a
@@ -288,7 +303,9 @@ returns it. Read `success` first:
 | `false` | `false` | `4` | No verdict. With `status` `partial`: no error so far | Read `status` below |
 | `null` | `null` | `3` | Still running | Run `leanwarp wait` (MCP `wait`) until it ends; never submit it again (from `connect`: run the same `connect` again instead) |
 
-Exit `2` means the command could not run: its JSON has `error` (a stable code),
+A failed operation (`state` `failed`, exit `4`) has no `status`: read
+`error_code` and `error_message`, and retry it once when `retryable` is true. Exit
+`2` means the command could not run: its JSON has `error` (a stable code),
 `message` and `retryable`.
 
 **A check's or verification's `status`** (in `result.result`, and per entry of
@@ -297,8 +314,9 @@ a batch):
 - `ok`: accepted. For a strict check or `verify`, by Lean's kernel in
   LeanWarp's checker. For a draft check (`strict: false`), `ok` only means it
   compiles: it may still contain `sorry`.
-- `error`: Lean's errors, in `diagnostics`. If the project sets
-  `warningAsError`, treat warnings in an `ok` result as errors.
+- `error`: Lean's errors, in `diagnostics`. If the file's library sets
+  `warningAsError`, a warning other than a draft's `sorry` fails the file:
+  `rejected`, with `failure.kind` `warning_as_error`.
 - `rejected`: `failure.kind` says why: `axioms` (`sorry`, `admit`,
   `native_decide` or another axiom beyond `propext`, `Classical.choice` and
   `Quot.sound`), `kernel`, `policy`, `target_mismatch` (it proves another
@@ -308,7 +326,8 @@ a batch):
   environment built that LeanWarp could not check independently, as on every Lean
   version before 4.32. It is not a pass, and changing the proof will not help: tell
   the user which packages `unchecked_packages.packages` names. `verify` answers
-  `rejected` instead, with `failure.kind` `unchecked_packages`, on every version.
+  `rejected` instead, with `failure.kind` `unchecked_packages`, when the context
+  reaches them, or the proof on a worker that can't re-check them.
 - `partial`: the answer to `check --draft --through`, which you asked to stop early.
   It is never a pass, and there is nothing to retry. Exit `4`: no error from the top of
   the file to `coverage.through_line`. Exit `1`: there is one, in `diagnostics`.
@@ -317,7 +336,8 @@ a batch):
   checked instead, and you get an ordinary draft result: `ok` (exit `0`) or `error`.
 - No verdict: `timeout`, `infrastructure_failure` or `not_checked`. Retry the
   same command when `failure.retryable` is true, and never change the proof
-  because of it. A `timeout` that is not retryable would only time out again at the same
+  because of it. For `failure.kind` `time_limit`, raise or drop any
+  `--execution-timeout` you gave: the same limit runs out the same way. A `timeout` that is not retryable would only time out again at the same
   limit: give it a longer one (`leanwarp check FILE --file-timeout 300`,
   or `--proof-timeout 300` for a batch proof), and if it is `timeout` again,
   change the proof. Two kinds that are not retryable need a source
@@ -354,7 +374,8 @@ a batch):
     elsewhere in the declaration, listed in `file_errors`, fails every tactic.
   - `timed_out`: says nothing about the tactic; `--tactic-timeout 60000` gives it a minute,
     the most there is.
-  - `unavailable`: no answer; act on `reason`. Never read it as no goals left.
+  - `unavailable`: no answer; act on `reason`. Never read it as no goals left. For
+    a file with CRLF line ends, leave `--goals` out, or convert the file to LF.
 - `try-tactics` without `--goals`: `success: true` only means the tactics ran too;
   each tactic has an `outcome` instead, `closed_proof`,
   `open_proof_state`, `tactic_error`, `timeout` or `rejected`, and no goals.
@@ -367,8 +388,9 @@ a batch):
   declaration's axioms. It is not a verdict; `check` and `verify` are.
 - `suggest`: `closed` means a tactic closed that hole and passed the recheck.
   `verification` `declaration` is an editing aid, not a verdict. `not_closed`: no
-  tactic it tried closed the hole. `not_checked`: none could be tried, so there is
-  no verdict (exit `4`); `failure` says why.
+  tactic it tried closed the hole; when every one it tried timed out, that is no
+  verdict (exit `4`). `not_checked`: none could be tried, so there is no verdict
+  (exit `4`); `failure` says why.
   Try `timed_out_tactics` again with a longer `--tactic-timeout`, one at a time if they
   time out again: a tactic that never stops can use up the others' time.
 - `sorry2lemma`, `have2lemma`, `simplify-proofs`, `repair-proofs`: run `apply`
@@ -377,9 +399,11 @@ a batch):
   stays.
 - `check-files` and `verify-batch`: the batch is `ok`, `failed`, `incomplete`
   or `unchecked_packages`. Retry only the entries whose `failure.retryable` is
-  true. Results keep your order, and each entry's `file` (`check-files`) or
-  `custom_id` (`verify-batch`). If `check-files` lists files in `not_sent`, run
-  `wait`, then `check-files` again with those.
+  true. Full results keep your order; compact ones (MCP's default) lead with
+  failures and may leave rows out, so match entries by `file` (`check-files`) or
+  `custom_id` (`verify-batch`), never by position. If `check-files` lists files in `not_sent`,
+  `stopped` says why and which files to check again. Run `wait` first only if an
+  operation is still running.
 - `lean_options_ignored` names Lean options the project's lakefile sets that the
   file was checked without: `lake build` may reject a file that passes so.
 - `lean_options_note` says the SDK could not read the lakefile's options, so the
@@ -393,10 +417,9 @@ a batch):
 ## Stop
 
 When the task is finished, run `leanwarp stop`. A running operation must
-finish, or be cancelled with `leanwarp cancel` and waited for, first. Workers
-bill per second while they run, idle time included. Closing the terminal or
-the SDK client does not stop a worker. Stopping keeps files and results; the
-next operation starts a new worker. Don't stop between steps of the same task.
+finish, or be cancelled with `leanwarp cancel` and waited for, first. Closing
+the terminal or the SDK client does not stop a worker. Stopping keeps files and results; the
+next operation starts a new worker.
 
 A base build you no longer want: `leanwarp cancel` ends it, also from another
 terminal while `connect` waits for it. `stop` does not end a build.
@@ -406,8 +429,9 @@ terminal while `connect` waits for it. `stop` does not end a build.
 A CLI error has `error` (a stable code), `message` and, for LeanWarp's own
 errors, `retryable`; through MCP the error text starts with the code. Follow
 `message`. If `retryable` is true, run the same command again (after
-`retry_after` seconds, if given); if it fails again, tell the user. The
-reference covers every code.
+`retry_after` seconds, if given), or for a failed build `leanwarp connect
+--retry`; if it fails again, tell the user. The reference covers the codes you
+are most likely to see; any other message says what to do.
 
 | You see | Do this |
 | --- | --- |
@@ -421,14 +445,13 @@ reference covers every code.
 | `base.changed` naming only `LeanWarp` | LeanWarp was updated, not the user's files: the project needs rebuilding with `connect --new-base` and the original libraries |
 | `leanwarp_budget_exceeded`, `leanwarp_insufficient_credit`, or a build's `budget_exceeded` or `insufficient_credit` | A money stop: never retry it as it is. Keep finished results and tell the user what was not checked and what stopped it: `money_stop`, `scope` on a refusal or `error_scope` on an operation. Ask whoever controls that limit or credit. Never switch keys or folders to continue; once allowed, resume only the unfinished work |
 | `operation_running` | Wait for the running operation. Use `leanwarp wait` only if it is this project's latest operation |
-| `workspace_busy` | An operation is running in the workspace, or its worker is starting or stopping; `stop` and `delete` answer it too, from this folder as well. Wait for the operation (`leanwarp wait`) or cancel it (`leanwarp cancel`), then run the command again; a worker that is starting or stopping needs only a moment |
+| `workspace_busy` | An operation is running in the workspace, or its worker is starting or stopping; `stop` and `delete` answer it too, from this folder as well. Wait for the operation (`leanwarp wait`) or cancel it (`leanwarp cancel`), then run the command again. An operation sent while the worker stops waits for its cleanup, often 10 to 30 seconds, and `timing` does not count that wait |
 | `connect_timeout` | Only the wait ended: run the same `leanwarp connect` again |
 | `source_storage_limit_exceeded`, or `workspace_limit_exceeded`, `environment_limit_exceeded` or `build_limit` from `connect` | An account limit, and nothing was charged for it. Only `build_limit` frees by itself, as a build ends. Tell the user; never delete workspaces or environments yourself |
 
 Never edit `lean-toolchain` or `lake-manifest.json`, and never run
 `lake update` (it can change the versions the project pins): ask the user to.
-Never build with Lake,
-never delete or move the user's files, and never pass `leanwarp prune
+Never delete or move the user's files, and never pass `leanwarp prune
 --confirm` before the user has seen its list and agreed.
 
 ## When LeanWarp gets in your way

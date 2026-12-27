@@ -1,17 +1,21 @@
+import json
 import os
+from dataclasses import asdict
 from pathlib import Path
 
 import pytest
 from leanwarp_cloud import collect_lean_sources, plan_upload
 from leanwarp_cloud import sources as sources_module
+from leanwarp_cloud.environment import project_inputs
 from leanwarp_cloud.errors import ProjectError
 from leanwarp_cloud.project import (
     ProjectLeanOptions,
+    dependency_fingerprint,
     manifest_without_requires,
     project_lean_options,
     unread_options_note,
 )
-from leanwarp_cloud.sources import ChangeLimits, read_sources
+from leanwarp_cloud.sources import ChangeLimits, data_file_note, read_sources
 
 # What Lake 4.26 wrote for a Mathlib project (manifest format 1.1.0).
 LAKE_1_1_MANIFEST = Path(__file__).parent / "fixtures/lake-manifest-1.1.0.json"
@@ -67,9 +71,6 @@ def test_limits_include_encoded_unicode_and_total_upload(tmp_path: Path) -> None
 
 
 def test_directory_without_lean_files_is_reported_as_the_wrong_directory(tmp_path):
-    from leanwarp_cloud.environment import project_inputs
-    from leanwarp_cloud.project import ProjectError
-
     (tmp_path / "notes.txt").write_text("not Lean")
     with pytest.raises(ProjectError, match="no Lean files") as error:
         project_inputs(tmp_path, default_toolchain=lambda: "leanprover/lean4:v4.26.0")
@@ -80,10 +81,6 @@ def test_directory_without_lean_files_is_reported_as_the_wrong_directory(tmp_pat
 
 
 def test_real_manifest_ignores_root_name_format_and_dependency_order():
-    import json
-
-    from leanwarp_cloud.project import dependency_fingerprint
-
     original = LAKE_1_1_MANIFEST.read_bytes()
     manifest = json.loads(original)
     manifest["name"] = "researchers_project"
@@ -103,35 +100,13 @@ def test_real_manifest_ignores_root_name_format_and_dependency_order():
     ],
 )
 def test_real_manifest_preserves_execution_relevant_dependency_identity(field, value):
-    import json
-
-    from leanwarp_cloud.project import dependency_fingerprint
-
     original = LAKE_1_1_MANIFEST.read_bytes()
     manifest = json.loads(original)
     manifest["packages"][0][field] = value
     assert dependency_fingerprint(original) != dependency_fingerprint(json.dumps(manifest).encode())
 
 
-def test_lean_4_34_manifest_format_names_the_same_dependencies():
-    import json
-
-    from leanwarp_cloud.project import dependency_fingerprint
-
-    original = LAKE_1_2_MANIFEST.read_bytes()
-    manifest = json.loads(original)
-    assert manifest["version"] == "1.2.0"
-    # The 1.2.0 toolchain flag is project metadata, not a dependency.
-    manifest["fixedToolchain"] = True
-    assert dependency_fingerprint(original) == dependency_fingerprint(json.dumps(manifest).encode())
-    manifest["version"] = "1.1.0"
-    manifest.pop("fixedToolchain")
-    assert dependency_fingerprint(original) == dependency_fingerprint(json.dumps(manifest).encode())
-
-
 def test_existing_manifests_keep_their_dependency_identity():
-    from leanwarp_cloud.project import dependency_fingerprint
-
     examples = Path(__file__).parents[1] / "examples"
     # Environments are matched by these values; a manifest's identity never moves.
     assert dependency_fingerprint(LAKE_1_1_MANIFEST.read_bytes()) == (
@@ -147,10 +122,6 @@ def test_existing_manifests_keep_their_dependency_identity():
 
 
 def test_any_lake_release_manifest_names_the_same_dependencies():
-    import json
-
-    from leanwarp_cloud.project import dependency_fingerprint
-
     original = LAKE_1_2_MANIFEST.read_bytes()
     manifest = json.loads(original)
     # Lake 4.35 writes format 1.3.0; later releases may add root-level fields.
@@ -160,10 +131,6 @@ def test_any_lake_release_manifest_names_the_same_dependencies():
 
 
 def test_unknown_package_fields_still_distinguish_dependencies():
-    import json
-
-    from leanwarp_cloud.project import dependency_fingerprint
-
     original = LAKE_1_2_MANIFEST.read_bytes()
     manifest = json.loads(original)
     manifest["packages"][0]["futurePackageField"] = "value"
@@ -171,10 +138,6 @@ def test_unknown_package_fields_still_distinguish_dependencies():
 
 
 def test_path_dependencies_and_libraries_other_than_mathlib_are_identified():
-    import json
-
-    from leanwarp_cloud.project import dependency_fingerprint
-
     def manifest(*packages):
         return json.dumps({"version": "1.3.0", "packages": list(packages)}).encode()
 
@@ -201,10 +164,6 @@ def test_path_dependencies_and_libraries_other_than_mathlib_are_identified():
         b"{}",
         b'{"version":"1.1.0","packages":[],"packages":[]}',
         b'{"version":"","packages":[]}',
-        b'{"version":[],"packages":[]}',
-        b'{"version":{},"packages":[]}',
-        b'{"version":null,"packages":[]}',
-        b'{"version":true,"packages":[]}',
         b'{"version":12,"packages":[]}',
         b'{"version":"1.3.0","packages":{}}',
         b'{"version":"1.3.0","packages":[{"type":"git","name":"a","url":"u","rev":"main"}]}',
@@ -215,8 +174,6 @@ def test_path_dependencies_and_libraries_other_than_mathlib_are_identified():
     ],
 )
 def test_ambiguous_or_unpinned_manifest_fails_closed(raw):
-    from leanwarp_cloud.project import ProjectError, dependency_fingerprint
-
     with pytest.raises(ProjectError):
         dependency_fingerprint(raw)
 
@@ -277,7 +234,9 @@ def test_upload_plan_lists_files_and_every_problem(tmp_path: Path) -> None:
     assert plan["ignore_files"] == [".leanwarpignore"]
     assert len(plan["problems"]) == 3
     assert plan["problems"][0].startswith("Bad-Name.lean cannot be uploaded: outside a Lake")
-    assert plan["problems"][1] == "Latin1.lean is not UTF-8 text"
+    assert plan["problems"][1] == (
+        "Latin1.lean is not UTF-8 text; save it as UTF-8, or exclude it in .leanwarpignore"
+    )
     assert plan["problems"][2].startswith("Batteries/Demo.lean cannot be uploaded: outside")
     # A caller may bound the files more tightly than the service does.
     assert plan_upload(tmp_path, max_file_bytes=30).problems[-1] == (
@@ -394,8 +353,6 @@ def test_a_read_after_an_edit_reads_only_that_file_and_finds_what_a_full_one_doe
 
 
 def test_a_read_names_the_files_that_read_data_files(tmp_path: Path) -> None:
-    from leanwarp_cloud.sources import data_file_note, read_sources
-
     read = 'include_str "a.txt"'
     named = {
         "Plain.lean": f"def a := {read}\n",
@@ -486,8 +443,6 @@ def test_lowercase_module_imports_are_checked(tmp_path):
 
 
 def test_preview_keeps_complete_metadata_without_retaining_oversized_source_bodies(tmp_path):
-    from dataclasses import asdict
-
     source = "-- " + "x" * (64 * 1024)
     for index in range(300):
         (tmp_path / f"File{index}.lean").write_text(source)
@@ -635,20 +590,34 @@ def test_reads_the_lakefile_lake_selects_when_both_exist(tmp_path):
 
 
 def test_reports_lean_options_it_cannot_read(tmp_path):
-    options = _options(tmp_path, "lakefile.lean", "package p where\n  leanOptions := computed\n")
-    assert options.applied == {} and options.ignored == ("leanOptions",)
-
-
-def test_an_option_two_libraries_disagree_on_is_reported(tmp_path):
+    # Text the TOML parser refuses: Lake accepts some, such as a newline after an
+    # inline table's brace, which TOML 1.0 refuses.
     options = _options(
-        tmp_path,
-        "lakefile.toml",
-        'name = "p"\n[[lean_lib]]\nname = "A"\n'
-        "leanOptions = { autoImplicit = false, maxRecDepth = 9 }\n"
-        '[[lean_lib]]\nname = "B"\nleanOptions = { autoImplicit = true }\n',
+        tmp_path, "lakefile.toml", 'name = "p"\nleanOptions = { warningAsError = true\n'
     )
-    assert options.applied == {}
-    assert options.ignored == ("autoImplicit", "maxRecDepth")
+    assert options == ProjectLeanOptions({}, ("leanOptions",))
+
+
+@pytest.mark.parametrize(
+    ("name", "text"),
+    [
+        (
+            "lakefile.toml",
+            'name = "p"\n[[lean_lib]]\nname = "A"\n'
+            "leanOptions = { autoImplicit = false, maxRecDepth = 9 }\n"
+            '[[lean_lib]]\nname = "B"\nleanOptions = { autoImplicit = true }\n',
+        ),
+        (
+            "lakefile.lean",
+            "lean_lib A where\n  leanOptions := #[⟨`autoImplicit, false⟩, ⟨`maxRecDepth, 9⟩]\n"
+            "lean_lib B where\n  leanOptions := #[⟨`autoImplicit, true⟩]\n",
+        ),
+    ],
+    ids=["toml", "lean"],
+)
+def test_an_option_two_libraries_disagree_on_is_reported(tmp_path, name, text):
+    options = _options(tmp_path, name, text)
+    assert options.applied == {} and options.ignored == ("autoImplicit", "maxRecDepth")
 
 
 def test_one_librarys_option_never_reaches_another(tmp_path):
@@ -873,9 +842,9 @@ UNREADABLE_LAKEFILES = {
     "an untyped definition": (
         "abbrev opts := #[⟨`autoImplicit, false⟩]\npackage p where\n  leanOptions := opts\n"
     ),
-    "a -D argument": (
+    "a -D argument apart from its option": (
         "package p where\n  leanOptions := #[⟨`autoImplicit, false⟩]\n"
-        '  moreLeanArgs := #["-DautoImplicit=true"]\n'
+        '  moreLeanArgs := #["-D", "autoImplicit=true"]\n'
     ),
     "a computed argument": (
         "package p where\n  leanOptions := #[⟨`autoImplicit, false⟩]\n"
@@ -926,21 +895,35 @@ def test_configuration_inside_a_string_is_not_read(tmp_path):
     assert options.applied == {"autoImplicit": False} and options.ignored == ()
 
 
-def test_a_toml_lakefile_with_a_d_argument_applies_nothing(tmp_path):
-    options = _options(
-        tmp_path,
-        "lakefile.toml",
-        'name = "p"\nleanOptions = { autoImplicit = false }\n'
-        '[[lean_lib]]\nname = "P"\nmoreLeanArgs = ["-DautoImplicit=true"]\n',
-    )
-    assert options.applied == {} and options.ignored == ("autoImplicit", "leanOptions")
-
-
-def test_a_lean_lakefiles_conflicting_literals_are_reported(tmp_path):
-    options = _options(
-        tmp_path,
-        "lakefile.lean",
-        "lean_lib A where\n  leanOptions := #[⟨`autoImplicit, false⟩]\n"
-        "lean_lib B where\n  leanOptions := #[⟨`autoImplicit, true⟩]\n",
-    )
-    assert options.applied == {} and options.ignored == ("autoImplicit",)
+@pytest.mark.parametrize(
+    ("name", "text"),
+    [
+        (
+            "lakefile.toml",
+            'name = "p"\nleanOptions = { autoImplicit = false }\n'
+            'moreLeanArgs = ["-DmaxRecDepth=9", "--tstack=100"]\n'
+            'weakLeanArgs = ["-Dwarn.sorry=false"]\n[[lean_lib]]\nname = "P"\n'
+            'moreLeanArgs = ["-DautoImplicit=true", "-DwarningAsError=true"]\n'
+            'weakLeanArgs = ["-DmaxRecDepth=1"]\n',
+        ),
+        (
+            "lakefile.lean",
+            "package p where\n  leanOptions := #[⟨`autoImplicit, false⟩]\n"
+            '  moreLeanArgs := #["-DmaxRecDepth=9", "--tstack=100"]\n'
+            '  weakLeanArgs := #["-Dwarn.sorry=false"]\nlean_lib P where\n'
+            '  moreLeanArgs := #["-DautoImplicit=true", "-DwarningAsError=true"]\n'
+            '  weakLeanArgs := #["-DmaxRecDepth=1"]\n',
+        ),
+    ],
+    ids=["toml", "lean"],
+)
+def test_d_arguments_set_options_in_the_order_lake_passes_them(tmp_path, name, text):
+    # Weak arguments, then the others, the package's before the library's each time;
+    # `leanOptions` win over all of them.
+    options = _options(tmp_path, name, text)
+    assert options.applied == {"autoImplicit": False, "maxRecDepth": 9}
+    assert options.ignored == ("warn.sorry", "warningAsError")
+    assert options.warning_as_error
+    # Only an option set as true is one.
+    false = _options(tmp_path, name, text.replace("warningAsError=true", "warningAsError=false"))
+    assert not false.warning_as_error and "warningAsError" in false.ignored

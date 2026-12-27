@@ -546,12 +546,16 @@ def _calls():
         lambda: cloud.create_workspace("b", max_spend_microusd=-1),
         lambda: cloud.submit("w", "check", expected_revision=1, payload={}, timeout_seconds=0),
         lambda: cloud.submit("w", "check", expected_revision=1, payload={"x": float("nan")}),
+        # A file name or an argument that is not UTF-8, as Python reads it.
+        lambda: cloud.submit("w", "check", expected_revision=1, payload={"file": "a\udcff.lean"}),
+        lambda: cloud.workspace("w\udcff"),
+        lambda: cloud.environment("e\udcff"),
         lambda: usd_spending_cap("lots"),
         lambda: cloud.connect_environment(".", base="a/b"),
     ]
 
 
-@pytest.mark.parametrize("index", range(15))
+@pytest.mark.parametrize("index", range(18))
 def test_every_rejected_argument_is_a_typed_usage_error(index):
     from leanwarp_cloud import UsageError
 

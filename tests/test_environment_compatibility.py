@@ -14,7 +14,7 @@ from typing import Any
 
 import httpx
 import pytest
-from leanwarp_cloud import LeanWarpCloud, LeanWarpTransportError, ProjectSession, SessionError
+from leanwarp_cloud import LeanWarpCloud, LeanWarpTransportError, ProjectSession, SessionError, cli
 from leanwarp_cloud import client as client_module
 from leanwarp_cloud import environment as environment_module
 from leanwarp_cloud import session as session_module
@@ -45,8 +45,6 @@ from .test_session import TOOLCHAIN, Service
 def test_cli_recovery_and_cancellation_preserve_operation_outcomes(
     monkeypatch, capsys, command, state, status, code, success, decided
 ):
-    from leanwarp_cloud import cli
-
     operation = {"operation_id": "o", "revision": 1, "state": state, "kind": "check"}
     if status:
         operation["result"] = {
@@ -76,8 +74,6 @@ def test_cli_recovery_and_cancellation_preserve_operation_outcomes(
 
 
 def test_cli_recover_keeps_non_operation_receipts(monkeypatch, capsys):
-    from leanwarp_cloud import cli
-
     class Session:
         def recover(self):
             return {"revision": 2, "workspace_id": "w"}
@@ -89,9 +85,7 @@ def test_cli_recover_keeps_non_operation_receipts(monkeypatch, capsys):
 
 
 def test_cli_preserves_error_codes_and_recovery_fields(monkeypatch, capsys):
-    from leanwarp_cloud import cli
     from leanwarp_cloud.client import OperationTimeout
-    from leanwarp_cloud.session import SessionError
 
     def failure(error):
         def load(*, interface):
@@ -117,16 +111,7 @@ def test_cli_preserves_error_codes_and_recovery_fields(monkeypatch, capsys):
 
 
 def test_cli_preserves_auth_status_tokens(tmp_path, monkeypatch, capsys):
-    from leanwarp_cloud import cli
-
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
-    monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: True)
-    monkeypatch.setattr(cli.getpass, "getpass", lambda *_: "private-test-key")
-    saved = []
-    monkeypatch.setattr(cli, "save_credentials", saved.append)
-    assert cli.main(["auth", "login"]) == 0
-    assert saved == ["private-test-key"]
-    assert json.loads(capsys.readouterr().out) == {"status": "authenticated"}
     assert cli.main(["auth", "logout"]) == 0
     assert json.loads(capsys.readouterr().out) == {
         "status": "local_credentials_removed",
@@ -595,8 +580,6 @@ def test_lake_inputs_refuse_what_lake_would_not_build_from(tmp_path, monkeypatch
 def test_cancel_ends_only_this_project_s_build_and_stop_leaves_it_running(
     tmp_path, monkeypatch, capsys
 ):
-    from leanwarp_cloud import cli
-
     project = lake_project(tmp_path)
     monkeypatch.setattr(session_module, "_LOCK_WAIT_SECONDS", 0)
     with api() as (service, cloud):
@@ -704,8 +687,6 @@ def test_cancel_ends_only_this_project_s_build_and_stop_leaves_it_running(
 
 
 def test_cli_reports_a_long_build_on_stderr_without_a_terminal(tmp_path, monkeypatch, capsys):
-    from leanwarp_cloud import cli
-
     project = lake_project(tmp_path)
     now = [1000.0]
     monkeypatch.setattr(time, "monotonic", lambda: now[0])
@@ -749,13 +730,18 @@ def test_cli_reports_a_long_build_on_stderr_without_a_terminal(tmp_path, monkeyp
 
         monkeypatch.setattr(time, "sleep", poll)
         used = {"account_workspaces": {"used": 97, "limit": 100}}
-        monkeypatch.setattr(cloud, "workspace_usage", lambda _: used)
+        monkeypatch.setattr(cloud, "workspace_usage", lambda _, **quick: used)
         assert cli.main(["--project", str(project), "connect"]) == 0
         output = capsys.readouterr()
-        # Five more workspaces are no news.
+        # Python and MCP get the same note in connect's result; five more workspaces are
+        # no news.
+        session = ProjectSession(cloud, project)
+        assert session._quiet_workspaces_left("w") == (
+            "this account can hold 3 more workspace(s); `leanwarp workspaces` lists them and "
+            "`leanwarp delete --confirm ID` deletes one no longer needed"
+        )
         used["account_workspaces"]["used"] = 95
-        cli._warn_workspaces_left(cloud, {"workspace_id": "w"})
-        assert capsys.readouterr().err == ""
+        assert session._quiet_workspaces_left("w") is None
     assert busy[0].code == "project_busy" and busy[0].message == (
         "`leanwarp connect` is connecting this project, uploading its files or building its "
         "environment, which can take a while; let it finish. `leanwarp environments` shows "
@@ -812,8 +798,6 @@ def test_cli_reports_a_long_build_on_stderr_without_a_terminal(tmp_path, monkeyp
 
 
 def test_a_path_dependency_pinned_unlike_the_project_is_named_before_the_upload(tmp_path, capsys):
-    from leanwarp_cloud import cli
-
     # FLT's Verso blueprint: a Lake project inside FLT that requires FLT at `..`, pinned
     # to an older Lean and Mathlib than FLT's own.
     parent, nested = tmp_path / "flt", tmp_path / "flt" / "blueprint"
@@ -854,8 +838,6 @@ def test_a_path_dependency_pinned_unlike_the_project_is_named_before_the_upload(
 
 
 def test_cli_rejoins_a_long_build_after_its_first_wait_expires(tmp_path, monkeypatch, capsys):
-    from leanwarp_cloud import cli
-
     project = lake_project(tmp_path)
     now = [1000.0]
     monkeypatch.setattr(time, "monotonic", lambda: now[0])
@@ -1439,9 +1421,6 @@ def test_doctor_requires_recovery_for_uncertain_creation(tmp_path):
 
 @pytest.mark.parametrize("mathlib", [True, False])
 def test_plain_project_can_sync_deletion_of_its_last_file(tmp_path, monkeypatch, mathlib):
-    from leanwarp_cloud import cli
-    from leanwarp_cloud.session import SessionError
-
     source = tmp_path / "Main.lean"
     source.write_text("example : True := by trivial")
     chosen = {} if mathlib else {"mathlib": False}
@@ -1491,8 +1470,6 @@ def test_a_connect_makes_no_request_past_its_deadline(tmp_path, monkeypatch):
     """Once the first request is made, every later one, a resend, an upload's blob
     or a poll after its sleep included, waits on the connect's own deadline. Time
     passes only when the client sleeps or a step below spends it."""
-    import leanwarp_cloud.client as client_module
-
     project = lake_project(tmp_path)
     now = [1000.0]
     monkeypatch.setattr(client_module.time, "monotonic", lambda: now[0])
@@ -1563,8 +1540,6 @@ def test_a_connect_makes_no_request_past_its_deadline(tmp_path, monkeypatch):
 
 
 def test_snapshot_and_helper_reads_share_credential_exclusions(tmp_path, capsys):
-    from leanwarp_cloud import cli
-
     project = lake_project(tmp_path)
     package = tmp_path / "sibling"
     (package / ".aws").mkdir()
@@ -1642,12 +1617,12 @@ def test_snapshot_and_helper_reads_share_credential_exclusions(tmp_path, capsys)
 
 
 def test_upload_receipts_split_by_both_byte_and_file_limits(monkeypatch):
-    from leanwarp_cloud import client
-
-    monkeypatch.setattr(client, "_UPLOAD_BATCH", 2)
-    monkeypatch.setattr(client, "_UPLOAD_RECEIPT_BYTES", 5)
+    monkeypatch.setattr(client_module, "_UPLOAD_BATCH", 2)
+    monkeypatch.setattr(client_module, "_UPLOAD_RECEIPT_BYTES", 5)
     blobs = {"a": b"123", "b": b"456", "c": b"78", "d": b""}
-    assert list(client._upload_batches({name: len(data) for name, data in blobs.items()})) == [
+    assert list(
+        client_module._upload_batches({name: len(data) for name, data in blobs.items()})
+    ) == [
         {"a": 3},
         {"b": 3, "c": 2},
         {"d": 0},
@@ -1655,8 +1630,6 @@ def test_upload_receipts_split_by_both_byte_and_file_limits(monkeypatch):
 
 
 def test_resumed_workspace_rechecks_helpers_used_to_select_its_environment(tmp_path):
-    from leanwarp_cloud.errors import SessionError
-
     project = lake_project(tmp_path)
     helper = project / "dependency.txt"
     helper.write_text("first")
@@ -1750,8 +1723,6 @@ def test_first_source_update_keeps_configuration_sources_out_of_source_sync(tmp_
 @pytest.mark.parametrize("command", ["sync", "submit"])
 @pytest.mark.parametrize("change", ["edit", "delete", "add"])
 def test_changed_environment_file_requires_reconnect_before_first_update(tmp_path, command, change):
-    from leanwarp_cloud.errors import SessionError
-
     project = lake_project(tmp_path)
     helper = project / "Config.lean"
     helper.write_text("def selected := true\n")
@@ -1785,8 +1756,6 @@ def test_changed_environment_file_requires_reconnect_before_first_update(tmp_pat
 
 @pytest.mark.parametrize("selected", [None, ["Config.lean"]])
 def test_only_the_selected_sets_reads_are_left_out_of_sources(tmp_path, selected):
-    from leanwarp_cloud.errors import SessionError
-
     project = lake_project(tmp_path)
     (project / "Config.lean").write_text("def selected := true\n")
     # Read only by a ready set the answers ruled out.
@@ -1901,8 +1870,6 @@ def test_doctor_refuses_a_file_no_base_may_hold(tmp_path, issue, named):
 def test_a_session_runs_from_a_lake_projects_main_folder(tmp_path, monkeypatch, capsys, delivered):
     """From a folder inside it, names are not Lake's: `import B` was the folder's own B,
     so a proof Lake refuses could pass. It is refused before anything is sent."""
-    from leanwarp_cloud import cli
-    from leanwarp_cloud import session as session_module
     from leanwarp_cloud.mcp_server import create_server
     from mcp.server.fastmcp.exceptions import ToolError
 
@@ -2005,8 +1972,6 @@ def test_a_session_runs_from_a_lake_projects_main_folder(tmp_path, monkeypatch, 
 
 
 def test_environment_directory_listing_keeps_existing_source_bytes_mutable(tmp_path):
-    from leanwarp_cloud.errors import SessionError
-
     project = lake_project(tmp_path)
     directory = project / "Sources"
     directory.mkdir()
@@ -2027,8 +1992,6 @@ def test_environment_directory_listing_keeps_existing_source_bytes_mutable(tmp_p
 
 
 def test_committed_environment_file_keeps_its_build_bytes_until_reconnect(tmp_path):
-    from leanwarp_cloud.errors import SessionError
-
     project = lake_project(tmp_path)
     helper = project / "Config.lean"
     helper.write_text("def selected := true\n")

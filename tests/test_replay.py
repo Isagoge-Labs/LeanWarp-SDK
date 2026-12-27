@@ -232,7 +232,8 @@ def test_a_request_saved_without_its_default_time_limit_resends_as_the_same(
             )["operation_id"]
         limited = [] if limit is None else ["--execution-timeout", str(limit)]
         command = ["check", "--draft"] if via == "draft" else ["check-files"]
-        cli.main(["--project", str(root), *command, "Main.lean", *limited])
+        # Unheld: a held submission's lost response is resent at once without its hold.
+        cli.main(["--project", str(root), *command, "Main.lean", *limited, "--wait", "0"])
         return json.loads(capsys.readouterr().out.splitlines()[-1]).get("operation_id")
 
     with pytest.raises(LeanWarpTransportError) if via == "python" else contextlib.nullcontext():

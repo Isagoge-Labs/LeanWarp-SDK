@@ -60,7 +60,7 @@ repair or simplification edits complete, with no axiom beyond Lean's own.
 
 ## Set up in three steps
 
-New connections require LeanWarp SDK 0.2.21 or later.
+New connections require LeanWarp SDK 0.2.22 or later.
 
 **1. Install.** In a terminal, with [uv](https://docs.astral.sh/uv/getting-started/installation/):
 
@@ -233,27 +233,9 @@ branches, and only the differences are sent.
 Bases belong to your account and are found by the project's package name, so a
 base may have been built from another project of the same name. If a dependency,
 the configuration or a file the build read differs from the base, `connect` stops
-with `base.changed`, names what differs and builds nothing: the base is another
-folder's of that name, or this project's from before the change. Run `leanwarp stop`
-and `leanwarp disconnect` if connected, then choose; either way is charged from
-prepaid credit:
-
-- `leanwarp connect --base NAME` builds a separate base and leaves the other as it
-  is.
-- `leanwarp connect --new-base`, with `--base NAME` for a base other than `default`,
-  replaces that base for every folder that uses it, another project's of the same
-  name included.
-
-If `changed` names only `LeanWarp`, LeanWarp was updated and your files did not change, so
-there is nothing to choose: after `leanwarp stop` and `leanwarp disconnect` if connected,
-rebuild the base with `leanwarp connect --new-base` (with `--base NAME` for a base other
-than `default`).
-
-Give your `--max-spend` if you set one, and repeat every `--library PACKAGE/TARGET`
-from the original connect. A connect without `--base` always means `default`; a
-refusal names the base this folder last connected with when that is another. End
-an `--ephemeral` workspace with `leanwarp stop --delete` instead: it is never moved
-to another base.
+with `base.changed`, names what differs and builds nothing. A separate or a new base
+is charged from prepaid credit; [Getting started](https://isagoge.in/leanwarp/docs/getting-started#2-choose-a-project)
+gives the steps for each, and for when `changed` names only `LeanWarp`.
 
 A base holds up to 4,096 `.lean` files and 128 MiB, 8 MiB each. The differences are
 limited to 1,024 paths and 4 MiB. For more, email contact@isagoge.in.
@@ -268,62 +250,32 @@ In a Lake project, a draft check (`check --draft`, `check-files --draft`), `insp
 `try-tactics`, `holes` and `proof-states` may
 reuse an older build of an imported file that reads another file as text (such as
 with `include_str`). A strict check, `verify` and every other operation never do.
-
-After an edit, a strict check or `verify` builds again the imports you changed and, of
-the files that import them, those that see a difference, as `lake build` does. In a
-file that begins with `module`, a changed proof or private declaration shows only to
-files that say `import all` or have no `module` line, unless the proof uses other axioms
-than before, which newer Lean releases show to every importer. Any change to a file
-without that line shows to all that import it. Adding, removing or renaming a file
-builds again all that import it. Imports that differ from the base, or import a file you
-edited, may also be built again if their code, or that of a project file or a package built
-for you that they import, could read another file: `include_str`, `#eval`, file access,
-or its own macros, elaborators or tactics. If the target of a `verify` could read one,
-all that differ are.
-
 Files that Lean reads while compiling, such as with `include_str`, are not
-uploaded, so a check that needs one fails with a message saying so.
+uploaded, so a check that needs one fails with a message saying so. The
+[reference](https://isagoge.in/leanwarp/docs/reference#the-base) says which imports
+a strict check or `verify` builds again after an edit.
 
 ### What a build reads
-
-A Git dependency on a repository on your own machine is sent as Lake's checkout
-of it, which must be at the commit the lockfile pins (run `lake build` once).
-Path dependencies Lake copies (`copy = true`) work as they do locally.
 
 If your lakefile reads files outside the project, `connect` answers those reads
 while the build runs, so keep it running until it finishes. It answers only
 inside your path dependencies, except what their ignore files leave out, and the
 directories listed in `.leanwarpread` at the project's top level, one per line
 relative to it (such as `../shared`); any other read stops the connect and names
-the file. Files committed in their git
-repository are read as the commit holds them. Edit any other file the build read
-while `connect` runs and it stops, so you can run it again or commit.
+the file. A sibling path dependency such as `../shared` can be built. If the configuration
+needs to read outside the project when a worker loads it, or the build observes a
+named input two or more levels up, the build stops with
+`configuration_not_reproducible` and names the path.
 
-Workers load the project from `lean-toolchain`, the lakefile,
-`lake-manifest.json` and the files of the project the lakefile read while it was
-built, each kept as the build read it (with what it found absent and each
-directory it listed). The SDK leaves unchanged configuration files in place
-when you check your code. Reconnect if the configuration inputs change.
-The API rejects uploads that overwrite one of those configuration files with
-`sealed_configuration_path`. A sibling path dependency such as `../shared`
-can be built. If the configuration needs to read outside the project when a
-worker loads it, or the build observes a named input two or more levels up,
-the build stops with `configuration_not_reproducible` and names the path.
-
-Each dependency is built as `lake build` of it would build it: its default
-libraries. To build one of its other libraries too, name it with `--library
-package/Target` (repeatable; `libraries=["mathlib/Archive"]` in Python):
-
-```sh
-leanwarp connect --library mathlib/Archive
-```
-
-The package is named as `lake-manifest.json` names it; a library Lake does not
-find there is refused with `unknown_library` before anything is built. The
-libraries are part of the environment, so other ones need `stop`, `disconnect`
-and `connect` again. A check that imports a module from a library the
-environment does not build is refused with an error naming the module, its
-package and the `--library` to add.
+Each dependency's default libraries are built. Name another with `--library
+package/Target` (repeatable; `libraries=["mathlib/Archive"]` in Python), such as
+`leanwarp connect --library mathlib/Archive`. Other libraries change the base:
+run `leanwarp stop` and `leanwarp disconnect`, then `leanwarp connect --library
+package/Target --new-base`, repeating the original `--base` and every other
+`--library`. The new workspace counts spending from zero: for a total the user gave
+for the whole task, pass `--max-spend` with what is left of it. The
+[reference](https://isagoge.in/leanwarp/docs/reference#environments) covers local
+Git dependencies, `copy = true` and the configuration files a build seals.
 
 ### Lean versions
 

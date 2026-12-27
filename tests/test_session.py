@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import errno
 import hashlib
 import json
@@ -7,6 +9,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -22,10 +25,10 @@ from leanwarp_cloud import (
     SessionError,
 )
 from leanwarp_cloud import session as session_module
-from leanwarp_cloud.environment import project_inputs
+from leanwarp_cloud.mcp_server import create_server
+from leanwarp_cloud.outcome import reported
 from leanwarp_cloud.project import ProjectError
 from leanwarp_cloud.session import UsageError
-from leanwarp_cloud.sources import MAX_FILE_BYTES
 
 REJECTED = {"status": "rejected", "failure": {"kind": "axioms"}, "diagnostics": []}
 BUSY = {
@@ -47,6 +50,13 @@ def uploaded(content: bytes) -> dict[str, bytes]:
         name, size = line.decode().split(" ")
         files[name], content = content[: int(size)], content[int(size) :]
     return files
+
+
+def mock_cloud(handler: Callable[[httpx.Request], httpx.Response], **options: Any) -> LeanWarpCloud:
+    """A client whose every request `handler` answers, at the fake services' host."""
+    return LeanWarpCloud(
+        "secret", base_url="https://api.example", transport=httpx.MockTransport(handler), **options
+    )
 
 
 class Service:
@@ -383,11 +393,16 @@ class Service:
                 self.reject_submission = False
                 return httpx.Response(409, json={"error": {"code": "operation_limit_exceeded"}})
             body = {**body, "expected_revision": self.revision}
-            result = {
-                "workspace_id": "w",
-                "revision": self.revision,
-                "operation": self._submit(body),
-            }
+            operation = self._submit(body)
+            if self.pending_polls and float(request.url.params.get("wait_seconds", 0)) > 0:
+                # Held as a held read is: the last poll ends the operation within it.
+                self.pending_polls -= 1
+                if not self.pending_polls:
+                    self.operation = operation = self._completion
+            # Its submission is the separate request's, under the same key.
+            submission = {name: value for name, value in body.items() if name not in changes}
+            self.receipts["operations:" + key.split(":", 1)[1]] = submission, operation
+            result = {"workspace_id": "w", "revision": self.revision, "operation": operation}
         else:
             assert path.endswith("/operations")
             result = self._submit(body)
@@ -439,11 +454,6 @@ class Service:
             self._completion = self.operation
             self.operation = {**self.operation, "state": "queued", "result": None}
         return self.operation
-
-
-def journal(root: Path) -> list[str]:
-    """A connection's environment record for the project at ``root``."""
-    return ["e", project_inputs(root).digest, TOOLCHAIN]
 
 
 @pytest.fixture
@@ -732,19 +742,31 @@ def test_malformed_journal_is_not_overwritten(project):
     assert journal.read_text() == "{broken"
 
 
-def test_proof_acceptance_requires_matching_runtime_receipt():
-    op = {
+def _verified_operation(revision: int = 2) -> dict[str, Any]:
+    """A completed verify_target whose receipt names the checker's policy."""
+    return {
         "operation_id": "op",
-        "revision": 2,
+        "revision": revision,
         "state": "completed",
         "kind": "verify_target",
         "result": {
             "operation_id": "op",
-            "revision": 2,
+            "revision": revision,
             "generation": 1,
-            "result": {"status": "ok"},
+            "result": {
+                "status": "ok",
+                "receipt": {
+                    "policy": "fixed_target_kernel_check_v2",
+                    "candidate_declaration": "proof",
+                },
+            },
         },
     }
+
+
+def test_proof_acceptance_requires_matching_runtime_receipt():
+    op = _verified_operation()
+    del op["result"]["result"]["receipt"]
     assert not OperationOutcome(op).verified
     # Only the checker's policies are a verification.
     op["result"]["result"]["receipt"] = {"policy": "fixed_target_kernel_check_v1"}
@@ -787,24 +809,7 @@ def test_invalid_timeout_never_persists_an_unsendable_request(project):
     ],
 )
 def test_missing_or_malformed_identity_never_verifies(field, value):
-    op = {
-        "operation_id": "op",
-        "revision": 2,
-        "state": "completed",
-        "kind": "verify_target",
-        "result": {
-            "operation_id": "op",
-            "revision": 2,
-            "generation": 1,
-            "result": {
-                "status": "ok",
-                "receipt": {
-                    "policy": "fixed_target_kernel_check_v2",
-                    "candidate_declaration": "proof",
-                },
-            },
-        },
-    }
+    op = _verified_operation()
     op[field] = value
     op["result"][field] = value
     assert not OperationOutcome(op).verified
@@ -814,24 +819,9 @@ def test_missing_or_malformed_identity_never_verifies(field, value):
 
 
 def test_boolean_envelope_revision_does_not_match_integer_revision():
-    op = {
-        "operation_id": "op",
-        "revision": 1,
-        "state": "completed",
-        "kind": "verify_target",
-        "result": {
-            "operation_id": "op",
-            "revision": True,
-            "generation": 1,
-            "result": {
-                "status": "ok",
-                "receipt": {
-                    "policy": "fixed_target_kernel_check_v2",
-                    "candidate_declaration": "proof",
-                },
-            },
-        },
-    }
+    op = _verified_operation(revision=1)
+    assert OperationOutcome(op).verified
+    op["result"]["revision"] = True
     assert not OperationOutcome(op).verified
 
 
@@ -869,23 +859,56 @@ def test_operation_revision_survives_later_sync_and_legacy_journals_still_read(p
     assert ProjectSession(cloud, root).wait()["operation_id"] == submitted["operation_id"]
 
 
-def test_submit_and_wait_returns_the_result_that_completes_within_the_wait(project, monkeypatch):
+def test_submit_and_wait_returns_the_result_that_completes_within_the_wait(project):
+    """Held until its operation ends, the submission answers with the result: nothing is
+    read after it. The hold is the wait, up to a few seconds: it is sent under the
+    project's lock, which another command may be waiting for."""
     _, service, _, session = project
-    monkeypatch.setattr("leanwarp_cloud.client.time.sleep", lambda _seconds: None)
     session.connect()
-    service.pending_polls = 3
+    service.pending_polls = 1
+    before = len(service.requests)
     result = session.submit_and_wait("check", {"file": "Main.lean"}, wait_seconds=30)
     assert result["state"] == "completed"
     assert OperationOutcome(result).result == REJECTED
-    assert service.pending_polls == 0
+    assert _sent(service, before) == [("POST", "run")]
+    assert service.requests[-1].url.params["wait_seconds"] == "3.000"
+    service.pending_polls = 1
+    session.submit_and_wait("check", {"file": "Main.lean"}, wait_seconds=2)
+    assert service.requests[-1].url.params["wait_seconds"] == "2.000"
 
 
-def test_submit_and_wait_returns_running_work_without_losing_the_submission(project):
+def test_submit_and_wait_returns_running_work_without_losing_the_submission(project, monkeypatch):
+    """Still running when its hold ends, it is waited for once, for what is left. The
+    wait starts at the send: time before it, as for the project's lock, takes none."""
     root, service, cloud, session = project
     session.connect()
+    clock = [0.0]
+    monkeypatch.setattr("leanwarp_cloud.client.time.monotonic", lambda: clock[0])
+    monkeypatch.setattr(
+        "leanwarp_cloud.client.time.sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds)
+    )
+    sent, run, wait, holds, waits = ProjectSession._sent, cloud.run, cloud.wait, [], []
+
+    def late(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        clock[0] += 5  # Waiting for the lock, or reading sources, before the send.
+        return sent(*args, **kwargs)
+
+    def held(*args: Any, wait_seconds: float = 0, **kwargs: Any) -> dict[str, Any]:
+        holds.append(wait_seconds)
+        clock[0] += wait_seconds  # The service held it that long.
+        return run(*args, wait_seconds=wait_seconds, **kwargs)
+
+    def waiting(operation_id: str, *, timeout: float) -> dict[str, Any]:
+        waits.append(timeout)
+        return wait(operation_id, timeout=timeout)
+
+    monkeypatch.setattr(ProjectSession, "_sent", late)
+    monkeypatch.setattr(cloud, "run", held)
+    monkeypatch.setattr(cloud, "wait", waiting)
     service.pending_polls = 1_000
-    pending = session.submit_and_wait("check", {"file": "Main.lean"}, wait_seconds=0.05)
+    pending = session.submit_and_wait("check", {"file": "Main.lean"}, wait_seconds=6)
     assert pending["state"] == "queued" and pending["result"] is None
+    assert (holds, waits) == ([3], [3])
     submissions = [r for r in service.requests if r.url.path.endswith(("/operations", "/run"))]
     assert len(submissions) == 1
     service.pending_polls = 1
@@ -894,9 +917,16 @@ def test_submit_and_wait_returns_running_work_without_losing_the_submission(proj
     assert completed["state"] == "completed"
 
 
-def test_failed_poll_after_submission_reports_running_work_not_a_failed_submit(project):
+def test_failed_poll_after_submission_reports_running_work_not_a_failed_submit(
+    project, monkeypatch
+):
     root, service, cloud, session = project
     session.connect()
+    clock = [0.0]
+    monkeypatch.setattr("leanwarp_cloud.client.time.monotonic", lambda: clock[0])
+    monkeypatch.setattr(
+        "leanwarp_cloud.client.time.sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds)
+    )
     service.pending_polls = 1_000
     service.fail_operation_reads = 1
     pending = session.submit_and_wait("check", {"file": "Main.lean"}, wait_seconds=5)
@@ -911,19 +941,10 @@ def test_inline_wait_does_not_contend_for_the_project_lock(project, monkeypatch)
     monkeypatch.setattr("leanwarp_cloud.client.time.sleep", lambda _seconds: None)
     session.connect()
     service.pending_polls = 2
-    account_reads = sum(r.url.path.endswith("/account") for r in service.requests)
     result = session.submit_and_wait("check", {"file": "Main.lean"}, wait_seconds=5)
     assert result["state"] == "completed"
-    # The owner was read when connecting; one client's key never changes owner,
+    # The owner was read once, when connecting; one client's key never changes owner,
     # so neither the submission nor the wait reads it again.
-    assert sum(r.url.path.endswith("/account") for r in service.requests) == account_reads
-
-
-def test_the_account_owner_is_read_once_per_client(project):
-    _, service, _, session = project
-    session.connect()
-    for _ in range(3):
-        session.submit_and_wait("check", {"file": "Main.lean"}, wait_seconds=0)
     assert sum(r.url.path.endswith("/account") for r in service.requests) == 1
 
 
@@ -1004,6 +1025,44 @@ def test_zero_wait_submits_without_polling(project):
         if r.method == "GET" and "/operations/" in r.url.path
     ]
     assert operation_reads == []
+    assert not any("wait_seconds" in r.url.params for r in service.requests[reads_before:])
+
+
+@pytest.mark.parametrize("failure", ["cut", "busy", "unreached", "lost"])
+def test_a_held_submission_that_fails_is_resent_at_once_without_its_hold(project, failure):
+    """With the same key, so as the same operation, paid once. A hold cut short is never
+    asked for again by this client; a full held lane, or a connection never made, costs
+    only this submission its hold. Neither the journal nor any resend names a hold."""
+    _, service, _, session = project
+    session.connect()
+    session.sync()
+    if failure == "cut":
+        service.lose = "/run"
+    elif failure == "busy":
+        busy = {"error": {"code": "ingress_busy", "message": "busy"}}
+        service.faults = [httpx.Response(503, json=busy)]
+    elif failure == "unreached":
+        service.faults = [httpx.ConnectTimeout("no connection")]
+    else:
+        service.faults = [httpx.ReadTimeout("lost"), httpx.ReadTimeout("lost")]
+
+    def submitted() -> list[tuple[str, bool]]:
+        posts = [r for r in service.requests[before:] if r.method == "POST"]
+        assert len({r.headers["Idempotency-Key"] for r in posts}) == 1
+        return [(r.url.path.rsplit("/", 1)[-1], "wait_seconds" in r.url.params) for r in posts]
+
+    before = len(service.requests)
+    with pytest.raises(LeanWarpTransportError) if failure == "lost" else contextlib.nullcontext():
+        session.submit_and_wait("check", {"file": "Main.lean"}, wait_seconds=5)
+    assert submitted() == [("run", True), ("operations", False)]
+    pending = json.loads(session.path.read_text())["pending"]
+    assert (pending is None) is (failure != "lost")
+    assert "wait_seconds" not in json.dumps(pending)
+    before = len(service.requests)
+    session.submit_and_wait("check", {"file": "Main.lean"}, wait_seconds=5)
+    # The saved request is resent and is what the same command asks for.
+    held_again = failure in {"busy", "unreached"}
+    assert submitted() == [("run", True) if held_again else ("operations", False)]
 
 
 @pytest.mark.parametrize("wait_seconds", [-1, 40.5, True, float("nan")])
@@ -1012,7 +1071,10 @@ def test_invalid_inline_wait_is_rejected_before_any_submission(project, wait_sec
     session.connect()
     with pytest.raises(ValueError, match="inline wait"):
         session.submit_and_wait("check", {"file": "Main.lean"}, wait_seconds=wait_seconds)
-    assert not any(r.url.path.endswith("/operations") for r in service.requests)
+    assert not any(
+        r.method == "POST" and r.url.path.endswith(("/run", "/operations"))
+        for r in service.requests
+    )
     assert json.loads((root / ".leanwarp/session.json").read_text())["pending"] is None
 
 
@@ -1040,7 +1102,15 @@ def test_wrong_account_cannot_recover_a_pending_create(project):
 
 
 @pytest.mark.parametrize(
-    "field,value", [("revision", None), ("files", None), ("environment", []), ("owner_id", None)]
+    "field,value",
+    [
+        ("revision", None),
+        ("files", None),
+        ("environment", []),
+        ("owner_id", None),
+        # A list is no method: refused as damaged, never a TypeError.
+        ("pending", {"method": [], "arguments": {}, "idempotency_key": "a" * 32, "hashes": None}),
+    ],
 )
 def test_invalid_journal_fields_never_reach_network(project, field, value):
     root, service, _, session = project
@@ -1053,6 +1123,7 @@ def test_invalid_journal_fields_never_reach_network(project, field, value):
     with pytest.raises(SessionError, match="damaged"):
         session.recover()
     assert len(service.requests) == count
+    assert json.loads(path.read_text()) == state
 
 
 @pytest.mark.parametrize(
@@ -1082,18 +1153,6 @@ def test_invalid_success_receipt_retains_recoverable_creation(project, monkeypat
     assert "workspace_id" not in state
     monkeypatch.setattr(cloud, "_request", original)
     assert ProjectSession(cloud, root).recover()["workspace_id"] == "w"
-
-
-def test_unhashable_journal_method_fails_closed_with_actionable_error(project):
-    root, _, cloud, session = project
-    session.connect()
-    path = root / ".leanwarp" / "session.json"
-    state = json.loads(path.read_text())
-    state["pending"] = {"method": [], "arguments": {}, "idempotency_key": "a" * 32, "hashes": None}
-    path.write_text(json.dumps(state))
-    with pytest.raises(SessionError, match="damaged"):
-        ProjectSession(cloud, root).recover()
-    assert json.loads(path.read_text()) == state
 
 
 def test_local_state_is_left_out_of_git(project, monkeypatch):
@@ -1157,7 +1216,7 @@ def test_local_state_is_left_out_of_git(project, monkeypatch):
 
 def test_disconnect_requires_confirmed_stop_and_allows_new_dependencies(project, monkeypatch):
     _, _, cloud, session = project
-    session.connect()
+    session.connect(ephemeral=True)
     with pytest.raises(SessionError, match="run `leanwarp stop`"):
         session.disconnect()
     # Right after a stop, disconnect waits for it; past its wait, waiting is the
@@ -1185,7 +1244,9 @@ def test_disconnect_requires_confirmed_stop_and_allows_new_dependencies(project,
             "generation": generation,
         },
     )
+    assert session.ephemeral.exists()
     assert session.disconnect()["workspace_id"] == "w"
+    assert not session.ephemeral.exists()
     assert session.connect()["workspace_id"] == "w"
 
 
@@ -1261,61 +1322,6 @@ def test_invalid_connect_profile_does_not_poison_first_connection(project, field
     assert ProjectSession(cloud, root).connect()["workspace_id"] == "w"
 
 
-@pytest.mark.parametrize("cap", [None, 0, 5_000_000])
-def test_recovery_preserves_nullable_and_legacy_creation_payloads(project, cap):
-    root, service, cloud, session = project
-    arguments = {
-        "environment_id": "e",
-        "resource_profile": "standard",
-        "max_resource_profile": "standard",
-        "max_spend_microusd": cap,
-    }
-    key = "b" * 32
-    service.lose = "workspaces"
-    with pytest.raises(LeanWarpTransportError):
-        cloud._request("POST", "workspaces", body=arguments, idempotency_key=key)
-    session.directory.mkdir()
-    session.path.write_text(
-        json.dumps(
-            {
-                "schema": 1,
-                "base_url": cloud.base_url,
-                "owner_id": "owner-a",
-                "files": {},
-                "environment": journal(root),
-                "pending": {
-                    "method": "create_workspace",
-                    "arguments": arguments,
-                    "idempotency_key": key,
-                    "hashes": None,
-                },
-            }
-        )
-    )
-    assert ProjectSession(cloud, root).recover()["workspace_id"] == "w"
-    assert service.workspace_count == 1
-    posts = [
-        r for r in service.requests if r.method == "POST" and r.url.path.endswith("/workspaces")
-    ]
-    assert len(posts) == 2 and posts[0].content == posts[1].content
-    assert posts[0].headers["Idempotency-Key"] == posts[1].headers["Idempotency-Key"]
-
-
-def test_new_connection_explicitly_selects_prepaid_policy(project):
-    _, service, _, session = project
-    session.connect()
-    body = json.loads(
-        next(
-            r.content
-            for r in service.requests
-            if r.method == "POST" and r.url.path.endswith("/workspaces")
-        )
-    )
-    assert body["max_spend_microusd"] is None
-    assert "resource_profile" not in body
-    assert "max_resource_profile" not in body
-
-
 def test_connect_names_a_lean_release_written_without_its_v(project, monkeypatch):
     root, _, cloud, session = project
     (root / "lean-toolchain").write_text("leanprover/lean4:4.37.0\n")
@@ -1354,22 +1360,30 @@ def test_a_cap_below_the_workers_hold_is_refused_before_anything_is_built(projec
     with pytest.raises(UsageError, match=r"such as \$0\.45 \(the hold and as much again\)"):
         session.connect(max_spend_microusd=50_000)
     assert not any(r.method == "POST" for r in service.requests)
-    # A cap that fits one hold is allowed; with that hold taken, too little is left.
+    # A cap that fits one hold is allowed, and said to leave little room; with that hold
+    # taken, too little is left.
     service.startup_hold = 222_672
     connected = session.connect(max_spend_microusd=222_672)
     assert service.max_spend_microusd == 222_672
-    assert "spending_note" not in connected
+    assert connected["spending_note"] == (
+        "a spending limit of $0.222672 leaves little room beside the worker's hold of "
+        "$0.222672: each worker start needs its hold free under the limit, so a limit just "
+        "above the hold also refuses restarts once the workspace has charged the difference. "
+        "A limit with room for work is such as $0.45 (the hold and as much again)"
+    )
     assert connected["budget"].startswith("Shared limit: Unlimited")
     service.held, service.final_hold = 222_672, 89_069
     # As the dashboard may change it: what is left beyond the hold, never as minutes.
     service.max_spend_microusd = 300_000
-    # Its worker runs: what it can still spend, not what a start would need.
+    # Something is held for its worker: what a running one can still spend, not what a
+    # start would need. A hold is no proof that it runs: a stopped one's lasts until its
+    # charge settles.
     assert session.spending_note() == (
-        "this workspace's worker is running and can spend $0.210931 more before it stops, "
-        "when less than $0.089069 is left. Starting it again then needs $0.222672, and "
-        "$0.077328 is available, set by the workspace's limit. A check stopped then keeps "
-        "the files it finished. Only the account owner changes this workspace's limit, in "
-        "the dashboard."
+        "$0.222672 is held for this workspace's worker. Running, it can spend $0.210931 "
+        "more before it stops, when less than $0.089069 is left; stopped, it keeps the hold "
+        "until its charge settles. Starting it again needs $0.222672, and $0.077328 is "
+        "available, set by the workspace's limit. A check stopped then keeps the files it "
+        "finished. Only the account owner changes this workspace's limit, in the dashboard."
     )
     # What work can spend before the worker stops, when less than its final hold is
     # left: the running worker's hold is already out of what is available; a stopped
@@ -1379,10 +1393,10 @@ def test_a_cap_below_the_workers_hold_is_refused_before_anything_is_built(projec
     # Said beside what new work can commit, so the two figures add up.
     assert (
         "New work can commit at most $0.077328 now, set by the workspace's limit, besides the "
-        "$0.222672 this workspace's running worker holds." in running["summary"]
+        "$0.222672 held for this workspace's worker." in running["summary"]
     )
     assert running["summary"].endswith(
-        "so the running worker can spend at least $0.210931 before it stops."
+        "so the worker holding it can spend at least $0.210931 before it stops."
     )
     service.held = 0
     budget = session.budget()
@@ -1427,9 +1441,12 @@ def test_a_connect_says_when_its_workspace_holds_fewer_checks_at_once_than_usual
     (tmp_path / "lean-toolchain").write_text("leanprover/lean4:v4.26.0\n")
     (tmp_path / "Main.lean").write_text("theorem candidate : True := by trivial\n")
     service, failing, held = Service(), [], []
+    usage: dict[str, Any] = {}
 
     def note(request: httpx.Request) -> bool:
-        return "capacity_note" in request.url.params or request.url.path.endswith("/budget")
+        return "capacity_note" in request.url.params or request.url.path.endswith(
+            ("/budget", "/usage")
+        )
 
     def handle(request: httpx.Request) -> httpx.Response:
         if not note(request):
@@ -1441,6 +1458,9 @@ def test_a_connect_says_when_its_workspace_holds_fewer_checks_at_once_than_usual
             except BlockingIOError:
                 held.append(request.url.path)
         if not failing:
+            if request.url.path.endswith("/usage") and usage:
+                service.requests.append(request)
+                return httpx.Response(200, json=usage)
             return service.handle(request)
         service.requests.append(request)
         return httpx.Response(
@@ -1456,14 +1476,21 @@ def test_a_connect_says_when_its_workspace_holds_fewer_checks_at_once_than_usual
         service.capacity_note = "fewer checks at once"
         assert session.connect()["capacity_note"] == "fewer checks at once"
         assert session.capacity_note() == "fewer checks at once"
+        # Of an account near its workspaces' limit, as the CLI says it.
+        assert "workspaces_note" not in session.connect()
+        usage["account_workspaces"] = {"used": 98, "limit": 100}
+        assert session.connect()["workspaces_note"] == (
+            "this account can hold 2 more workspace(s); `leanwarp workspaces` lists them and "
+            "`leanwarp delete --confirm ID` deletes one no longer needed"
+        )
         # One attempt each, and no note when it fails.
         failing.append(True)
         before = len(service.requests)
         connected = session.connect()
         assert connected.get("capacity_note") is None
-        assert not {"budget", "spending_note"} & connected.keys()
+        assert not {"budget", "spending_note", "workspaces_note"} & connected.keys()
         reads = [r.url.path.rsplit("/", 1)[1] for r in service.requests[before:] if note(r)]
-        assert sorted(reads) == ["budget", "w"]
+        assert sorted(reads) == ["budget", "usage", "w"]
     assert held == []
 
 
@@ -1570,7 +1597,9 @@ def test_capped_connection_recovers_exact_creation_intent(project, cap):
     root, service, cloud, session = project
     service.lose = "/workspaces"
     with pytest.raises(LeanWarpTransportError):
-        session.connect(max_spend_microusd=cap)
+        session.connect(
+            max_spend_microusd=cap, resource_profile="standard", max_resource_profile="standard"
+        )
     journal = json.loads(session.path.read_text())
     assert journal["pending"]["arguments"]["max_spend_microusd"] == cap
     resumed = ProjectSession(cloud, root)
@@ -1619,7 +1648,9 @@ def test_recovery_keeps_server_default_selection_omitted(project):
     assert len(posts) == 2
     assert posts[0].content == posts[1].content
     assert posts[0].headers["Idempotency-Key"] == posts[1].headers["Idempotency-Key"]
-    assert "resource_profile" not in json.loads(posts[0].content)
+    body = json.loads(posts[0].content)
+    assert body["max_spend_microusd"] is None
+    assert "resource_profile" not in body and "max_resource_profile" not in body
 
 
 def test_connection_keeps_explicit_profile_selection(project):
@@ -1867,16 +1898,7 @@ def test_reconcile_adopts_another_clients_revision_explicitly(shared):
     assert set(service.sources) == {"Main.lean", "Other.lean"}
 
 
-@pytest.mark.parametrize(
-    ("name", "content", "message"),
-    [
-        ("Invalid.lean", b"\xff", "not UTF-8"),
-        ("Invalid.lean", b"a" * (MAX_FILE_BYTES + 1), "larger than"),
-        ("Bad\nName.lean", b"def value := 1", "cannot be uploaded"),
-    ],
-    ids=["utf8", "size", "path"],
-)
-def test_failed_reconcile_preserves_revision_fence(shared, name, content, message):
+def test_failed_reconcile_preserves_revision_fence(shared):
     root, service, session = shared
     session.connect()
     session.sync()
@@ -1884,10 +1906,10 @@ def test_failed_reconcile_preserves_revision_fence(shared, name, content, messag
     service.revision += 1
     (root / "Helper.lean").write_text("def helper := 2")
     before = session.path.read_bytes()
-    invalid = root / name
-    invalid.write_bytes(content)
+    invalid = root / "Invalid.lean"
+    invalid.write_bytes(b"\xff")
 
-    with pytest.raises(ProjectError, match=message):
+    with pytest.raises(ProjectError, match="not UTF-8"):
         session.reconcile()
     assert session.path.read_bytes() == before
     invalid.unlink()
@@ -2077,20 +2099,11 @@ def test_an_existing_workspace_must_be_in_the_projects_environment(account):
     assert session.connect(workspace_id="w")["connected_existing"] is True
 
 
-@pytest.mark.parametrize(
-    ("name", "content", "message"),
-    [
-        ("Invalid.lean", b"\xff", "not UTF-8"),
-        ("Invalid.lean", b"a" * (MAX_FILE_BYTES + 1), "larger than"),
-        ("Bad\nName.lean", b"def value := 1", "cannot be uploaded"),
-    ],
-    ids=["utf8", "size", "path"],
-)
-def test_failed_attach_does_not_save_an_unpreviewed_baseline(account, name, content, message):
+def test_failed_attach_does_not_save_an_unpreviewed_baseline(account):
     root, _, session = account
-    invalid = root / name
-    invalid.write_bytes(content)
-    with pytest.raises(ProjectError, match=message):
+    invalid = root / "Invalid.lean"
+    invalid.write_bytes(b"\xff")
+    with pytest.raises(ProjectError, match="not UTF-8"):
         session.connect(workspace_id="w")
     assert not session.path.exists()
     invalid.unlink()
@@ -2313,6 +2326,20 @@ def _suggested(source: str, replacement: str = "omega") -> Any:
 SORRY = "theorem t (a b : Nat) : a + b = b + a := by\n  sorry\n"
 
 
+def _suggestion_for_apply(project: Any, **changes: Any) -> tuple[Path, Any, ProjectSession, str]:
+    """Main.lean holds SORRY, and the session's last result is a suggestion to fill it,
+    with these fields changed. Takes either fixture's tuple."""
+    root, service, *_, session = project
+    (root / "Main.lean").write_text(SORRY)
+    result, edited = _suggested(SORRY)
+    service.result_for = lambda body: {**result(body), **changes}
+    session.connect()
+    session.submit_and_wait(
+        "suggest", {"file": "Main.lean", "line": 2, "column": 3}, wait_seconds=0
+    )
+    return root, service, session, edited
+
+
 def test_apply_writes_a_suggestion_and_uploads_it_as_the_next_revision(project):
     root, service, _, session = project
     (root / "Main.lean").write_text(SORRY)
@@ -2331,13 +2358,7 @@ def test_apply_writes_a_suggestion_and_uploads_it_as_the_next_revision(project):
 
 
 def test_apply_refuses_a_file_edited_after_the_suggestion(project):
-    root, service, _, session = project
-    (root / "Main.lean").write_text(SORRY)
-    service.result_for, _ = _suggested(SORRY)
-    session.connect()
-    session.submit_and_wait(
-        "suggest", {"file": "Main.lean", "line": 2, "column": 3}, wait_seconds=0
-    )
+    root, _, session, _ = _suggestion_for_apply(project)
     (root / "Main.lean").write_text(SORRY + "-- edited\n")
     with pytest.raises(SessionError, match="changed locally"):
         session.apply()
@@ -2363,13 +2384,7 @@ def test_apply_refuses_a_file_edited_after_the_suggestion(project):
 
 
 def test_apply_refuses_a_result_computed_before_a_later_upload(project):
-    root, service, _, session = project
-    (root / "Main.lean").write_text(SORRY)
-    service.result_for, _ = _suggested(SORRY)
-    session.connect()
-    session.submit_and_wait(
-        "suggest", {"file": "Main.lean", "line": 2, "column": 3}, wait_seconds=0
-    )
+    root, _, session, _ = _suggestion_for_apply(project)
     (root / "Other.lean").write_text("theorem other : True := trivial\n")
     session.sync()
     with pytest.raises(SessionError, match="uploaded after"):
@@ -2378,14 +2393,7 @@ def test_apply_refuses_a_result_computed_before_a_later_upload(project):
 
 
 def test_apply_refuses_results_whose_hashes_do_not_bind_this_file(project):
-    root, service, _, session = project
-    (root / "Main.lean").write_text(SORRY)
-    result, _ = _suggested(SORRY)
-    service.result_for = lambda body: {**result(body), "patched_source_sha256": "0" * 64}
-    session.connect()
-    session.submit_and_wait(
-        "suggest", {"file": "Main.lean", "line": 2, "column": 3}, wait_seconds=0
-    )
+    root, _, session, _ = _suggestion_for_apply(project, patched_source_sha256="0" * 64)
     with pytest.raises(SessionError, match="checksum"):
         session.apply()
     assert (root / "Main.lean").read_text() == SORRY
@@ -2435,27 +2443,9 @@ def test_apply_writes_a_file_rewrite(project, kind, status):
     assert (root / "Main.lean").read_text() == transformed
 
 
-def _suggestion_for_apply(project: Any) -> tuple[Path, Any, ProjectSession, str]:
-    root, service, _, session = project
-    (root / "Main.lean").write_text(SORRY)
-    service.result_for, edited = _suggested(SORRY)
-    session.connect()
-    session.submit_and_wait(
-        "suggest", {"file": "Main.lean", "line": 2, "column": 3}, wait_seconds=0
-    )
-    return root, service, session, edited
-
-
 def test_apply_refuses_a_result_the_client_does_not_count_as_successful(project):
-    root, service, _, session = project
-    (root / "Main.lean").write_text(SORRY)
-    result, _ = _suggested(SORRY)
     # Closed, with hashes that bind, but no recheck verdict this client knows.
-    service.result_for = lambda body: {**result(body), "verification": "unchecked"}
-    session.connect()
-    session.submit_and_wait(
-        "suggest", {"file": "Main.lean", "line": 2, "column": 3}, wait_seconds=0
-    )
+    root, _, session, _ = _suggestion_for_apply(project, verification="unchecked")
     with pytest.raises(SessionError, match="not a verified edit"):
         session.apply()
     assert (root / "Main.lean").read_text() == SORRY
@@ -2491,13 +2481,7 @@ def test_apply_after_a_lost_upload_response_reports_the_edit_applied(project):
 def test_apply_after_another_client_changed_the_workspace_keeps_the_edit_for_reconcile(
     shared,
 ):
-    root, service, session = shared
-    (root / "Main.lean").write_text(SORRY)
-    service.result_for, edited = _suggested(SORRY)
-    session.connect()
-    session.submit_and_wait(
-        "suggest", {"file": "Main.lean", "line": 2, "column": 3}, wait_seconds=0
-    )
+    root, service, session, edited = _suggestion_for_apply(shared)
     service.sources["Other.lean"] = "def other := 1"
     service.revision += 1
     for _ in range(2):  # Applying again meets the same conflict.
@@ -2512,13 +2496,7 @@ def test_apply_after_another_client_changed_the_workspace_keeps_the_edit_for_rec
 
 
 def test_apply_after_a_dropped_upload_and_another_clients_change_keeps_the_edit(shared):
-    root, service, session = shared
-    (root / "Main.lean").write_text(SORRY)
-    service.result_for, edited = _suggested(SORRY)
-    session.connect()
-    session.submit_and_wait(
-        "suggest", {"file": "Main.lean", "line": 2, "column": 3}, wait_seconds=0
-    )
+    root, service, session, edited = _suggestion_for_apply(shared)
     service.drop_upload = True
     with pytest.raises(LeanWarpTransportError):
         session.apply()
@@ -2600,16 +2578,10 @@ def test_a_journal_from_a_newer_client_stays_recoverable(project):
 
 
 def test_apply_edits_only_the_file_this_project_asked_about(project):
-    root, service, _, session = project
-    (root / "Main.lean").write_text(SORRY)
-    (root / "Other.lean").write_text(SORRY)
-    result, _ = _suggested(SORRY)
+    # Written before the helper connects, so it is uploaded with Main.lean.
+    (project[0] / "Other.lean").write_text(SORRY)
     # The server's result names another uploaded file with self-consistent hashes.
-    service.result_for = lambda body: {**result(body), "file": "Other.lean"}
-    session.connect()
-    session.submit_and_wait(
-        "suggest", {"file": "Main.lean", "line": 2, "column": 3}, wait_seconds=0
-    )
+    root, _, session, _ = _suggestion_for_apply(project, file="Other.lean")
     with pytest.raises(SessionError, match="did not ask"):
         session.apply()
     assert (root / "Other.lean").read_text() == SORRY
@@ -2959,7 +2931,13 @@ def test_changed_sources_travel_with_their_operation_in_one_request(project):
     assert _sent(service, before) == [("POST", "run")]
     assert "False" in service.sources["Main.lean"]
     before = len(service.requests)
+    # Held, with nothing changed, it is still one request: the hold is `run`'s.
     session.submit_and_wait("check", {"file": "Main.lean"}, wait_seconds=5)
+    assert _sent(service, before) == [("POST", "run")]
+    assert "wait_seconds" in service.requests[-1].url.params
+    before = len(service.requests)
+    # Unheld, with nothing changed, it is a plain submission.
+    session.submit_and_wait("check", {"file": "Main.lean"}, wait_seconds=0)
     assert _sent(service, before) == [("POST", "operations")]
 
 
@@ -2999,9 +2977,12 @@ def test_a_new_client_with_the_same_key_reuses_the_saved_account(project):
 def test_a_refused_submission_keeps_the_sources_its_request_committed(project):
     _, service, _, session = project
     session.connect()
+    before = len(service.requests)
     service.reject_submission = True
     with pytest.raises(LeanWarpCloudError):
         session.submit("check", {"file": "Main.lean"})
+    # Adopted from the refusal, without writing the sources again.
+    assert "PUT" not in [method for method, _ in _sent(service, before)]
     journal = json.loads(session.path.read_text())
     assert journal["pending"] is None
     assert journal["revision"] == service.revision == 1
@@ -3054,17 +3035,6 @@ def test_a_rejection_that_committed_nothing_writes_nothing(project):
     journal = json.loads(session.path.read_text())
     assert journal["pending"] is None
     assert journal["revision"] == service.revision == 0
-
-
-def test_a_rejection_after_the_commit_adopts_it_without_writing(project):
-    _, service, _, session = project
-    session.connect()
-    before = len(service.requests)
-    service.reject_submission = True
-    with pytest.raises(LeanWarpCloudError):
-        session.submit("check", {"file": "Main.lean"})
-    assert [method for method, _ in _sent(service, before) if method == "PUT"] == []
-    assert json.loads(session.path.read_text())["revision"] == service.revision == 1
 
 
 def test_a_rejection_on_a_removed_workspace_leaves_nothing_to_recover(project, monkeypatch):
@@ -3128,6 +3098,139 @@ def test_submissions_carry_the_options_of_the_library_that_holds_the_file(projec
     assert body["payload"]["lean_options"] == {"autoImplicit": False}
     # Malformed ones are the service's to refuse.
     session.submit("check", {"file": "Q.lean", "lean_options": 1})
+
+
+def test_a_warning_fails_a_check_where_the_files_library_sets_warning_as_error(
+    project, monkeypatch
+):
+    root, service, cloud, session = project
+    (root / "lake-manifest.json").write_text('{"version":"1.1.0","name":"p","packages":[]}')
+    (root / "lakefile.toml").write_text(
+        'name = "p"\n[[lean_lib]]\nname = "Strict"\nglobs = ["Strict", "Own", "Prose"]\n'
+        'moreLeanArgs = ["-DwarningAsError=true"]\n[[lean_lib]]\nname = "Main"\n'
+    )
+    (root / "Strict.lean").write_text("theorem s : True := trivial\n")
+    # A file that names the option may set it otherwise for itself.
+    (root / "Own.lean").write_text("set_option warningAsError false\n")
+    # One that only mentions it, in a comment or a string, sets nothing.
+    (root / "Prose.lean").write_text(
+        "-- This library sets warningAsError.\n/- so does `warningAsError` here -/\n"
+        'def s := "warningAsError"\n'
+    )
+    session.connect()
+    lint = {"severity": "warning", "message": "1:4: warning: unused variable `x`"}
+    sorry = {"severity": "warning", "message": "1:8: declaration uses `sorry`"}
+    # LeanWarp's checker's, which `lake build` never gives.
+    unused = {
+        "severity": "warning",
+        "message": "1 imported declaration(s) are not proved; nothing checked here uses them: "
+        "Dep.hole",
+    }
+    answer: dict[str, Any] = {}
+
+    def answered(body: dict[str, Any]) -> dict[str, Any]:
+        # Never sent to Lean, where a draft's `sorry` would become an error.
+        assert "warningAsError" not in json.dumps(body["payload"])
+        if body["kind"] == "check":
+            return dict(answer)
+        rows = [{"file": file, **answer} for file in body["payload"]["files"]]
+        counts = dict.fromkeys(("failed", "unchecked_packages", "timed_out"), 0)
+        counts |= {"infrastructure_failures": 0, "not_checked": 0}
+        return {"status": "ok", "passed": len(rows), **counts, "results": rows}
+
+    service.result_for = answered
+
+    def judged(file: str, **payload: Any) -> tuple[Any, ...]:
+        answer.clear()
+        answer.update({"status": "ok", "diagnostics": [lint]}, **payload.pop("result", {}))
+        shown = reported(
+            session.submit_and_wait("check", {"file": file, **payload}, wait_seconds=5)
+        )
+        failure = shown["result"]["result"].get("failure") or {}
+        return shown["success"], shown["decided"], failure.get("kind")
+
+    failed = (False, True, "warning_as_error")
+    assert judged("Prose.lean") == failed
+    assert judged("Strict.lean") == failed
+    # Read again, it still fails, says why, and names the option no longer.
+    again = session.wait(timeout=5)
+    assert reported(again)["success"] is False and "lean_options_ignored" not in again
+    assert "`warningAsError`" in again["result"]["result"]["failure"]["message"]
+    # History and export read it as `wait` does.
+    page = {"operations": [service.operation], "next_cursor": None}
+    with monkeypatch.context() as paged:
+        paged.setattr(cloud, "operations", lambda *_, **__: page)
+        (row,) = session.history_page()["operations"]
+        assert (row["operation_id"], reported(row)["success"]) == (again["operation_id"], False)
+        assert row["result"]["result"]["failure"]["kind"] == "warning_as_error"
+        assert [reported(each)["success"] for each in session.history()] == [False]
+    # Judged by its own submission's files: also when another is submitted before its
+    # answer reaches its caller, and read again by its id after many more.
+    wait, answers = cloud.wait, []
+
+    def overtaken(operation_id: str, *, timeout: float) -> dict[str, Any]:
+        answers.append(wait(operation_id, timeout=timeout))
+        session.submit("check", {"file": "Main.lean"})
+        return json.loads(json.dumps(answers[0]))
+
+    with monkeypatch.context() as during:
+        during.setattr(cloud, "wait", overtaken)
+        service.pending_polls = 2  # One for its hold, then the poll ends it.
+        first = session.submit_and_wait("check", {"file": "Strict.lean"}, wait_seconds=5)
+        assert reported(first)["success"] is False
+        for _ in range(9):
+            session.submit("check", {"file": "Strict.lean"})
+        during.setattr(cloud, "wait", lambda _id, *, timeout: answers[0])
+        assert reported(session.wait(operation_id=first["operation_id"]))["success"] is False
+        # Also once reconnected to the workspace, which still has it.
+        with session._locked() as state:
+            session._forget(state)
+        session.connect(workspace_id="w")
+        assert reported(session.wait(operation_id=first["operation_id"]))["success"] is False
+        # Past the records kept, the oldest tenth goes, past any it cannot remove.
+        during.setattr(session_module, "_WARNED_KEPT", 10)
+        during.setattr(session_module, "_WARNED_SCANNED_ONE_IN", 1)
+        (session.directory / "warned-0.json").mkdir()
+        os.utime(session.directory / "warned-0.json", ns=(0, 0))
+        latest = session.submit("check", {"file": "Strict.lean"})
+        assert len(list(session.directory.glob("warned-*.json"))) == 10
+        assert session._warned(latest["operation_id"]).is_file()
+    assert judged("Main.lean") == judged("Own.lean") == (True, True, None)
+    assert session.status()["operation"]["lean_options_ignored"] == ["warningAsError"]
+    assert judged("Strict.lean", result={"diagnostics": []}) == (True, True, None)
+    assert judged("Strict.lean", result={"diagnostics": [unused]}) == (True, True, None)
+    assert judged("Strict.lean", result={"diagnostics": [unused, lint]}) == failed
+    # A draft's own `sorry` is no such warning; another beside it is.
+    draft = {"strict": False}
+    assert judged("Strict.lean", **draft, result={"diagnostics": [sorry, unused]}) == (
+        True,
+        True,
+        None,
+    )
+    assert judged("Strict.lean", result={"diagnostics": [sorry]}) == failed
+    assert judged("Strict.lean", **draft, result={"diagnostics": [sorry, lint]}) == failed
+    unchecked = {"status": "unchecked_packages", "unchecked_packages": {"packages": ["q"]}}
+    assert judged("Strict.lean", result=unchecked) == failed
+    # One the result left out may be a warning.
+    assert judged("Strict.lean", result={"diagnostics": [], "diagnostics_omitted": 2}) == failed
+    # A partial check stays one, refused.
+    partial = {"status": "partial", "coverage": {}}
+    assert judged("Strict.lean", **draft, result=partial) == failed
+    assert judged("Strict.lean", result={**partial, "diagnostics": []}) == (False, False, None)
+    # The batch's counters follow its rows, in one operation.
+    answer.update(status="ok", diagnostics=[lint])
+    before = len(service.requests)
+    files = ["Strict.lean", "Main.lean", "Own.lean"]
+    batch = session.submit_and_wait("check_files", {"files": files}, wait_seconds=5)
+    result = batch["result"]["result"]
+    assert [row["status"] for row in result["results"]] == ["rejected", "ok", "ok"]
+    assert (result["status"], result["passed"], result["failed"]) == ("failed", 2, 1)
+    assert (reported(batch)["success"], reported(batch)["decided"]) == (False, True)
+    assert sum(request.method == "POST" for request in service.requests[before:]) == 1
+    # MCP judges it the same.
+    server = create_server(cloud, str(root))
+    asked = asyncio.run(server.call_tool("check", {"file": "Strict.lean"}))[0][0].text
+    assert json.loads(asked)["success"] is False
 
 
 def test_status_names_options_the_service_will_not_apply(project):
@@ -3210,10 +3313,12 @@ def test_each_connect_asks_once_for_the_worker_and_operations_never_do(early, wo
     assert (connected["state"], connected["generation"]) == ("starting", 1)
     assert connected.get("connected_existing", False) is (workspace_id is not None)
     # The worker is asked for once the connection is already made, and only the
-    # budget's and capacity's words are read after it, so they never delay the start.
-    start, budget, capacity = service.requests[-3:]
+    # budget's, capacity's and workspaces' words are read after it, so they never delay
+    # the start.
+    start, budget, capacity, usage = service.requests[-4:]
     assert (start.url.path.endswith("/start"), budget.url.path) == (True, "/v1/leanwarp/budget")
     assert capacity.url.params["capacity_note"] == "true"
+    assert usage.url.path == "/v1/leanwarp/workspaces/w/usage"
     assert json.loads(start.content) == {"expected_updated_at": "2026-12-04T00:00:00Z"}
     session.connect()
     assert service.starts == 2

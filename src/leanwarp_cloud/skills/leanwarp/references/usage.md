@@ -20,7 +20,7 @@ A **workspace** holds the project's uploaded files and results on LeanWarp. A
 | `update` | Upgrade `leanwarp` to the latest release and refresh the skills `setup` installed. A running MCP server started from the installed command picks up compatible updates between calls. |
 | `doctor` | Show the project's toolchain, its environment and whether it runs, and summarise the upload. For a Lake project, `build_example` gives its Lean files and their size, what a base build is charged for, what a connect that builds one waits for, and how long a past one took from start to ready; `connect` repeats it on stderr before a build. Starts no worker. Before you sign in, it checks the toolchain against the supported ones. `compatible` is `true` or `false`. A connection whose workspace LeanWarp no longer has (deleted in the dashboard, say) is `connected: false` with `workspace_gone: true`, and its `message` says to run `disconnect`. `--show-url` adds the LeanWarp service URL it talks to (`base_url`). |
 | `files [--dependencies]` | List the Lean files that would upload, their sizes and any problems: before a Lake project's first connect, all of them; after it, those that differ from its base, with the base's files that are gone under `deleted`. `limits` are for that upload, as its `for` says. `--dependencies` adds the path-dependency files `connect` sends, with their sizes. No key needed. |
-| `connect [--timeout SECONDS] [--retry] [--max-spend USD] [--ephemeral] [--base NAME] [--new-base] [--no-build] [--no-mathlib] [--library PACKAGE/TARGET]` | Build the project's environment and [base](#the-base) once, wait until it is ready, create the project's workspace and usually start its worker, without waiting for the worker. `--retry` builds again after a failure you fixed. The default wait is four hours. If it expires, run the same `connect` again to rejoin the build. `--max-spend` puts a limit the user gave on the new workspace, which only the account owner changes; a new environment build counts toward the account's shared limit and credit, not the workspace's. `--ephemeral` makes it this run's alone, for `stop --delete` to delete, and builds nothing unless `--base` names a separate base. `--base`, `--new-base` and `--no-build` choose the [base](#the-base). `--no-mathlib` runs plain Lean files on core Lean alone. `--library` also builds that library of a dependency, such as `mathlib/Archive`; repeat it for more. When the account can hold fewer than five more workspaces, it says so on stderr: delete those no longer needed with `delete`. On stderr it says when the project's files start to upload, a count that includes the lakefile, and where a build is every minute it waits. When the base left out some of the project's modules, it says on stderr how many and why: they compiled with dependencies the base could not track (`excluded`), or failed to build (see [The base](#the-base)). `budget` summarizes what new work can spend, and `spending_note` warns when that is less than the worker's startup hold; see [Spending limits](#spending-limits). `capacity_note` warns when the project's libraries are so large that checks that run at the same time may take longer than usual, and some may be retried. For more capacity, the user can email contact@isagoge.in. |
+| `connect [--timeout SECONDS] [--retry] [--max-spend USD] [--ephemeral] [--base NAME] [--new-base] [--no-build] [--no-mathlib] [--library PACKAGE/TARGET]` | Build the project's environment and [base](#the-base) once, wait until it is ready, create the project's workspace and usually start its worker, without waiting for the worker. `--retry` builds again after a failure you fixed. The default wait is four hours. If it expires, run the same `connect` again to rejoin the build. `--max-spend` puts a limit the user gave on the new workspace, which only the account owner changes; a new environment build counts toward the account's shared limit and credit, not the workspace's. `--ephemeral` makes it this run's alone, for `stop --delete` to delete, and builds nothing unless `--base` names a separate base. `--base`, `--new-base` and `--no-build` choose the [base](#the-base). `--no-mathlib` runs plain Lean files on core Lean alone. `--library` also builds that library of a dependency, such as `mathlib/Archive`; repeat it for more. When the account can hold fewer than five more workspaces, it says so on stderr (`workspaces_note` in Python and MCP): delete those no longer needed with `delete`. On stderr it says when the project's files start to upload, a count that includes the lakefile, and where a build is every minute it waits. When the base left out some of the project's modules, it says on stderr how many and why: they compiled with dependencies the base could not track (`excluded`), or failed to build (see [The base](#the-base)). `budget` summarizes what new work can spend, and `spending_note` warns when that is less than the worker's startup hold, or when `--max-spend` leaves little room beside that hold: each worker start needs the hold free under the limit; see [Spending limits](#spending-limits). `capacity_note` warns when the environment loads libraries so large that checks that run at the same time may take longer than usual, and some may be retried. For more capacity, the user can email contact@isagoge.in. |
 | `connect --workspace ID` | Connect the project to an existing workspace instead, such as one from another machine. Reports what the next sync uploads or deletes, and the files only the workspace has (`remote_only`), which stay. For a core Lean workspace, add `--no-mathlib` (MCP: `mathlib: false` beside `workspace_id`). |
 | `check FILE [--draft [--through edit\|LINE]] [--file-timeout SECONDS] [--retention short]` | Compile a file and report Lean's errors and warnings. `--through` stops a draft check after the command you changed, or the one a line is in. Lean's work on the file has `--file-timeout` seconds, or 60. |
 | `check --all [--draft] [--file-timeout SECONDS] [--no-cache] [--every-file]` | Check the project's files, in batches of up to 64, as one result: over a base, its libraries' modules and the files changed or added since; with `--every-file`, or with plain files, every file the project uploads. To check fewer, leave folders out in `.leanwarpignore`. Each file has `--file-timeout` seconds, or 60. A strict run can reuse local passes for plain files or a base that kept modules, has no exclusions and accounts for every source read. For CI, use `--no-cache` to check the same files without reusing passes. It still records eligible passes for the next run. Waits until the last batch finishes. |
@@ -42,7 +42,7 @@ A **workspace** holds the project's uploaded files and results on LeanWarp. A
 | `analyze exports --source` | Print LeanWarp's own analyzer, to copy and change. No key needed. |
 | `sync` | Upload changed files and remove deleted ones, without running Lean. Every operation does this first. |
 | `wait [--timeout SECONDS \| --block]` | Wait for the latest operation's result: up to `--timeout` (default 300), or with `--block` until it finishes. |
-| `status` | Show the workspace, the latest operation and the workspace's use of each history limit. An operation a spending limit or the credit stopped has its `money_stop`, as `wait` shows it. `lean_options` are the lakefile's Lean options every check applies; `lean_options_ignored` names those a file in no library is checked without: options that could weaken checking, such as `warn.sorry` and `debug.*`, which no check applies, and options only some of the project's libraries set. When libraries set different ones, `library_lean_options` gives each library's, which its own files are checked with. If LeanWarp no longer has the workspace, it fails with `workspace_gone`: run `disconnect`. |
+| `status` | Show the workspace, the latest operation and the workspace's use of each history limit. An operation a spending limit or the credit stopped has its `money_stop`, as the CLI's and MCP's `wait` show it; Python's `wait` returns the stored operation, without it. `lean_options` are the lakefile's Lean options every check applies; `lean_options_ignored` names those a file in no library is checked without: options that could weaken checking, such as `warn.sorry` and `debug.*`, which no check applies, and options only some of the project's libraries set. When libraries set different ones, `library_lean_options` gives each library's, which its own files are checked with. If LeanWarp no longer has the workspace, it fails with `workspace_gone`: run `disconnect`. |
 | `workspaces` | List your account's workspaces. `this_project` marks this project's workspace. |
 | `export --output FILE [--workspace ID]` | Save every stored operation and result to a new file, as JSON Lines, newest first. MCP's `history` reads the same, a page at a time; the CLI has no `history` command. |
 | `cancel` | Cancel the latest operation. While this project's base build runs, cancel that instead, also from a second terminal while `connect` waits for it: it answers `status` `cancel_requested`, and the build may show `building` until its cleanup is done. A build that had already failed and is still cleaning up is not cancelled: `status` is `already_failed`, and `environment.error` says why. `connect` then fails with `build_cancelled`, and does not build it again, even with `--retry`. Only the build this folder's `connect` started is cancelled, and only while it still runs; when that is not known, nothing is cancelled and the error names the account's running builds, which the dashboard can cancel. While a request to start work may not have reached LeanWarp (`status` shows `recovery_required`), nothing is cancelled: run `recover`, then `cancel`. |
@@ -52,7 +52,7 @@ A **workspace** holds the project's uploaded files and results on LeanWarp. A
 | `reconcile` | After another client changed the workspace, adopt its revision. Reports what the next sync uploads or deletes, and the new files only the workspace has (`remote_only`), which stay. |
 | `prune [--confirm TOKEN]` | List the files only the workspace has. With the token from that list, delete them. This cannot be undone: ask the user first. |
 | `disconnect` | Forget a stopped workspace, so the project can connect to another environment. A workspace LeanWarp no longer has is forgotten too, with any request saved for it, and `workspace_gone: true`; nothing is sent to LeanWarp but a read. |
-| `delete --confirm ID` | Delete the named workspace with its files and results. Your credit is kept. This cannot be undone. |
+| `delete --confirm ID` | Delete the named workspace with its files and results. Your credit is kept. Its charge record goes too: `budget --workspace ID` then answers `not_found`, so read it first. This cannot be undone. |
 | `delete-environment ID [--confirm-workspaces N]` | Show what deleting an environment (its built libraries and base, from `environments`) takes with it, deleting nothing: `affected_workspaces`, the workspaces that use it. With `--confirm-workspaces N`, delete it and them, with their files and results, only while they are still the N it showed; otherwise `preview_changed` gives the count now. This cannot be undone; a later `connect` builds a new one, charged from prepaid credit. Not in MCP. |
 | `budget [--workspace ID]` | Show what new work can spend now: under the account's shared limit, this project's workspace limit (or the named workspace's) and prepaid credit, with who can change each. Works outside a project and while a build runs. See [Spending limits](#spending-limits). |
 | `budget set USD [--workspace ID]`, `budget clear [--workspace ID]` | Set, change or remove a task limit on the workspace: its total, what it has charged included. Only a limit an agent set can be changed; one the account owner set is refused with `limit_protected`. |
@@ -73,9 +73,12 @@ Operations are the commands that run Lean: `check`, `inspect`, `try-tactics`,
   worker first builds the project's own files it imports, reusing the
   environment's build. That counts against this limit, and the result's
   `timing.local_imports_ms` says how long it took: on a large project the first
-  check after `connect` can spend most of its time there. What it built is kept,
-  so run the command again. If the limit came once all of them were built, the
-  result says so, and the same command, run again soon, goes straight to the check.
+  check after `connect` can spend most of its time there. A result that is
+  `not_checked` with `failure.kind` `time_limit` keeps what it built, so run the
+  command again: if the limit came once all of them were built, the result says so,
+  and the same command, run again soon, goes straight to the check. An operation that
+  fails with `operation_timeout` may lose its worker: the next one then starts a new
+  worker and builds the imports again.
 
 ### Time limits
 
@@ -85,7 +88,7 @@ passes in 20 seconds takes 20 whatever its limit.
 | Limit | Set by | Value |
 | --- | --- | --- |
 | Lean's work on each file or proof: loading its imports and checking it. LeanWarp's re-check is not counted, except for a proof with a `target` (its whole check) and the export of a file or proof using `native_decide` | `--file-timeout` (`check`, `check-files`), `--proof-timeout` (`verify-batch`) | 1 to 300 seconds; 60 by default |
-| `verify`'s Lean work | fixed | 300 seconds |
+| `verify`'s Lean work, LeanWarp's re-check included | `--execution-timeout` | 300 seconds, or under an `--execution-timeout` over 331 that limit less 31 |
 | The operation, on the worker: building the project's imports, Lean's work and LeanWarp's re-check, but not starting a worker | `--execution-timeout` | 1 to 1,800 seconds. Without it, a strict `check`, `check-files` or `verify-batch` (and so a strict `check --all`) asks for 1,800 itself, so that the re-check of a large file can finish, and `check --draft` asks for 600, so that a first draft on a new worker can build the file's imports. Otherwise each command's default: 600 for `suggest`, `simplify-proofs`, `repair-proofs`, and `check-files` and `verify-batch` with `--draft`; 330 for `verify`; for `try-tactics` the limit below; 120 for the rest |
 | The client's wait | `--wait`, `--block`, `wait --block` | `--wait`: 0 to 40 seconds (default 30). `--block`: until the operation finishes, at most the limit it asked for plus five minutes to start a worker; without `--execution-timeout`, that limit is taken as 1,800 for a strict check and 600 for anything else. `wait --block`, for the latest operation: the same, taking the limit as 1,800 unless given `--execution-timeout` |
 
@@ -292,9 +295,10 @@ other edits passes every check again before it is returned. Otherwise `status` i
 the locals it needs and keeps the theorem's scope (its namespace, `… in` prefixes
 and section variables). A `have` inside another, or one whose proof uses its own
 theorem, is not moved.
-A file that already fails outside the targets fails every attempt, since each
-checks the whole file: `simplify-proofs` and `repair-proofs` then answer
-`rejected` with `file_has_errors` and the file's first errors in `diagnostics`.
+A file that already fails outside the targets fails every attempt, as a tactic
+that closes its target is still checked with the whole file: `simplify-proofs` and
+`repair-proofs` then answer `rejected` with `file_has_errors` and the file's first
+errors in `diagnostics`.
 Fix those first. A failed attempt gives its first error in `diagnostic`, placed in
 the file with that attempt's text in place.
 `simplify-proofs` keeps a shorter proof only if it saves at least
@@ -309,14 +313,16 @@ each target's `status`. `repair-proofs` keeps the first tactic the whole file ac
 each `sorry`, where Lean expects a term as well as in a `by` block. It leaves `?_`
 placeholders alone.
 
-Every attempt checks the whole file, but its time limit covers only the theorem
-it changes: slow proofs elsewhere, imports and waiting do not use it up. The
-limit is `--tactic-timeout`, or without it the tactic's own budget (from 50 ms for
-`rfl` to 2 seconds for `aesop`, `grind` and `nlinarith`), plus time for the rest
-of that theorem. Each target lists its `attempts` with the limit each one had
-(`timeout_ms`) and how long its check of the whole file took (`elapsed_ms`): on a
-file that is slow to check, every attempt is slow. An attempt that ran out of time
-says what ran out in `timed_out`:
+An attempt's time limit covers only the theorem it changes: slow proofs
+elsewhere, imports and waiting do not use it up. The limit is `--tactic-timeout`,
+or without it the tactic's own budget (from 50 ms for `rfl` to 2 seconds for
+`aesop`, `grind` and `nlinarith`), plus time for the rest of that theorem. Each
+target lists its `attempts` with the limit each one had (`timeout_ms`) and how long
+it took (`elapsed_ms`). An attempt usually checks the whole file, so on a file that
+is slow to check it is slow too. There LeanWarp first tries the tactics in their
+theorem alone, and an attempt that this settles took only the tactic's own time
+and has no `timed_out`; the finished file is still checked whole. An attempt that
+ran out of time says what ran out in `timed_out`:
 
 - `declaration`: that limit. Raise `--tactic-timeout`.
 - `file`: the limit for checking one whole file. Split the file.
@@ -403,8 +409,9 @@ refused without running: `rejected`, with `failure.kind` `policy` and
 `check-files` for proofs that need the project's modules.
 Proofs with the same imports share a Lean worker and run faster.
 
-Without a target, a proof's `ok` means it compiles, its declarations pass Lean's
-kernel and it uses no extra axiom: not that it proves what you meant
+Without a target, a strict proof's `ok` means it compiles, its declarations pass
+Lean's kernel and it uses no extra axiom; a draft's (`--draft`) means only that Lean
+found no errors, and it may use `sorry`. Neither means it proves what you meant
 (`theorem x : True := trivial` is `ok`). A `target` fixes the statement: the
 proof is checked as `verify` checks a file, against `statement` in `context`,
 for the theorem `declaration`, and an accepted entry carries a `receipt`. A
@@ -434,35 +441,9 @@ replace `name.isInternalDetail || isPrivateName name` in it with
 `(privateToUserName name).isInternalDetail`, and analyze with that file.
 
 An analyzer of your own is a `.lean` file of one of the project's libraries with
-exactly one public definition named `analyze`, in any namespace:
-
-```lean
-import Lean
-open Lean Meta
-
-namespace Deps
-
-structure Edge where
-  name : Name
-  inType : Array Name
-  inProof : Array Name
-  deriving ToJson
-
-/-- What each theorem of a module uses, in its statement and in its proof. -/
-def analyze (module : Name) : MetaM (Array Edge) := do
-  let env ← getEnv
-  let some index := env.getModuleIdx? module | throwError "{module} is not imported"
-  let mut edges := #[]
-  for info in env.header.moduleData[index.toNat]!.constants do
-    if let .thmInfo theorem_ := info then
-      edges := edges.push {
-        name := info.name
-        inType := info.type.getUsedConstants
-        inProof := theorem_.value.getUsedConstants }
-  return edges
-
-end Deps
-```
+exactly one public definition named `analyze`, in any namespace. If the selection
+includes it, its own declarations appear in the records. Delete it when you are
+done: the records stay.
 
 - It is called once for each module selected, with that module's name. It can also
   be in `IO` or `CoreM`, and return an array of any type with a `ToJson`.
@@ -484,6 +465,114 @@ end Deps
   `peak_private_bytes`.
 - Modules that cannot be imported together, such as two with a `main`, refuse the
   whole analysis. The message names them: select only one.
+
+For a project's dependency graph, line ranges or unused declarations, write an
+analyzer instead of a program for `lean --run`, an `#eval` or a `run_cmd` that
+writes files. This one gives a record for each declaration a module's source
+writes, private ones included, also in a file that uses Lean's `module` keyword:
+`name`, as `uses` gives it; `readable`, the name as the source writes it, which
+differs for a private declaration; `kind`; `line` and `end_line`; and `uses`, the
+declarations its statement and its proof or value use. What Lean generates beside
+a declaration, such as a `match` or a termination proof, has no record of its own:
+`uses` looks through it. An inductive type uses its constructors, and each
+constructor uses its type.
+
+```lean
+import Lean
+open Lean Meta
+
+namespace Deps
+
+structure Decl where
+  name : Name
+  readable : Name
+  kind : String
+  line : Nat
+  end_line : Nat
+  uses : Array Name
+  deriving ToJson
+
+/-- Where the source writes `name`; none for what Lean generates, such as a `match`. -/
+def written (name : Name) : MetaM (Option DeclarationRanges) :=
+  if (privateToUserName name).isInternalDetail then pure none
+  else findDeclarationRangesCore? name
+
+/-- The constants `info` names; an inductive type also names its constructors. -/
+def names (info : ConstantInfo) : Array Name :=
+  let body := (info.value? (allowOpaque := true)).map (·.getUsedConstants)
+  let used := info.type.getUsedConstants ++ body.getD #[]
+  if let .inductInfo value := info then used ++ value.ctors else used
+
+/-- The written declarations `info` uses, looking through what Lean generated. -/
+def uses (env : Environment) (info : ConstantInfo) : MetaM (Array Name) := do
+  let mut found := #[]
+  let mut seen : NameSet := ({} : NameSet).insert info.name
+  let mut todo := names info
+  repeat
+    let some name := todo.back? | break
+    todo := todo.pop
+    if seen.contains name then continue
+    seen := seen.insert name
+    if (← written name).isSome then found := found.push name
+    else if let some generated := env.find? name then todo := todo ++ names generated
+  return found
+
+def kind (env : Environment) : ConstantInfo → String
+  | .thmInfo _ => "theorem"
+  | .ctorInfo _ => "constructor"
+  | .inductInfo value =>
+    if isClass env value.name then "class"
+    else if isStructure env value.name then "structure" else "inductive"
+  | .defnInfo value =>
+    if isInstanceCore env value.name then "instance"
+    else if env.isProjectionFn value.name then "field" else "definition"
+  | .axiomInfo _ => "axiom"
+  | _ => "opaque"
+
+/-- Each declaration a module's source writes, private ones included. -/
+def analyze (module : Name) : MetaM (Array Decl) := do
+  let env ← getEnv
+  let some index := env.getModuleIdx? module | throwError "{module} is not imported"
+  let mut decls := #[]
+  for name in env.header.moduleData[index.toNat]!.constNames do
+    let some place ← written name | continue
+    let some info := env.find? name | continue
+    decls := decls.push {
+      name, readable := privateToUserName name, kind := kind env info
+      line := place.range.pos.line, end_line := place.range.endPos.line
+      uses := ← uses env info }
+  return decls
+
+end Deps
+```
+
+```sh
+leanwarp analyze Analysis/Deps.lean 'MyProject.*' --output deps
+```
+
+What nothing reaches from the roots you give, in Python:
+
+```python
+import json
+
+roots = {"MyProject.main"}  # names as the source writes them
+records = [json.loads(line)["record"] for line in open("deps/records.jsonl")]
+by_name = {record["name"]: record for record in records}
+assert roots <= {r["readable"] for r in records}, "a root has no record"
+reached, todo = set(), [r["name"] for r in records if r["readable"] in roots]
+while todo:
+    name = todo.pop()
+    if name in by_name and name not in reached:
+        reached.add(name)
+        todo += by_name[name]["uses"]
+for record in records:
+    if record["name"] not in reached:
+        print(record["readable"], record["kind"], record["line"])
+```
+
+A proof uses what Lean recorded in it, such as the lemmas a `simp` call used. An
+attribute is not a use, so an instance or a `@[simp]` lemma nothing used is
+listed.
 
 The data is in a folder of `.leanwarp/analyses` for each analyzer and modules asked for, or in `--output`, which holds no other:
 
@@ -586,7 +675,8 @@ one from the files as they are, run `stop` and `disconnect` if connected, then
 either `connect --base NAME`, a separate base that leaves the other as it is, or
 `connect --new-base`, with `--base NAME` for a base other than `default`, which
 replaces that base for every folder that uses it. Pass the user's `--max-spend`
-either way. A connect without `--base` always means `default`; a refusal names the
+either way: the new workspace counts from zero, so for a total the user gave for the
+whole task, pass what is left of it. A connect without `--base` always means `default`; a refusal names the
 base this folder last connected with when that is another. On any rebuild, repeat every
 `--library PACKAGE/TARGET` from the original connect (MCP: pass the same `libraries` list). An `--ephemeral` workspace is never
 moved to another base: while it is connected, end it with `stop --delete` (`stop`
@@ -665,7 +755,8 @@ before anything is built. A check that imports a module from a library the
 environment does not build is refused with an error naming the module, its package
 and the `--library` to add. Other libraries change the base: run `stop` and
 `disconnect`, then `connect --library package/Target --new-base`, repeating the
-original `--base`, `--max-spend` and every other `--library`. Outside the project
+original `--base` and every other `--library`, and passing `--max-spend` as
+[The base](#the-base) says. Outside the project
 it answers only inside path dependencies (never what their ignore files leave out)
 and the directories `.leanwarpread` lists (one per line, relative to the project,
 such as `../shared`); it refuses any other read with an error naming the file. Add
@@ -706,8 +797,13 @@ LeanWarp serves the Lean 4 stable versions and release candidates from
 v4.26.0-rc1 that `leanwarp versions` lists, no nightlies, and adds new versions
 once they pass its checks.
 
-A lakefile without `lake-manifest.json` asks you to run `lake update` first.
-If a build fails, the error names the package or file; fix it locally, then run
+A Lake project needs its `lake-manifest.json`, except one whose lakefile requires
+no other package: LeanWarp supplies that one's. For any other, use the manifest the
+project keeps, or ask its maintainer for one: making a new one can move the versions
+it pins. If a build fails, the error names the package or file where it knows it.
+When Lake cannot load the project, it names the lakefile, where loading began; the
+cause can be in `lake-manifest.json` too, most often a package's or dependency's name
+that differs between the two, quoting included. Fix the cause, then run
 `leanwarp connect --retry`. `leanwarp environments` lists your environments,
 newest first, and their build status.
 
@@ -749,7 +845,9 @@ verification) has one `status`:
   and did not finish. A `timeout` keeps what Lean printed before its time ran
   out in `diagnostics`, when Lean returned it. `failure.kind` is `timeout`, `memory_limit`,
   `resource_limit`, `incomplete_reading`, `certification_incomplete`, `internal` or, for a `not_checked` one
-  the operation's time limit cut off or never reached, `time_limit` (retryable), or
+  the operation's time limit cut off or never reached, `time_limit` (retryable with
+  more time: raise or drop an `--execution-timeout` you gave, since the same limit
+  runs out the same way), or
   one of `check --all` that no batch reported on, `not_reported`,
   and `failure.retryable` says whether running it again can succeed. A `memory_limit` may be retried on a
   new, larger worker, which costs a worker start and loading the imports again.
@@ -890,7 +988,9 @@ counts those files, and `note` says why. An SDK before 0.2.20 recorded passes
 without the identity, so for those this cannot be told: `cache_older_sdk` counts the
 files checked again whose only passes are such, and `note` says so. That
 is all a cached `ok` says: it is never `verify`'s answer, and a `--draft` or
-`unchecked_packages` result is never recorded. The cache is a local speed-up only: anyone who can write the folder
+`unchecked_packages` result is never recorded. Beside the record,
+`.leanwarp/header-facts.json` keeps what each file's header imports, by the file's
+digest, so a later run reads again only the files that changed. The cache is a local speed-up only: anyone who can write the folder
 can change its record. To gate CI on the whole project, run `check --all
 --no-cache`, which reuses no recorded pass; to certify a proof of a fixed statement,
 run `verify` (with `--block` in CI).
@@ -911,13 +1011,13 @@ What to read in `result.result`:
 
 | Operation | Fields |
 | --- | --- |
-| `check` | `status` (`ok` when there are no errors), `strict` (`false` for a draft check, whose `ok` allows `sorry`), `diagnostics` and `cached`. With `--through`, `coverage`, and `status` `partial` unless it reached the end of the file. A lakefile's `warningAsError` is not applied: a file whose only problems are warnings is `ok` here though `lake build` with that option fails, so treat its warnings as errors yourself. When the diagnostics are too large to return, the verdict stays and `diagnostics` keeps errors first; `diagnostics_omitted` counts those left out. Each file keeps at most 32 diagnostics, and each `message` whole up to 8 KiB of JSON: a longer one is cut to 4 KiB, keeps its start and end, marks the middle as omitted and has `message_truncated: true`. The rest is not stored anywhere, `export` included: for output larger than that, print it in smaller messages. A strict check can pass over independently checked package imports. Without confirmed coverage, `unchecked_packages.packages` names the affected packages (see Verification policy). |
+| `check` | `status` (`ok` when there are no errors), `strict` (`false` for a draft check, whose `ok` allows `sorry`), `diagnostics` and `cached`. With `--through`, `coverage`, and `status` `partial` unless it reached the end of the file. Where the file's library sets `warningAsError`, in `leanOptions` or as `-DwarningAsError=true`, a warning fails the file, as it fails `lake build`: `rejected` with `failure.kind` `warning_as_error`, or a `partial` result that counts as refused (exit `1`). A draft's "declaration uses `sorry`" is not such a warning, nor is LeanWarp's own "imported declaration(s) are not proved; nothing checked here uses them", which Lean never gives. A passing `check_files` row with diagnostics counts every such warning in `warning_count`, which decides even when some are left out; any other result whose `diagnostics_omitted` may hide a warning fails too, and says so. A file whose own code sets `warningAsError` keeps Lean's verdict, and its `lean_options_ignored` names the option; a comment or a string that mentions it sets nothing. This verdict is the SDK's, made in the folder that submitted the check, which history and export read too: the stored result, the HTTP API and another folder's client keep Lean's `ok`. Lean's messages and their `raw.pos` count columns from 0; positions you pass, `holes` and `source_range` count them from 1. When the diagnostics are too large to return, the verdict stays and `diagnostics` keeps errors first; `diagnostics_omitted` counts those left out. Each file keeps at most 32 diagnostics, and each `message` whole up to 8 KiB of JSON: a longer one is cut to 4 KiB, keeps its start and end, marks the middle as omitted and has `message_truncated: true`. The rest is not stored anywhere, `export` included: for output larger than that, print it in smaller messages. A strict check can pass over independently checked package imports. Without confirmed coverage, `unchecked_packages.packages` names the affected packages (see Verification policy). |
 | `inspect` | `status` is `metadata_only` when the goals were read (`goal_status` `available`); `proof_state` means the same. It does not say whether a proof state was kept: `retained_proof_state` does. Run tactics with `try-tactics`, at a `sorry` or `?_`. With no goals to show, `status` is `unavailable`, with `unavailable_reason`; an inspection that failed is `error`. `goal_status` describes the selected state. `available` includes every goal and hypothesis. `no_goals` means a known empty tactic state. `omitted` counts the hidden goals in `context_omitted.goal_contexts`. `retained_proof_state`, when present, says whether the worker kept a proof state. It does not promise which tactic execution path will run. Also `selected_tactic` or `selected_hole`, `enclosing_declaration`, `premise_hints` and `context_omitted`. |
 | `try_tactics` | `results`: one entry per tactic, in the order given, each with `tactic`, `outcome`, `status`, `diagnostics`, `elapsed_ms` and `execution`. Tactics that differ only in surrounding whitespace share one trial. Later positions report `execution: repeated` and zero additional `elapsed_ms`. A result too large to return drops a repeated position's diagnostics first, and each entry's `diagnostics_omitted` counts those left out. `skipped` lists tactics that did not run, with a reason. With `--goals`, each has `state` in place of `outcome` and `execution`, with its `goals` (`target`, `hypotheses`), `goal_count` and `goals_omitted` when `open`; beside `results`, `hole`, `coverage`, `file_errors` and `live_document_lost`, or `unavailable` with a `status` when none was tried. |
-| `verify_target` | `status` `ok` and `receipt.policy` `fixed_target_kernel_check_v3` or `fixed_target_kernel_check_v2`; both count as verified. A rejection, a timeout or an infrastructure failure has `failure`. A proof or target context whose imports reach a package the environment's own build compiled is `rejected` with `unchecked_packages`, which names them. |
+| `verify_target` | `status` `ok` and `receipt.policy` `fixed_target_kernel_check_v3` or `fixed_target_kernel_check_v2`; both count as verified. A rejection, a timeout or an infrastructure failure has `failure`. A target context whose imports reach a package the environment's own build compiled is `rejected` with `unchecked_packages`, which names them; so is a proof, where the worker can't re-check them. An accepted proof that reaches them names them in `receipt.account_packages`, with `receipt.library_set_sha256` (see Verification policy). |
 | `holes` | `holes`: each placeholder that may still need a proof, with `kind`, `token`, its exact semantic `state` (`sorry`, `unresolved` or `unknown`), `unfinished` (always true) and source positions. One inside a declaration names it in `declaration`, as the source writes it, and `declaration_is_private` says whether it is `private`, so only that file can use it. A placeholder Lean filled, such as a term `_` or a `?_` a later tactic closed, is `resolved`: it is counted in `resolved_count` and `hole_count` but not listed. A filled `?_` is resolved independently of other holes in its declaration. `unfinished_count` counts confirmed `sorry` and `unresolved` placeholders. `unknown_count` is separate: an `unknown` hole is listed, since nothing shows it was filled. `hole_count` counts all placeholders Lean elaborated, not remaining goals; a binder `_` is not one. `holes_omitted` counts the open holes not listed, and `goals_omitted` the goals not returned, because of output limits. With `--at`, `holes` is one entry for each position, with `at` and, where there is no hole, `unavailable`. Goals (`target`, `hypotheses`) are returned only for the first 16 unfinished or unknown entries. `goal_status: omitted` means the context was not returned. `status: error` and `diagnostics` keep compilation errors. `diagnostics_complete` says whether elaboration finished. |
 | `proof_states` | `rows` in command order, a tactic before those nested in it. Each has `index`, `kind` (the syntax kind; null with `kind_omitted` when too long), `source_range` (UTF-8 byte offsets, 1-based lines and columns; null when the tactic does not map back to the file), `occurrence` (how many earlier rows share the range: `t <;> s` runs `s` once per goal), and `before` and `after`, each with `status` `available` (with `goal_count` and `state`, an `id` in `states`), `no_goals`, `omitted` (a goal too large, with `goal_count`) or `unavailable`. `states` holds each distinct goal list once per page. `cursor`, `next_cursor` (null after the last page), `tactic_count` (every row), `commands_unavailable`, and `diagnostics`. A file with errors is listed as far as Lean elaborated it, with `status` `error`. |
-| `suggest` | Either `status` `closed`, with `tactic`, `found_by` (when `tactic` is what a search such as `exact?` found), `verification` (`strict` or `declaration`), `patch` (`start_utf8_offset`, `end_utf8_offset`, `replacement`), `source_sha256` and `patched_source_sha256`. Or `not_closed`, with `tried`, `candidates`, `rejected_by_recheck`, `rejections` (each closing `tactic` the recheck refused, with its `reason`, listed below), `timed_out_tactics` (those that ran out of time, which may still close the hole) and `exhausted` (`portfolio` or `budget`). `portfolio` is `leanwarp` or `caller`. Or `not_checked`, with `failure`: why no tactic could be tried. |
+| `suggest` | Either `status` `closed`, with `tactic`, `found_by` (when `tactic` is what a search such as `exact?` found), `verification` (`strict` or `declaration`), `patch` (`start_utf8_offset`, `end_utf8_offset`, `replacement`), `source_sha256` and `patched_source_sha256`. Or `not_closed`, with `tried`, `candidates`, `rejected_by_recheck`, `rejections` (each closing `tactic` the recheck refused, with its `reason`, listed below), `timed_out_tactics` (those that ran out of time, which may still close the hole) and `exhausted` (`portfolio` or `budget`). When no recheck refused a tactic and every one tried ran out of time, it is no verdict (`decided` false, exit `4`), with a `hint`. `portfolio` is `leanwarp` or `caller`. Or `not_checked`, with `failure`: why no tactic could be tried. |
 | `extract_decls` | `declarations` with a source range in the file. These can include generated declarations such as a structure's `mk`, fields and derived instances. The CLI and MCP sort the returned rows by start line and column, then end line and column, before MCP shortens the list. The service can omit declarations before sorting. Raw receipts and exports keep the service order. Each has `name`, `kind`, `type`, `local_dependencies`, `dependencies` (up to 128, then `dependencies_omitted`), `level_params`, `is_unsafe`, `is_partial`, `is_private` and the source range. A `private` declaration is named as the source writes it, and only that file can use it. `declarations_omitted` counts any beyond 512 or beyond the result's size. With names (`--name`, or `names`), `declarations` are only those, each also with `dependency_evidence`: for each dependency its `name`, `roles` (`type`: the statement uses it; `value`: the proof or body does), `declaration_kind`, `local`, `provider_module` (the module that declares it; null when not known, as for one of this file) and, where they apply, `structural_parents`, `registered_instance` and `deprecated_replacement`; `dependency_evidence_omitted` counts those past 128. A declaration Lean generated, such as `foo._proof_1`, is listed when named, without a source range. `axiom_audits` has one entry for each name, an imported one included; a name the file does not declare makes the listing fail (`success: false`, exit `1`), and `not_found` lists it. `status` `ok`: `axioms` are all it depends on, imports included, `sorryAx` for a `sorry`; `axioms_omitted` counts those past 32. `status` `unavailable`: there is no audit, for the `reason` given (`declaration_not_found`, `kernel_check_incomplete`, `elaboration_incomplete` or `axiom_collection_failed`), and nothing is known of its axioms. These describe the file, even one with errors, and are not a verdict: `check` and `verify` are. |
 | `sorry2lemma` | `status` (`extracted`, `partial`, `unchanged`, `no_targets` or `failed`), and `targets`, each with `declaration_name`, `generated_lemma_name` and `status`. A target skipped because it cannot be lifted, such as a theorem written with pattern-matching alternatives, says why in `skip_reason`: prove that one in place. When `source_changed`, also `transformed_source` with its `transformed_source_sha256`. Then `final_check` and, if requested, `strict_final_check`. `operation_timed_out` says whether the time ran out, and a target it stopped has `timed_out` (`file` or `operation`). A transformed file too large to return gives `status` `error` with `error.code` `result_too_large`. |
 | `have2lemma`, `simplify_proofs`, `repair_proofs` | As `sorry2lemma`, without `final_check`: `status` (`have2lemma`: `extracted`, `partial`, `unchanged`, `no_targets` or `failed`; `simplify_proofs`: `simplified` in place of `extracted`; `repair_proofs`: `repaired`, `partial`, `no_targets` or `failed`), or `rejected` with `reason` (`file_has_errors`, `changes_declarations`, `changes_dependencies`, `edit_outside_declaration`, `declaration_has_other_holes`, `uses_unproved_or_extra_axiom`, `axiom_audit_unavailable`, `too_many_declarations`, `recheck_incomplete`). Counts `extracted`, `simplified` or `repaired`, with `failed` and `skipped`; `simplify_proofs` also has `bytes_saved`. Each target has its `status`, `replacement` when accepted, and, when only its edit was left out, `reason` and, if one decided it, `blocked_by`; `have2lemma` names `declaration_name`, `have_name` and `generated_lemma_name`, and gives `skip_reason` for a `have` it cannot state as a lemma before the theorem, so leave that one in place; `simplify_proofs` names `declaration_name`; `repair_proofs` gives the hole's `kind` and `range`. For `simplify_proofs` and `repair_proofs`, each target also has `attempts`: the `tactic`, its `status`, `timeout_ms`, when time ran out, `timed_out` (`declaration`, `file` or `operation`), and, when it failed, `diagnostic` (its first error, or else its first message: the tactic's own, or the file's; its position is in the file with that attempt's text in place). `rejected` with `file_has_errors` and an unchanged file means the file fails outside every target, so no attempt could pass: `diagnostics` gives the file's first errors. In a result too large to return, `attempts_omitted` and `diagnostics_omitted` count a target's details left out, and very long names are cut. |
@@ -988,9 +1088,11 @@ was recorded before it stopped, if it had started. Only the facts that apply app
 
 `timing` has `queued_ms`, `worker_ms` (getting a ready worker, including any
 start), `upload_ms` and `run_ms`. Parts of `run_ms` appear when they were timed:
-`local_imports_ms` (building the project's own imported files, with `local_imports_modules`, how many of its own modules that covered, and `local_imports_rebuilt`, how many of them Lean built rather than reuse), `elaboration_ms` (checks, including `imports_ms` when import loading was timed), `export_ms` and `checker_ms` (LeanWarp's independent re-check, in a strict `check`: exporting what Lean accepted, then the checker), and `proof_state_ms` and `tactics_ms` (`try-tactics` without `--goals`). `queued_ms` is
+`local_imports_ms` (preparing the project's own imported files: getting the base's and the last worker's builds ready, Lake's check of them and any rebuild, so it takes a few seconds even when nothing is rebuilt; with `local_imports_modules`, how many of its own modules that covered, and `local_imports_rebuilt`, how many of them Lean built rather than reuse), `elaboration_ms` (checks, including `imports_ms` when import loading was timed), `export_ms` and `checker_ms` (LeanWarp's independent re-check, in a strict `check`: exporting what Lean accepted, then the checker), and `proof_state_ms` and `tactics_ms` (`try-tactics` without `--goals`). `queued_ms` is
 left out when the operation was recovered after a failed attempt. Trials also report
-their own `execution` and `elapsed_ms`.
+their own `execution` and `elapsed_ms`. `total_ms` is the operation's own time, from
+its creation to its end: a wait before LeanWarp created it, such as a resend while the
+worker stopped, is not in it.
 
 A worker may start from a saved copy of one that had already done its setup, which
 is faster than a cold start. When a worker started for the operation, `timing` also
@@ -1002,7 +1104,7 @@ up to it.
 | `start_wait_ms` | Waiting for room to start a worker, after the wait in `queued_ms`. |
 | `create_ms` | Creating the worker. |
 | `ready_ms` | Waiting for the created worker to answer. |
-| `start_kind` | `copy`: started from a saved copy. `cold`: set up from the start. A copy of your connected environment never starts another account's worker. |
+| `start_kind` | `copy`: started from a saved copy. `cold`: set up from the start, as when no copy was ready or could be used; it says nothing about the project. If starts stay cold, send their operation IDs with `leanwarp feedback`. A copy of your connected environment never starts another account's worker. |
 | `isolation_ms` | With `cold`: the worker's whole setup before the project, unpacking and checking the Lean libraries included. |
 | `library_ms` | With `cold`: the part of `isolation_ms` spent unpacking and checking the Lean libraries. |
 | `project_ms` | With `cold`: preparing the project. |
@@ -1030,13 +1132,22 @@ with only the context you supply, so helper declarations in the candidate file
 can't change what the target means. Supply the target's imports and definitions
 with `--context-file` (MCP: `target_context`). The context may use imports
 served by LeanWarp, such as ready-built Mathlib, and definitions you supply
-directly. It cannot import your project's modules (`policy`). If the proof or
-context reaches a package built for your account, verification returns
-`rejected` with `failure.kind` `unchecked_packages`; this also applies to batch
-entries with a target. Declaration names must be ASCII. The candidate may
+directly. It cannot import your project's modules (`policy`), but the file you
+verify can. An import you add to the context becomes part of the trusted
+statement and can change what its notation means: check that the statement still
+says what the user asked. For several theorems, run `verify` once for each;
+without `--fresh`, each call runs on the warm worker. The proof may import
+packages built for your account: the checker re-checks with Lean's kernel every
+declaration it uses from them. The context may not. Nothing shows that their
+compiled files match their source, so a statement can't rest on them: such a
+verification returns `rejected` with `failure.kind` `unchecked_packages`, also
+for batch entries with a target. A worker whose engine can't re-check account
+packages refuses the proof too, as before. Declaration names must be ASCII. The candidate may
 repeat the context's definitions, as they are. A name the context declares always means
 the context's declaration: a candidate's own definition of it is not used, so a
-proof that needs a different definition is rejected (`kernel`).
+proof that needs a different definition is rejected (`kernel`). The proof may
+import modules LeanWarp serves that the context doesn't; one that declares a name
+the context declares otherwise is rejected (`policy`).
 
 On served Lean 4.32 and later, strict checks can independently check the
 declarations imported from packages your environment built. These include Git
@@ -1051,16 +1162,26 @@ it otherwise accepts that imports from those packages returns
 `unchecked_packages`. Only `ok` passes. Read
 `unchecked_packages.packages` and its `message`. This result exits `1` and
 stays out of the local pass record. Fixed-target verification rejects, on every
-version, a proof or target context that reaches an account-built package with
-`failure.kind` set to `unchecked_packages`.
+version, a target context that reaches an account-built package with
+`failure.kind` set to `unchecked_packages`, and a proof that does only where the
+worker can't re-check them. An accepted receipt whose proof reaches them names
+those packages in `receipt.account_packages`, each with `name` and `kind`: `git`
+with its `url` and `commit`, or `path` for uploaded files, a local Git checkout
+included. These are the packages the environment was built from; nothing shows
+that the compiled files match a commit. `receipt.library_set_sha256` is the
+SHA-256 of the sealed set, which fixes the files the proof used.
 Unknown imports count as reaching all account-built packages. A dependency
 outside the file's imports has no effect.
 
 Every declaration's axioms are audited. Only `propext`, `Classical.choice` and
 `Quot.sound` are allowed. `sorry`, `admit`, `native_decide`'s compiler axioms
 and any other axiom are rejected (`axioms`), including ones reached through
-imports. A declaration installed without kernel checking is rejected
-(`kernel`). A rejection is not permission to weaken the statement.
+imports. An imported declaration that is not proved, such as an imported `axiom` or a
+`sorry` in an imported module, that nothing checked uses: on Lean 4.26 to 4.31 it is
+rejected (`axioms`) when the imports, directly or through others, include a trusted
+package such as Mathlib; from 4.32 it gives the warning "N imported declaration(s) are
+not proved; nothing checked here uses them", and the check passes. A declaration
+installed without kernel checking is rejected (`kernel`). A rejection is not permission to weaken the statement.
 
 Every `example` is audited too. An `axioms` rejection's `failure.message` ends
 with LeanWarp's reason (`LeanWarp reported: …`), cut to 2,000 characters, which
@@ -1106,7 +1227,7 @@ one runs, another answers `operation_running`. Put several files or proofs in on
 
 Tools: `doctor`, `files`, `environments`, `connect`, `check` (`draft`, `through`, `timeout`),
 `inspect`, `try_tactics` (`goals`, `timeout_ms` per tactic; these three take `retention`), `verify_target`
-(`file`, `candidate_declaration`, `target_statement`, `target_context`, `fresh`),
+(`file`, `candidate_declaration`, `target_statement`, `target_context`, `fresh`, `execution_timeout`),
 `holes` (`goals`, `at`), `suggest` (`tactics` and `timeout_ms` optional), `apply`, `sorry2lemma`, `have2lemma`,
 `simplify_proofs`, `repair_proofs`, `extract_decls` (`names` optional), `proof_states` (`cursor`; full
 detail by default), `check_files` (`files`, `draft`, `timeout`),
@@ -1136,7 +1257,10 @@ Operation tools, `wait`, `cancel`, `recover` and `history` return a compact
 result by default: `success`, `operation_id`, `kind`, `state`, `revision`, any
 `error_code`, `error_message` and `retryable`, `counts` of diagnostics by severity, and
 `result` with errors first and long lists and text shortened. `omitted` maps
-each shortened path to how many entries or characters were left out. Pass
+each shortened path to how many entries or characters were left out. A batch's
+rows then lead with failures and may be left out, so match them by `file` or
+`custom_id`, never by position; `wait(operation_id=..., detail="full")` reads the
+whole result again, without running anything. Pass
 `detail: "full"` for the whole operation. If `proof_states` is still running,
 call `wait(operation_id=..., detail="full")` before asking for the next `cursor`.
 `analyze` has no `success`: read its `status`, and call it again with the same
@@ -1208,6 +1332,12 @@ the edit, `edited` would be `whole` again: a revision that had a whole draft che
 with that check's result, without `coverage`.
 [Editing](#editing) lists the `coverage` fields.
 
+Each kind's payload fields, such as `try_tactics`' `timeout_ms`, are in the [HTTP
+API's payload table](https://github.com/Isagoge-Labs/LeanWarp-SDK/blob/main/docs/http-api.md#operations).
+`wait` and `submit_and_wait` return the operation as stored, without the CLI's
+`money_stop`: for an operation a limit stopped,
+`project.status(operation_id=op["operation_id"])["operation"]["money_stop"]` adds it.
+
 `load_client()` reads the same key as the CLI. Like the CLI, `ProjectSession`
 keeps the workspace, revisions and any unfinished request in
 `.leanwarp/session.json`. `connect(timeout=..., retry=True, mathlib=False)`
@@ -1234,7 +1364,7 @@ JSON line per verdict as it arrives. `client.toolchain_environment()` returns
 the ready Mathlib environment; a project's own is listed by `leanwarp
 environments`. As with `verify_batch`, proofs and targets may import the
 environment's packages, such as Mathlib, but not a workspace's own modules.
-Items need a `target` unless `require_target=False`.
+Items need a `target` unless `require_target=False`; without one, `passed` says only that the proof compiles (with `strict=False`, `sorry` allowed), not that it proves what you meant.
 The workspaces it creates have no limit of their own: the shared limit and credit
 apply. To keep a run within a smaller budget, pass `workspace_ids` of workspaces
 created in one environment with limits (`max_spend_microusd`, or a task limit
@@ -1298,7 +1428,9 @@ idempotency key after `429`, `502`, `503`, `504` or a lost connection. It waits
 between attempts with jittered backoff, or as long as `Retry-After` asks, until
 the call's `deadline` or, without one, for a minute (15 seconds under MCP).
 `LeanWarpCloud(retries=N)` also caps the number of resends; `0` sends each
-request once. `wait()` returns only a finished operation: anything transient is
+request once. A proxy that refuses the connection or asks for credentials is not
+resent: the error is `proxy_refused`, and the proxy in `HTTPS_PROXY` or `ALL_PROXY`
+needs fixing. `wait()` returns only a finished operation: anything transient is
 a missed poll, as is a refusal without LeanWarp's error envelope, such as a
 proxy's `403`, and it raises `OperationTimeout` only when its `timeout` passes,
 or a definitive error such as `not_found` or `authentication_required`.
@@ -1335,7 +1467,7 @@ library emits one `DeprecationWarning` per process.
 | `workers_unavailable`, or a build failed with `build_unavailable` | LeanWarp can't start workers right now. Nothing was charged for a refused worker, and anything charged for a build's failed start is credited back automatically. Wait at least five minutes before running the command again. |
 | A build failed with `build_interrupted` | Run the same `connect` command again with `--retry` added, keeping its `--base`, `--library` and `--no-mathlib`. It waits, within the connect timeout, for the stopped build's cleanup (`environments` shows its `phase` as `retiring` meanwhile). The build's charge is credited back automatically, once its billing settles, up to $20 per build, when LeanWarp restarted or its storage failed, a step of the build failed to start, or the build stopped before the project's own configuration or build began. A build stopped that early is usually not charged at all, so its credit is zero; anything it was charged is credited, within the same $20. Any other stop while the project's own build ran is charged, because it cannot be told apart from one the build caused; LeanWarp can review it on request. |
 | `revision_conflict` from another machine | Decide with the other writer which files to keep. Then run `reconcile`: it adopts the workspace's revision and lists what the next sync uploads over theirs or deletes. Don't delete `.leanwarp/` to force it. |
-| The key was rotated, or lacks a permission | Sign in with a key for the same account that has the permission, then run the command again. `stop` works meanwhile. |
+| The key was rotated, or lacks a permission | Sign in with a key for the same account that has the permission, then run the command again. A running MCP server keeps the key it first used: restart it. `stop` works meanwhile. |
 | `base.changed` or `changes.too_large` in a Lake project | A separate base (`--base NAME`) or a new one (`--new-base`, which replaces it for every folder using it) is charged from prepaid credit: ask the user first. See [The base](#the-base) for the steps, which differ for an `--ephemeral` workspace. |
 | A plain-file project's toolchain changed, or it should switch between Mathlib and core Lean | `stop`, `disconnect`, then `doctor` and `connect`, with or without `--no-mathlib`. LeanWarp never infers the choice from imports, and results are not reused between the two. |
 | `.leanwarp/session.json` is damaged | Keep it. It may record an unfinished request. |
@@ -1357,7 +1489,8 @@ A plain `stop` is sent once. If the reply is lost, run `status` to see which
 generation is active. To retry a stop for a known generation, use
 `stop --generation N` (or `generation=N` in Python and MCP).
 A `stopping` reply confirms billing has ended for that generation. Cleanup
-continues until the workspace reports `stopped`. A saved request stays
+continues until the workspace reports `stopped`, often 10 to 30 seconds: an operation
+sent meanwhile waits for it before it starts, and `timing` does not count that wait. A saved request stays
 available for recovery.
 
 The project's connection lives in its `.leanwarp/` folder. A clone of the
@@ -1527,9 +1660,10 @@ less, down to its last minute or so, and stops when a limit cannot cover even th
 so work stops less than `final_hold_microusd` short of any limit. What a
 running worker holds already is out of `available_microusd`; under a workspace limit
 `usable_microusd` counts it back, and without one it is not known, so `usable_microusd`
-can then be less than a running worker can spend. `summary` says it in words: what
-the running worker holds besides `available_microusd`, or, when no new worker can start,
-how much more a start needs. It is a snapshot as of `as_of`: it reserves nothing.
+can then be less than a running worker can spend. `summary` says it in words: what is
+held for the workspace's worker besides `available_microusd`, or, when no new worker can
+start, how much more a start needs. A hold does not show that a worker runs: a stopped
+worker's lasts until its charge settles. It is a snapshot as of `as_of`: it reserves nothing.
 It works outside a project and while a build runs, and `--workspace ID` names
 any workspace of the account.
 
@@ -1577,9 +1711,9 @@ freed room.
 When what new work can spend is less than the worker's startup hold, `connect`
 says so in `spending_note`, and the CLI repeats it on stderr during each strict
 check and each `check --all`: a worker already running has its hold already, and
-stops once less than its final hold is left. While this workspace's worker runs under a
-workspace limit, the note says instead what that worker can still spend before it
-stops. Python reads it with
+stops once less than its final hold is left. While something is held for this
+workspace's worker under a workspace limit, the note says instead how much, and what a
+running worker can still spend before it stops. Python reads it with
 `ProjectSession.spending_note()`. `verify_many` writes the verdicts it kept and
 stops; run it again with the same output once the limit or the credit allows,
 and it sends only the rest.

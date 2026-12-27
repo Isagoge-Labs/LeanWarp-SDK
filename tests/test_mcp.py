@@ -196,8 +196,8 @@ def test_budget_tools_read_and_set_a_task_limit_and_a_money_stop_names_its_limit
     assert stored["money_stop"]["now"]["available_microusd"] == "50000"
 
 
-def test_a_build_the_shared_limit_stopped_is_a_money_stop_with_what_is_available_now():
-    from leanwarp_cloud.errors import EnvironmentBuildError
+def test_a_build_money_stop_and_an_sdk_error_start_with_their_code():
+    from leanwarp_cloud.errors import EnvironmentBuildError, SessionError, UsageError
     from leanwarp_cloud.mcp_server import _safe_tool
     from mcp.server.fastmcp.exceptions import ToolError
 
@@ -214,6 +214,20 @@ def test_a_build_the_shared_limit_stopped_is_a_money_stop_with_what_is_available
     assert shown.startswith("budget_exceeded (scope account): the environment is failed")
     assert "only the account owner raises the shared limit" in shown
     assert shown.endswith("As of then, $0.05 is available.")
+
+    # The SDK's own refusals start with their code, as the service's do; one without a
+    # code of its own reads as it is.
+    def refused(error: Exception) -> str:
+        def tool() -> dict[str, Any]:
+            raise error
+
+        with pytest.raises(ToolError) as raised:
+            asyncio.run(_safe_tool(tool)())
+        return str(raised.value)
+
+    running = SessionError("the previous operation is still running", code="operation_running")
+    assert refused(running) == "operation_running: the previous operation is still running"
+    assert refused(UsageError("a line is from 1")) == "a line is from 1"
 
 
 OPERATION_TOOLS = {
@@ -261,6 +275,12 @@ def test_every_operation_tool_returns_its_operation_id(served, tool):
         posted = (json.loads(r.content) for r in service.requests if r.method == "POST")
         sent = [body["payload"] for body in posted if "payload" in body]
         assert not option.keys() & sent[0].keys() and sent[-1] == {**sent[0], **option}
+    if tool == "verify_target":
+        # The operation's limit, too, is sent only when set.
+        call(server, tool, {**OPERATION_TOOLS[tool], "execution_timeout": 1800})
+        posted = [json.loads(r.content) for r in service.requests if r.method == "POST"]
+        runs = [body for body in posted if "payload" in body]
+        assert "timeout_seconds" not in runs[0] and runs[-1]["timeout_seconds"] == 1800
 
 
 def test_wait_status_and_cancel_accept_an_operation_id(served, tmp_path):
@@ -268,8 +288,9 @@ def test_wait_status_and_cancel_accept_an_operation_id(served, tmp_path):
     call(server, "connect")
     (tmp_path / "Main.lean").write_text("theorem t : True := by simp\n")
     service.lose = "/run"
+    # Unheld: a held submission's lost response is resent at once without its hold.
     with pytest.raises(Exception, match="transport_error"):
-        call(server, "check", {"file": "Main.lean"})
+        call(server, "check", {"file": "Main.lean", "wait_seconds": 0})
     lost = service.operation["operation_id"]
     runs = [r for r in service.requests if r.url.path.endswith("/run")]
     # A named wait only reads that operation; an unnamed one first resends the saved run.
@@ -299,7 +320,7 @@ def test_recover_returns_the_full_operation_on_request(served, tmp_path):
         (tmp_path / "Main.lean").write_text(f"theorem t : True := by {detail}\n")
         service.lose = "/run"
         with pytest.raises(Exception, match="transport_error"):
-            call(server, "check", {"file": "Main.lean"})
+            call(server, "check", {"file": "Main.lean", "wait_seconds": 0})
         recovered = call(server, "recover", {"detail": detail})
         assert ("omitted" not in recovered) is expect_full
         if expect_full:
@@ -545,6 +566,11 @@ def test_a_result_too_large_for_any_shortening_keeps_its_scalars():
     assert shown["result"] == {"status": "ok"}
     assert len(shown["omitted"]) == 500
     assert len(json.dumps(shown)) <= 16 * 1024
+    # The budget is UTF-8 bytes: 27 symbol-heavy goals fit in characters only.
+    holes = [{"goals": ["∀∃→≤∧" * 110] * 3} for _ in range(9)]
+    shown = compact(operation({"status": "ok", "holes": holes}))
+    assert len(shown["result"]["holes"]) == 3
+    assert len(json.dumps(shown, ensure_ascii=False).encode()) <= 16 * 1024
 
 
 def test_a_result_too_large_for_any_shortening_keeps_its_failure():

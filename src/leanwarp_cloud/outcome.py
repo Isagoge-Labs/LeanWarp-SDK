@@ -20,8 +20,9 @@ with no targets or only ``skipped`` ones, and ``timed_out`` ``file`` or
 
 from __future__ import annotations
 
+import re
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from operator import itemgetter
 from typing import Any
@@ -133,6 +134,16 @@ _REWRITE_TIMEOUT_HINT = (
 )
 _REWRITE_FILE_HINT = (
     "one check of the whole file took longer than its limit, so no target was tried: split the file"
+)
+# The engine gives no goals in a file with CRLF line ends; it says only that.
+_CRLF_GOALS_HINT = (
+    "goals are not given for a file with CRLF line ends: leave `--goals` out (`goals` "
+    "false in MCP and Python), or convert the file to LF line ends"
+)
+_SEARCH_TIMEOUT_HINT = (
+    "every tactic tried ran out of its time, so this is no verdict on them: try "
+    "`timed_out_tactics` again with a longer `--tactic-timeout` (`timeout_ms` in MCP and "
+    "Python), at most 60000"
 )
 
 
@@ -255,11 +266,15 @@ def judge_result(kind: object, result: object) -> Judgement:
         return UNDECIDED
     if kind in REWRITE_SUCCESSES and _out_of_time_before_any_target(status, result):
         return UNDECIDED
+    if kind == "suggest" and _inconclusive_search(status, result):
+        return UNDECIDED
     if kind == "check" and status == "partial":
-        # An error in what it covered refuses the file; without one, the rest is unchecked.
+        # An error in what it covered refuses the file, as does a warning where
+        # `warningAsError` is set; without either, the rest is unchecked.
         return Judgement(
             success=False,
-            decided=any(
+            decided=(_named_failure(result) and result["failure"]["kind"] == WARNING_AS_ERROR)
+            or any(
                 isinstance(item, dict) and item.get("severity") == "error"
                 for item in result["diagnostics"]
             ),
@@ -295,6 +310,94 @@ def judge_batch(result: Mapping[str, Any], *, entries: int) -> Judgement:
     if status != batch_status(result, entries=entries) or status == "incomplete":
         return UNDECIDED
     return Judgement(success=status == "ok", decided=True)
+
+
+#: The ``failure.kind`` of a file Lean accepted with a warning, where its library sets
+#: `warningAsError`.
+WARNING_AS_ERROR = "warning_as_error"
+# The warning a draft's `sorry` gives, which the draft and hole tools rely on.
+_SORRY_WARNING = re.compile(r"declaration uses ['`]sorry['`]\s*$")
+# LeanWarp's checker's own warning, which Lean never gives, so `lake build` never fails
+# on: its message has no position, as each of Lean's has.
+_CHECKER_WARNING = re.compile(
+    r"[0-9]+ imported declaration\(s\) are not proved; nothing checked here uses them: "
+)
+
+
+def warnings_as_errors(
+    kind: object, result: dict[str, Any], files: Collection[str], *, draft: bool
+) -> dict[str, Any]:
+    """``result``, of a ``check`` of one of ``files`` or a ``check_files``, with each of
+    ``files`` Lean accepted with a warning failed, as `lake build` fails it where its
+    library sets `warningAsError`: ``rejected`` with ``failure.kind`` `WARNING_AS_ERROR`, or
+    a ``partial`` one refused. A draft's ``sorry`` warning is not one, nor LeanWarp's
+    checker's own about unused unproved imports. A batch's counters
+    and status follow its rows. Nothing else changes: only a pass becomes a failure."""
+    if not files:
+        return result
+    if kind == "check":
+        return row_warnings_as_errors(result, draft=draft)
+    rows = result.get("results")
+    if kind != "check_files" or not isinstance(rows, list):
+        return result
+    judged = [
+        row_warnings_as_errors(row, draft=draft)
+        if isinstance(row, dict) and row.get("file") in files
+        else row
+        for row in rows
+    ]
+    passes = [
+        before["status"] for before, after in zip(rows, judged, strict=True) if after is not before
+    ]
+    if not passes:
+        return result
+    counts = {name: result[name] for name in BATCH_COUNTERS if type(result.get(name)) is int}
+    if len(counts) < len(BATCH_COUNTERS):
+        # Malformed counters stay so: the batch is no verdict either way.
+        return {**result, "results": judged}
+    for status in passes:
+        counts["passed" if status == "ok" else "unchecked_packages"] -= 1
+        counts["failed"] += 1
+    status = batch_status(counts, entries=len(rows))
+    return {**result, **counts, "status": status, "results": judged}
+
+
+def row_warnings_as_errors(row: dict[str, Any], *, draft: bool) -> dict[str, Any]:
+    """One file's ``row``, failed if Lean accepted it with a warning or may have. A row
+    that leaves diagnostics out may count all its warnings, as this judges them, before
+    any were (``warning_count``): only one without that count may hide a warning."""
+    diagnostics = row.get("diagnostics")
+    if row.get("status") not in ("ok", "unchecked_packages", "partial") or not isinstance(
+        diagnostics, list
+    ):
+        return row
+    warnings = [
+        item
+        for item in diagnostics
+        if isinstance(item, dict)
+        and item.get("severity") == "warning"
+        and not (draft and _SORRY_WARNING.search(str(item.get("message"))))
+        and not _CHECKER_WARNING.match(str(item.get("message")))
+    ]
+    omitted, counted = row.get("diagnostics_omitted"), row.get("warning_count")
+    found = max(counted, len(warnings)) if type(counted) is int else len(warnings)
+    if found:
+        why = f"Lean gave {found} warning(s)"
+    elif type(counted) is not int and type(omitted) is int and omitted > 0:
+        why = f"{omitted} diagnostic(s) left out of this result may hide a warning"
+    else:
+        return row
+    failure = {
+        "kind": WARNING_AS_ERROR,
+        "retryable": False,
+        "message": f"{why}, and this file's library sets `warningAsError`, under which "
+        "`lake build` fails a file for any warning",
+    }
+    return {
+        **row,
+        "failure": failure,
+        **({} if row["status"] == "partial" else {"status": "rejected"}),
+    }
 
 
 def _judge_entries(result: dict[str, Any]) -> Judgement:
@@ -360,6 +463,22 @@ def _out_of_time_before_any_target(status: str, result: dict[str, Any]) -> bool:
         )
         and (result.get("timed_out") == "file" or result.get("operation_timed_out") is True)
     )
+
+
+def _inconclusive_search(status: str, result: dict[str, Any]) -> bool:
+    """Whether a tactic search that closed nothing learnt nothing either: no recheck
+    refused a tactic, and every one it tried ran out of time (`timed_out_tactics`, which
+    also names any the engine could not try). That does not say they fail. Over its
+    whole list, each candidate is one of those; when its time ran out first, each it
+    tried (`tried`)."""
+    timed_out = result.get("timed_out_tactics")
+    if status != "not_closed" or result["rejections"] or not isinstance(timed_out, list):
+        return False
+    candidates = result.get("candidates")
+    attempted: int = result["tried"]
+    if result.get("exhausted") == "portfolio" and type(candidates) is int:
+        attempted = candidates
+    return len(timed_out) >= attempted
 
 
 def _named_packages(result: dict[str, Any]) -> bool:
@@ -569,6 +688,20 @@ def reported(operation: dict[str, Any]) -> dict[str, Any]:
         shown["hint"] = (
             _REWRITE_FILE_HINT if result.get("timed_out") == "file" else _REWRITE_TIMEOUT_HINT
         )
+    if (
+        operation.get("kind") == "suggest"
+        and judgement.decided is False
+        and isinstance(result.get("rejections"), list)
+        and type(result.get("tried")) is int
+        and _inconclusive_search(str(result.get("status")), result)
+    ):
+        shown["hint"] = _SEARCH_TIMEOUT_HINT
+    if (
+        operation.get("kind") == "try_tactics"
+        and isinstance(unavailable := result.get("unavailable"), str)
+        and "CRLF" in unavailable
+    ):
+        shown["hint"] = _CRLF_GOALS_HINT
     return shown
 
 

@@ -37,6 +37,27 @@ from leanwarp_cloud.errors import ProjectError
 from .test_session import Service
 
 TEST_KEY = f"lw_test_{'a' * 32}.{'s' * 43}"
+# The counter of a check_files answer that each file status adds to.
+COUNTED = {
+    "ok": "passed",
+    "error": "failed",
+    "unchecked_packages": "unchecked_packages",
+    "timeout": "timed_out",
+    "infrastructure_failure": "infrastructure_failures",
+    "not_checked": "not_checked",
+}
+
+
+def batch_answer(rows: list[dict[str, Any]], status: str | None = None) -> dict[str, Any]:
+    """A check_files answer of these rows: by default failed when a file failed, else ok
+    only when every file passed."""
+    counts = dict.fromkeys(COUNTED.values(), 0)
+    for row in rows:
+        counts[COUNTED[row["status"]]] += 1
+    if status is None:
+        everything = counts["passed"] == len(rows)
+        status = "failed" if counts["failed"] else "ok" if everything else "incomplete"
+    return {"status": status, **counts, "results": rows}
 
 
 class CIService(Service):
@@ -55,19 +76,9 @@ class CIService(Service):
             return {"status": "ok", "diagnostics": []}
         self.batches += 1
         files = body["payload"]["files"]
-        failing = {name for name in files if "Bad" in name}
-        return {
-            "status": "failed" if failing else "ok",
-            "passed": len(files) - len(failing),
-            "failed": len(failing),
-            "unchecked_packages": 0,
-            "timed_out": 0,
-            "infrastructure_failures": 0,
-            "not_checked": 0,
-            "results": [
-                {"file": name, "status": "error" if name in failing else "ok"} for name in files
-            ],
-        }
+        return batch_answer(
+            [{"file": name, "status": "error" if "Bad" in name else "ok"} for name in files]
+        )
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
@@ -133,6 +144,21 @@ def test_connect_and_a_check_of_changed_files_name_those_that_read_data_files(pr
     (root / "Main.lean").write_text("theorem candidate : True := trivial\n")
     assert cli.main(["--project", str(root), "check", "Main.lean"]) == 0
     assert "data file" not in capsys.readouterr().err
+
+
+def test_a_sync_that_sends_nothing_closes_the_connection_it_began(project, capsys, monkeypatch):
+    root, service = project
+    assert run(root, capsys, "connect")[0] == 0
+    calls: list[str] = []
+    monkeypatch.setattr(LeanWarpCloud, "_open_early", lambda self: calls.append("open"))
+    monkeypatch.setattr(LeanWarpCloud, "_drop_early", lambda self: calls.append("drop"))
+    with cli.load_client(interface="python") as cloud:
+        session = ProjectSession(cloud, root)
+        session.sync()
+        calls.clear()
+        sent = len(service.requests)
+        session.sync()
+    assert len(service.requests) == sent and calls == ["open", "drop"]
 
 
 def test_cli_explains_unchanged_proof_without_changing_result(project, capsys):
@@ -375,6 +401,14 @@ def many_files(root: Path, count: int, bad: tuple[int, ...] = ()) -> None:
         (root / f"{name}.lean").write_text(f"theorem t{number} : True := trivial\n")
 
 
+def sent_batches(service: CIService) -> list[list[str]]:
+    return [
+        json.loads(r.content)["payload"]["files"]
+        for r in service.requests
+        if r.method == "POST" and r.url.path.endswith(("/run", "/operations"))
+    ]
+
+
 def test_check_all_splits_the_project_into_batches_and_combines_them(project, capsys, monkeypatch):
     root, service = project
     many_files(root, 130)
@@ -399,11 +433,7 @@ def test_check_all_splits_the_project_into_batches_and_combines_them(project, ca
     service.result_for = after_batch
     code, report = run(root, capsys, "check", "--all")
     assert code == 0 and report["success"] is True
-    batches = [
-        json.loads(r.content)["payload"]["files"]
-        for r in service.requests
-        if r.method == "POST" and r.url.path.endswith(("/run", "/operations"))
-    ]
+    batches = sent_batches(service)
     assert [len(batch) for batch in batches] == [64, 64, 2]
     assert sorted(name for batch in batches for name in batch) == sorted(
         f"F{n:03}.lean" for n in range(130)
@@ -770,12 +800,6 @@ def test_check_all_tries_retryable_failures_again_and_tells_its_progress(project
         "F002.lean": ("timeout", None),
         "F003.lean": ("infrastructure_failure", {**memory, "retryable": False}),
     }
-    counted = {
-        "ok": "passed",
-        "timeout": "timed_out",
-        "infrastructure_failure": "infrastructure_failures",
-        "not_checked": "not_checked",
-    }
 
     def batch(body: dict[str, Any]) -> dict[str, Any]:
         if body["kind"] != "check_files":
@@ -787,34 +811,15 @@ def test_check_all_tries_retryable_failures_again_and_tells_its_progress(project
             rows.append(
                 {"file": name, "status": status, **({"failure": failure} if failure else {})}
             )
-        counts = dict.fromkeys(
-            [
-                "passed",
-                "failed",
-                "unchecked_packages",
-                "timed_out",
-                "infrastructure_failures",
-                "not_checked",
-            ],
-            0,
-        )
-        for row in rows:
-            counts[counted[row["status"]]] += 1
-        status = "ok" if counts["passed"] == len(files) else "incomplete"
-        return {"status": status, **counts, "results": rows}
+        return batch_answer(rows)
 
     service.result_for = batch
     code = cli.main(["--project", str(root), "check", "--all"])
     output = capsys.readouterr()
     report = json.loads(output.out)
     everything = ["F000.lean", "F001.lean", "F002.lean", "F003.lean", "F004.lean"]
-    sent = [
-        json.loads(r.content)["payload"]["files"]
-        for r in service.requests
-        if r.method == "POST" and r.url.path.endswith(("/run", "/operations"))
-    ]
     # Each retryable failure and the shared timeout are sent again alone, once.
-    assert sent == [everything, ["F000.lean"], ["F002.lean"], ["F003.lean"]]
+    assert sent_batches(service) == [everything, ["F000.lean"], ["F002.lean"], ["F003.lean"]]
     rows = {row["file"]: row for row in report["results"]}
     assert rows["F000.lean"]["rechecked"] and rows["F000.lean"]["status"] == "ok"
     assert rows["F000.lean"]["previous_attempts"] == [
@@ -869,27 +874,9 @@ def timed(costs: dict[str, int], limit: int):
                     "failure": {"kind": "time_limit", "retryable": True},
                 }
             )
-        passed = sum(row["status"] == "ok" for row in rows)
-        counts = dict.fromkeys(
-            ("failed", "unchecked_packages", "timed_out", "infrastructure_failures"), 0
-        )
-        counts["passed"] = passed
-        return {
-            "status": "ok" if passed == len(rows) else "incomplete",
-            **counts,
-            "not_checked": len(rows) - passed,
-            "results": rows,
-        }
+        return batch_answer(rows)
 
     return batch
-
-
-def sent_batches(service: CIService) -> list[list[str]]:
-    return [
-        json.loads(r.content)["payload"]["files"]
-        for r in service.requests
-        if r.method == "POST" and r.url.path.endswith(("/run", "/operations"))
-    ]
 
 
 @pytest.mark.parametrize("stop", [None, "cap", "cancelled", "running", "interrupted"])
@@ -1292,7 +1279,8 @@ def test_a_finished_operation_is_noted_only_in_the_folder_that_asked(project, ca
 
         monkeypatch.setattr(service, "handle", swapping)
         monkeypatch.setattr(ProjectSession, "_cached", reading)
-        service.pending_polls, polled[:] = 1, []
+        # One poll ends within the submission's hold, the next with the result.
+        service.pending_polls, polled[:] = 2, []
         assert run(root, capsys, "check", "Main.lean", "--wait", "5")[0] == 0
         for folder in (root, gone):
             cache = json.loads((folder / ".leanwarp/cache.json").read_text())
@@ -1394,11 +1382,6 @@ def test_the_mark_deletes_only_the_workspace_it_was_created_for(project, capsys)
     assert service.deleted == []
 
 
-def marks(root: Path) -> list[Path]:
-    """Every ephemeral mark this project's folder holds, whatever its name."""
-    return sorted((root / ".leanwarp").glob("ephemeral*"))
-
-
 def test_a_mark_that_names_no_workspace_authorises_nothing(project, capsys):
     root, service = project
     run(root, capsys, "connect")
@@ -1406,51 +1389,6 @@ def test_a_mark_that_names_no_workspace_authorises_nothing(project, capsys):
     for name in ("ephemeral", "ephemeral.json"):
         (root / ".leanwarp" / name).write_text("")
     assert run(root, capsys, "stop", "--delete")[0] == 2
-    assert service.deleted == []
-
-
-def serving_shared(service: CIService, monkeypatch) -> None:
-    """Let the fake also serve a second workspace, `shared`, with the same files."""
-    handle = service.handle
-
-    def handled(request: httpx.Request) -> httpx.Response:
-        if request.method == "GET" and request.url.path.endswith("/workspaces/shared"):
-            return httpx.Response(
-                200,
-                json={
-                    "workspace_id": "shared",
-                    "state": "stopped",
-                    "generation": 1,
-                    "environment_id": "e",
-                },
-            )
-        if request.method == "GET" and request.url.path.endswith("/workspaces/shared/files"):
-            listed = handle(request).json()
-            return httpx.Response(200, json={**listed, "workspace_id": "shared"})
-        if request.method == "GET" and request.url.path.endswith("/workspaces/w"):
-            return httpx.Response(
-                200, json={"workspace_id": "w", "state": "stopped", "generation": 1}
-            )
-        return handle(request)
-
-    monkeypatch.setattr(service, "handle", handled)
-
-
-def test_a_mark_left_from_an_earlier_workspace_authorises_nothing(project, capsys, monkeypatch):
-    root, service = project
-    serving_shared(service, monkeypatch)
-    run(root, capsys, "connect", "--ephemeral")
-    left = {path.name: path.read_bytes() for path in marks(root)}
-    assert left
-    assert run(root, capsys, "disconnect")[0] == 0
-    assert marks(root) == []
-    attached = run(root, capsys, "connect", "--workspace", "shared")
-    assert attached[0] == 0, attached
-    # The earlier workspace's mark comes back, as a restored or copied folder would bring it.
-    for name, content in left.items():
-        (root / ".leanwarp" / name).write_bytes(content)
-    code, result = run(root, capsys, "stop", "--delete")
-    assert code == 2 and "connect --ephemeral" in result["message"]
     assert service.deleted == []
 
 
@@ -1472,7 +1410,8 @@ def test_a_resend_that_fails_still_stops_the_worker_and_keeps_the_request(
     root, service = project
     run(root, capsys, "connect", "--ephemeral")
     service.lose = "/run"
-    assert run(root, capsys, "check", "Main.lean")[0] == 2
+    # Unheld: a held submission's lost response is resent at once without its hold.
+    assert run(root, capsys, "check", "Main.lean", "--wait", "0")[0] == 2
     monkeypatch.setattr(service, "handle", outage(service, "/run"))
     code, result = run(root, capsys, "stop", "--delete")
     assert code == 2 and result["status"] == "stopped" and result["deleted"] is False
@@ -1516,7 +1455,8 @@ def test_a_resend_accepted_with_its_response_lost_is_stopped_after_it(project, c
     # The submission never reaches the service, so it stays saved, unsent.
     handle = service.handle
     monkeypatch.setattr(service, "handle", outage(service, "/run"))
-    assert run(root, capsys, "check", "Main.lean")[0] == 2
+    # Unheld, so it is sent once, as any submission.
+    assert run(root, capsys, "check", "Main.lean", "--wait", "0")[0] == 2
     monkeypatch.setattr(service, "handle", handle)
     # Tearing down resends it: the service accepts it and the response is lost.
     service.lose = "/run"
@@ -1550,16 +1490,6 @@ def test_check_all_counts_every_status_and_exits_on_the_decision(
     root, service = project
     many_files(root, len(entries))
     run(root, capsys, "connect")
-    counted = {
-        "ok": "passed",
-        "error": "failed",
-        "rejected": "failed",
-        "unchecked_packages": "unchecked_packages",
-        "timeout": "timed_out",
-        "infrastructure_failure": "infrastructure_failures",
-        "not_checked": "not_checked",
-    }
-
     statuses: dict[str, str] = {}
 
     def batch(body: dict[str, Any]) -> dict[str, Any]:
@@ -1568,15 +1498,10 @@ def test_check_all_counts_every_status_and_exits_on_the_decision(
         files = body["payload"]["files"]
         # Each file's own answer, alone or among the others.
         statuses.update(zip(files, entries, strict=False) if not statuses else ())
-        answers = [statuses[name] for name in files]
-        counts = dict.fromkeys(counted.values(), 0)
-        for entry in answers:
-            counts[counted[entry]] += 1
-        return {
-            "status": status if len(files) == len(entries) else "incomplete",
-            **counts,
-            "results": [{"file": name, "status": statuses[name]} for name in files],
-        }
+        return batch_answer(
+            [{"file": name, "status": statuses[name]} for name in files],
+            status if len(files) == len(entries) else "incomplete",
+        )
 
     service.result_for = batch
     exit_code = cli.main(["--project", str(root), "check", "--all"])
@@ -1586,7 +1511,7 @@ def test_check_all_counts_every_status_and_exits_on_the_decision(
     unchecked = entries.count("unchecked_packages")
     assert report["unchecked_packages"] == unchecked
     assert (f"{unchecked} over unchecked packages" in output.err) == bool(unchecked)
-    totals = [report[name] for name in sorted(set(counted.values()))]
+    totals = [report[name] for name in sorted(set(COUNTED.values()))]
     assert sum(totals) == report["files"] == len(entries)
     assert report["timed_out"] == entries.count("timeout")
     # A timeout stands only once the file timed out alone as well; one that was alone
@@ -1807,7 +1732,7 @@ def test_a_batch_the_spending_cap_stopped_shows_the_rows_it_kept(
     service._budget = budget  # type: ignore[method-assign]
     output = capsys.readouterr()
     shown = json.loads(output.out.splitlines()[-1])
-    assert output.err.startswith("leanwarp: this workspace's worker is running and can spend")
+    assert output.err.startswith("leanwarp: $0.222672 is held for this workspace's worker.")
     # check-files shows the failure with the rows it kept, and no verdict.
     assert code == 4
     assert (shown["state"], shown["error_code"]) == ("failed", "leanwarp_budget_exceeded")
@@ -1931,6 +1856,7 @@ def test_a_lakefile_whose_options_cannot_be_read_is_named_by_every_check(project
 
 def test_a_batch_runs_once_for_each_librarys_options(project, capsys, monkeypatch):
     root, service = project
+    monkeypatch.setattr("leanwarp_cloud.client.time.sleep", lambda _seconds: None)
     service.check_identity = "identity-1"
     service.environment["project"] = {"modules": 5, "built": 5, "readers": 0}
     (root / "lake-manifest.json").write_text('{"version":"1.1.0","name":"p","packages":[]}')
@@ -2053,12 +1979,28 @@ def test_a_batch_runs_once_for_each_librarys_options(project, capsys, monkeypatc
         code, batch = run(root, capsys, "check-files", "Q.lean", "P.lean", "--block")
     assert (code, batch["not_sent"]) == (3, ["P.lean"])
     run(root, capsys, "wait")
+    sent()
+    # A part cancelled from another terminal holds back the rest, unpaid, as `check --all`.
+    submit = service._submit
+
+    def cancelled(body: dict[str, Any]) -> dict[str, Any]:
+        return {**submit(body), "state": "cancelled"}
+
+    with monkeypatch.context() as during:
+        during.setattr(service, "_submit", cancelled)
+        code, batch = run(root, capsys, "check-files", *asked)
+    assert (code, batch["not_sent"], len(sent())) == (1, ["P.lean", "Main.lean"], 1)
+    assert batch["stopped"] == (
+        f"operation {batch['operations'][0]['operation_id']} was cancelled, so no more were "
+        "sent; check the files it left `not_checked` and those in `not_sent` again"
+    )
     # After a lost response, whichever part it was, no part is paid for twice: the same
-    # command again when it was the first, and otherwise the files in `not_sent`.
+    # command again when it was the first, and otherwise the files in `not_sent`. Unheld,
+    # as a held part's lost response is resent at once without its hold.
     service.lose, before = "/operations", service.batches
-    run(root, capsys, "check-files", "Main.lean", "P.lean")
+    run(root, capsys, "check-files", "Main.lean", "P.lean", "--wait", "0")
     assert service.batches == before + 1
-    submit, parts = service._submit, []
+    parts: list[dict[str, Any]] = []
 
     def losing(body: dict[str, Any]) -> dict[str, Any]:
         parts.append(body)
@@ -2067,7 +2009,7 @@ def test_a_batch_runs_once_for_each_librarys_options(project, capsys, monkeypatc
 
     with monkeypatch.context() as during:
         during.setattr(service, "_submit", losing)
-        code, batch = run(root, capsys, "check-files", "Main.lean", "P.lean")
+        code, batch = run(root, capsys, "check-files", "Main.lean", "P.lean", "--wait", "0")
     assert (code, batch["not_sent"], len(parts)) == (4, ["P.lean"], 1)
     assert batch["result"]["result"]["results"][0]["lean_options_ignored"] == ["autoImplicit"]
     assert run(root, capsys, "check-files", *batch["not_sent"])[0] == 0

@@ -466,7 +466,7 @@ def _utf8(data: bytes, label: str) -> str:
     try:
         return data.decode("utf-8")
     except UnicodeDecodeError:
-        raise ProjectError(f"{label} is not UTF-8 text") from None
+        raise ProjectError(f"{label} is not UTF-8 text; save it as UTF-8") from None
 
 
 def _refuse_lakefile_secret(label: str, lakefile: bytes) -> None:

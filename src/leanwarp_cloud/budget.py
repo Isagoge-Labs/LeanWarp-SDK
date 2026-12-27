@@ -32,8 +32,9 @@ def summarized(budget: Mapping[str, Any]) -> dict[str, Any]:
     limited_by = min(_ORDER, key=lambda name: (amounts.get(name, float("inf")), _ORDER.index(name)))
     least = amounts[limited_by]
     held = _held(workspace)
-    # What a running worker holds is out of `least`: said beside it, it adds up.
-    beside = f", besides the {usd(held)} this workspace's running worker holds" if held else ""
+    # What is held for the workspace's worker is out of `least`: said beside it, it adds
+    # up. A hold says no more than that: a stopped worker's lasts until its charge settles.
+    beside = f", besides the {usd(held)} held for this workspace's worker" if held else ""
     if hold is None:
         usable = None
         reserve = (
@@ -49,7 +50,7 @@ def summarized(budget: Mapping[str, Any]) -> dict[str, Any]:
                 "available."
             )
         else:
-            who = "the running worker" if held else "a worker"
+            who = "the worker holding it" if held else "a worker"
             spend = f"so {who} can spend at least {usd(usable)} before it stops."
         reserve = (
             f"A worker needs {usd(hold)} to start and keeps up to that much reserved while it "
@@ -108,11 +109,13 @@ def room_note(budget: Mapping[str, Any]) -> str | None:
     limit = budget["limited_by"]
     usable = budget.get("usable_microusd")
     if _held(budget.get("workspace")) and usable is not None:
-        # Its worker runs, holding what it spends next: what matters is what it has left.
+        # Something is held for its worker: a running one's next minutes, or a stopped
+        # one's until its charge settles. What matters is what a running one has left.
         return (
-            f"this workspace's worker is running and can spend {usd(int(usable))} "
-            f"more before it stops, when less than {usd(_final_hold(budget))} is left. "
-            f"Starting it again then needs {usd(hold)}, and {usd(available)} is available, "
+            f"{usd(_held(budget.get('workspace')))} is held for this workspace's worker. "
+            f"Running, it can spend {usd(int(usable))} more before it stops, when less than "
+            f"{usd(_final_hold(budget))} is left; stopped, it keeps the hold until its charge "
+            f"settles. Starting it again needs {usd(hold)}, and {usd(available)} is available, "
             f"set by {_NAMES[limit]}. A check stopped then keeps the files it finished. "
             f"{_RAISE[_raised_by(budget, limit)]}"
         )

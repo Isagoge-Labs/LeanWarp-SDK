@@ -38,7 +38,12 @@ from .errors import (
 from .mcp_stdio import WORK
 from .outcome import reported
 from .resources import published_worker_resources
-from .session import MAX_INLINE_WAIT_SECONDS, ProjectSession, project_upload_plan
+from .session import (
+    MAX_INLINE_WAIT_SECONDS,
+    MAX_OPERATION_LIMIT_SECONDS,
+    ProjectSession,
+    project_upload_plan,
+)
 from .updates import noted
 
 # Warm checks usually finish within this; a cold start returns a pending operation.
@@ -111,13 +116,14 @@ def _safe_tool(  # noqa: UP047 - PEP 695 needs Python 3.12; the SDK supports 3.1
 
 def _message(error: LeanWarpError, priced: Pricer | None = None) -> str:
     """What a tool says of the error: a service's, or a money stop's such as a
-    build's, with its code and how to act on it; ``priced`` as for `_described`."""
+    build's, with its code and how to act on it; ``priced`` as for `_described`. One
+    the SDK raised starts with its code too, unless it has none of its own."""
     details = getattr(error, "details", None) or {}
     if isinstance(error, (LeanWarpCloudError, LeanWarpTransportError)) or (
         money_stop(error.code, details.get("scope")) is not None
     ):
         return _described(error, priced)
-    return str(error)
+    return str(error) if error.code == LeanWarpError.default_code else f"{error.code}: {error}"
 
 
 def _described(error: LeanWarpError, priced: Pricer | None = None) -> str:
@@ -295,9 +301,14 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
         wait_seconds: float,
         detail: Detail,
         retention: Retention | None = None,
+        timeout_seconds: int | None = None,
     ) -> dict[str, Any]:
         operation = session().submit_and_wait(
-            kind, payload, wait_seconds=wait_seconds, retention=retention
+            kind,
+            payload,
+            wait_seconds=wait_seconds,
+            timeout_seconds=timeout_seconds,
+            retention=retention,
         )
         return shown(operation, detail)
 
@@ -394,10 +405,10 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
     ) -> dict[str, Any]:
         """Set a task limit on this project's workspace (or workspace_id's): its total in
         microdollars, what it has charged included, so for $X of work set budget's
-        workspace.charged_microusd plus $X plus workspace.startup_hold_microusd; null
-        clears it. Only a limit an agent set can be changed: one the account owner set is
-        refused (limit_protected), and the shared limit is the owner's alone. Ask whoever
-        gave you your budget before going beyond it."""
+        workspace.charged_microusd plus $X; null clears it. Only a limit an agent set can
+        be changed: one the account owner set is refused (limit_protected), and the shared
+        limit is the owner's alone. Ask whoever gave you your budget before going beyond
+        it."""
         return session().set_budget(limit_microusd, workspace_id=workspace_id)
 
     @server.tool(annotations=read)
@@ -438,7 +449,8 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
         base, new_base: for base.changed (the project no longer fits its base). Ask the
         user first: other folders may use that base. Stop and disconnect if connected.
         Then a new base name builds a separate one; new_base true with the same name
-        replaces it for every folder. Repeat the original libraries and spending limit.
+        replaces it for every folder. Repeat the original libraries and what is left of
+        the spending limit.
         max_spend_microusd ($1 = 1000000): only for a limit the user gave. It covers the new
         workspace, not builds, and only the account owner changes it: omit it on an existing
         connection. One below the worker's hold (hold_microusd in resources) is refused
@@ -446,9 +458,9 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
         workspace_id: only when the user chose a workspace from workspaces; the result
         lists the files the next sync uploads over it.
 
-        In the result, budget says what new work can spend, spending_note warns when that
-        is less than the worker's next hold, and capacity_note, for the user, says that
-        checks run at the same time may take longer than usual or be retried.
+        Result: budget (what new work can spend), spending_note (little room beside the
+        worker's hold), and for the user capacity_note (checks at once may be slower) and
+        workspaces_note (under five more workspaces fit).
         """
         import anyio
 
@@ -681,6 +693,8 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
         target_statement: str,
         target_context: str = "",
         fresh: bool = False,
+        execution_timeout: Annotated[int, Field(ge=1, le=MAX_OPERATION_LIMIT_SECONDS)]
+        | None = None,
         wait_seconds: float = DEFAULT_WAIT_SECONDS,
         detail: Detail = "compact",
     ) -> dict[str, Any]:
@@ -688,15 +702,20 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
 
         target_context holds the imports and definitions the statement needs: imports
         LeanWarp serves, such as ready-built `import Mathlib`, and definitions you supply
-        directly, never this project's modules. If the proof or context reaches a
-        package built for your account, the result is rejected with failure.kind
-        unchecked_packages. Never weaken the statement or context to make a proof pass.
-        fresh runs on a separate worker that stops afterwards. success needs status
+        directly, never this project's modules (file may import them). If the context
+        reaches a package built for your account, the result is rejected with
+        failure.kind unchecked_packages: the statement can't rest on compiled files no one
+        compared with their source. The proof may use them; the checker re-checks them
+        (on a worker that can't, rejected too). Never weaken the statement or context to make a
+        proof pass. One theorem per call; calls share the warm worker unless fresh,
+        which runs on a separate worker that stops afterwards. success needs status
         ok and a receipt; rejected is a verdict (failure.kind: target_mismatch,
         axioms, ...), while timeout, infrastructure_failure and not_checked decide
         nothing: retry when failure.retryable is true; failure.kind incomplete_reading
         means remove the #exit or late import, and resource_limit means do what
-        failure.message says.
+        failure.message says. Lean's work, the re-check included, has 300 seconds, or
+        under an execution_timeout over 331 (seconds, at most 1800) that limit less 31:
+        raise it when a timeout that is not retryable used all of that.
         """
         return operate(
             "verify_target",
@@ -709,6 +728,7 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
             },
             wait_seconds=wait_seconds,
             detail=detail,
+            timeout_seconds=execution_timeout,
         )
 
     @server.tool(annotations=write)
@@ -1013,10 +1033,12 @@ def create_server(cloud: LeanWarpCloud | Callable[[], LeanWarpCloud], root: str)
         Each code is {"custom_id": ..., "proof": ...} with a unique custom_id; no
         file is uploaded. Proofs may import the environment's packages, such as
         Mathlib, but not this project's modules (use check_files for those). An entry
-        with a target whose proof or context reaches a package built for your account
-        is rejected with failure.kind unchecked_packages.
-        Without a target, ok means the source compiles, its declarations pass the
-        kernel and it uses no extra axioms, not that it proves what you meant: add
+        with a target whose context reaches a package built for your account is
+        rejected with failure.kind unchecked_packages, as is its proof on a worker that
+        can't re-check them.
+        Without a target, a strict ok means the source compiles, its declarations pass
+        the kernel and it uses no extra axioms (a draft ok, only that Lean found no
+        errors), not that it proves what you meant: add
         "target": {"context": imports, "statement": the Prop, "declaration": the
         theorem's name} to bind it, and an accepted entry carries a receipt.
         Strict by default; draft accepts proofs that compile and takes no target.

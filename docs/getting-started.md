@@ -16,7 +16,7 @@ You can check whether a project will run on LeanWarp before you sign up: run
 `leanwarp doctor` in the project's folder. Without a key, it compares your
 project with the environments LeanWarp offers. It uploads nothing.
 
-New connections require LeanWarp SDK 0.2.21 or later. Check your installed version with `leanwarp --version`, and run `leanwarp update` if it is older.
+New connections require LeanWarp SDK 0.2.22 or later. Check your installed version with `leanwarp --version`, and run `leanwarp update` if it is older.
 
 ## 1. Sign in
 
@@ -88,8 +88,10 @@ toward the account's shared spending limit and credit, not a workspace's limit;
 Lake project, whose libraries are the ones its `lake-manifest.json` locks; for
 some libraries but not Mathlib, make a Lake project that requires only those.
 
-A Lake project needs a `lake-manifest.json`; run `lake update` locally if it is
-missing. Git dependencies use pinned commits. To use a private GitHub repository,
+A Lake project needs a `lake-manifest.json`, except one whose lakefile requires no
+other package: LeanWarp supplies that one's. For any other, use the manifest the
+project keeps, or ask its maintainer for one: making a new one can move the versions
+it pins. Git dependencies use pinned commits. To use a private GitHub repository,
 connect it in the dashboard with a GitHub account that administers it. If access
 is paused, reconnect it there to use your existing workspaces again. Disconnecting the
 repository, removing LeanWarp's access to it on GitHub, or suspending or uninstalling the
@@ -145,21 +147,10 @@ In a Lake project, a draft check (`check --draft`, `check-files --draft`), `insp
 `try-tactics`, `holes` and `proof-states` may
 reuse an older build of an imported file that reads another file as text (such as
 with `include_str`). A strict check, `verify` and every other operation never do.
-
-After an edit, a strict check or `verify` builds again the imports you changed and, of
-the files that import them, those that see a difference, as `lake build` does. In a
-file that begins with `module`, a changed proof or private declaration shows only to
-files that say `import all` or have no `module` line, unless the proof uses other axioms
-than before, which newer Lean releases show to every importer. Any change to a file
-without that line shows to all that import it. Adding, removing or renaming a file
-builds again all that import it. Imports that differ from the base, or import a file you
-edited, may also be built again if their code, or that of a project file or a package built
-for you that they import, could read another file: `include_str`, `#eval`, file access,
-or its own macros, elaborators or tactics. If the target of a `verify` could read one,
-all that differ are.
-
 Files that Lean reads while compiling, such as with `include_str`, are not
-uploaded, so a check that needs one fails with a message saying so.
+uploaded, so a check that needs one fails with a message saying so. The
+[reference](../src/leanwarp_cloud/skills/leanwarp/references/usage.md#the-base) says which imports a strict check or `verify` builds
+again after an edit.
 
 The Lean options your `lakefile` sets, such as `maxSynthPendingDepth`, apply to
 every check and verification, as Lake would apply them. Options that could weaken
@@ -173,13 +164,19 @@ plainly (as with computed `globs`) gets only the options all your libraries shar
 A result names the options your lakefile sets that a file was checked without in
 `lean_options_ignored` (for a batch, on that file's row): such a file can pass a
 check though `lake build` would fail it.
-`warningAsError` is not applied either: a file with only warnings passes a check
-though `lake build` would fail it, so if your project sets it, treat a passing
-check's warnings as errors. A `lakefile.lean`
+Where a file's library sets `warningAsError`, a check that Lean accepts with a warning
+fails, as `lake build` fails it: the file is `rejected` with `failure.kind`
+`warning_as_error`, and the command exits non-zero. A draft check's "declaration uses
+`sorry`" warning does not count. A file whose own source names `warningAsError` keeps
+Lean's verdict, and `lean_options_ignored` names the option for it. This verdict is
+the SDK's, made in the folder that submitted the check: the stored result, the HTTP API
+and another folder's client keep Lean's `ok`. A `lakefile.lean`
 must write its options as literal lists, or earlier `Array LeanOption` definitions of them,
-for the SDK to read them from your local file. If LeanWarp cannot read every option the lakefile sets, including a
-`-D` argument in `moreLeanArgs`, it applies none and lists `leanOptions` there, and
-every check's `lean_options_note` says so, on stderr too, with how to write them.
+for the SDK to read them from your local file. An option set as `-Dname=value` in
+`moreLeanArgs` or `weakLeanArgs` is read as Lake reads it, and `leanOptions` win over it.
+If LeanWarp cannot read every option the lakefile sets, such as a `-D` written apart from
+its value, it applies none and lists `leanOptions` there, and every check's
+`lean_options_note` says so, on stderr too, with how to write them.
 
 `leanwarp files` lists the files the next command would upload: before a Lake project's
 first connect, all of them; after it, those that differ from its base. Environment inputs are sent separately. Files listed in `.gitignore` are left
@@ -302,10 +299,12 @@ LeanWarp reads the statement on its own, with only that context, and checks the
 proof against it with Lean's kernel, in a separate checker that never runs your
 source. So the proof can't change what the statement means. The context may
 use imports served by LeanWarp, such as ready-built Mathlib, and definitions you
-supply directly. It cannot import your project's modules. If the proof or
-context reaches a package built for your account, verification returns
-`rejected` with `failure.kind` `unchecked_packages`; this also applies to batch
-entries with a target. Proofs that use `sorry`, `admit`, `native_decide` or new
+supply directly. It cannot import your project's modules. The proof may use
+packages built for your account, whose declarations the checker re-checks with
+Lean's kernel. The context may not: nothing shows their compiled files match
+their source, so the statement can't rest on them. Such a verification returns
+`rejected` with `failure.kind` `unchecked_packages`, also for batch entries with
+a target. Proofs that use `sorry`, `admit`, `native_decide` or new
 axioms are rejected.
 
 ### Verify a dataset of proofs

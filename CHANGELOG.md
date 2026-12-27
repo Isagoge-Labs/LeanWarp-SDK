@@ -3,6 +3,107 @@
 What changed in the `leanwarp` command, its MCP server and the Python library, by release.
 Update an installed SDK with `leanwarp update`.
 
+## 0.2.23
+
+- History, `export` and MCP `history` read a check that a warning failed, where the file's
+  library sets `warningAsError`, as `wait` does: `rejected` with `warning_as_error`, not
+  `ok`. A comment or a string that mentions `warningAsError` no longer turns that rule off
+  for the file; only code that sets the option does.
+- `connect --max-spend` with a limit just above the worker's hold says in `spending_note`
+  that it leaves room for few restarts. Python's and MCP's `connect` return
+  `workspaces_note` when the account can hold fewer than five more workspaces, as the CLI
+  says on stderr.
+- An MCP tool's error the SDK itself raises starts with its code, such as
+  `operation_running: …`, as the service's do.
+- A proxy that refuses the connection or asks for credentials is reported as
+  `proxy_refused`, not retryable, and is not sent again: before, it read as
+  "could not reach LeanWarp" after a minute of resends.
+- A file that is not UTF-8 says to save it as UTF-8 or exclude it in `.leanwarpignore`.
+- A `suggest` whose every tactic tried ran out of time is no verdict (exit 4), with a
+  `hint` to try `timed_out_tactics` with a longer `--tactic-timeout`; before, it was a
+  decided `not_closed` (exit 1). `try-tactics --goals` on a file with CRLF line ends
+  says to leave `--goals` out or convert the file to LF.
+- The budget's words say what is held for a workspace's worker, not that the worker is
+  running: a stopped worker's hold lasts until its charge settles.
+
+- A command that waits for its result (`check`, and an MCP tool with `wait_seconds`) has
+  the service hold the submission until the operation ends, up to the wait, so a short
+  operation answers in one request, not two. Behind a proxy that ends held requests, the
+  same request is sent again at once without the hold, which is the same operation,
+  charged once, and that process asks for no more holds. `--no-wait` sends no hold.
+- `check --all` works out which saved passes still hold in milliseconds instead of
+  seconds once it has run in a folder: it keeps what each file's header imports in
+  `.leanwarp/header-facts.json`, by the file's digest, and reads again only the files
+  that changed: on a 728-file project 0.9 s became 5 ms, and on a 3,176-file one
+  2.2 s became 0.1 s. Its first run in a folder takes as long as before, and the saved
+  passes stay valid.
+- Over a base whose build failed some modules, `check --all` keeps a saved pass across
+  edits elsewhere for a file whose imports all built, where the service names the
+  modules built: before, one edit anywhere, even to a docstring, checked every file
+  again. A pass of a file that is or imports a failed module still holds only for the
+  exact tree it passed in. A base from before the service named them keeps the old rule.
+- Every command that reads the project reads it in less than half the time: the read
+  before a check of a 728-file project took 0.25 s and takes 0.11 s. A folder inside one
+  that can be listed but not entered is now named as a folder that cannot be read; before,
+  the command stopped with a traceback.
+- A command that sends work opens its connection to the API while it reads the
+  project, so its request no longer waits for TCP and TLS afterwards: one or two round
+  trips to the API saved per command, a strict check's too. Nothing is sent on that
+  connection before the request. It is opened only over HTTPS, never through a proxy
+  or to this machine; a sync that sends nothing, a command that fails first and closing
+  the client close it, and one that no request takes within 30 seconds closes itself.
+- The MCP server and the Python library keep an idle connection to the API for 55
+  seconds, not 5, so a call after an agent's pause no longer opens a new one.
+- **`verify` accepts a proof that uses packages built for your account.** The checker
+  re-checks with Lean's kernel every declaration the proof uses from them. A target
+  context that reaches one is still `rejected` with `unchecked_packages`: nothing shows
+  their compiled files match their source, so a statement can't rest on them. An accepted
+  receipt names the packages the proof reaches in `account_packages` (a Git package with
+  its URL and commit), and the sealed set's SHA-256 in `library_set_sha256`. A worker on
+  an older engine refuses such a proof as before.
+- **A proof may import modules the target context doesn't**, such as more of Mathlib
+  than a challenge file imports. Before, it was `rejected` with `policy`. A context
+  declaration that such a module declares otherwise is still `policy`. A proof that
+  needs the statement checked again over its wider imports reuses what that request
+  already proved, so it takes far less than twice as long.
+- A `verify` target whose `declaration` names a theorem of a package built for your
+  account, which the proof only imports, is `rejected` with `declaration_missing`: the
+  declaration must be the proof's own.
+- `simplify-proofs` and `repair-proofs` are faster on a file that is slow to check: they
+  first try each tactic in its theorem alone, and check the whole file only for an
+  attempt that this does not settle (a 12 KB file with 16 targets took 86 seconds, now 8).
+  Such an attempt's `elapsed_ms` is the tactic's own time.
+- On Lean 4.33 and later, strict checks of very large files are faster, as Lean's kernel
+  checks their theorems in parallel (4,400 theorems over Mathlib took 19 seconds, now 7),
+  and `exact?`, `apply?` and `rw?` take 0.25 to 0.45 seconds less on `import Lean`, and
+  several seconds less over Mathlib.
+- Four answers are now `lean`'s. A file that hides Lean's error with `#guard_msgs` (a
+  theorem whose type is not a proposition, or one that hits `maxHeartbeats`) passes; it
+  was an `infrastructure_failure`. A tactic that `try-tactics` tries at a hole and that
+  gives the goal a proof of another statement is `error`, with Lean's kernel message; it
+  could be `ok`. The first tactic tried at a `decreasing_by` hole answers by its own goals:
+  `omega` there was `open_goals` although it closes the goal. On Lean before 4.33, a
+  library search no longer reuses the index an earlier file built, so a file with a low
+  `maxHeartbeats` no longer passes on that index; a repeated search on `import Lean`
+  there takes about 0.8 seconds more.
+- `check-files` whose files need different Lean options stops at a cancelled part, as
+  `check --all` stops at a cancelled batch: no more parts are sent or charged, `stopped`
+  says which was cancelled, and `not_sent` lists the files never sent: check them, and
+  those the cancelled part left `not_checked`, again. Before, it sent the next part and
+  said `completed`.
+- `NO_PROXY` may hold an IPv6 range such as `fd00::/8` or a bracketed address such as
+  `[::1]` or `[::1]:8443`, and a range bypasses the proxy for every address in it.
+  Before, either stopped every command, even with no proxy set.
+- A `lakefile.toml` the SDK's TOML reader refuses has its options reported unread
+  (`lean_options_ignored` names `leanOptions`), as for an unreadable `lakefile.lean`.
+  Before, it ran with none of them and said nothing.
+- `verify-batch` ends a JSONL line only at a line feed, so a proof holding U+2028 or
+  U+0085 is no longer split. A compact MCP result is under 16 KiB of UTF-8, not of
+  characters. A request holding a file name or argument that is not UTF-8 raises
+  `UsageError`, as does an environment ID that is empty or not one path segment.
+- LeanWarp requires 0.2.22: older SDKs are refused new work with
+  `sdk_upgrade_required`; run `leanwarp update`.
+
 ## 0.2.22
 
 **Paid work can be stopped from the tool.**
@@ -32,6 +133,16 @@ Update an installed SDK with `leanwarp update`.
 
 Also new:
 
+- **Some checks that passed now fail, as `lake build` fails them.** Where a file's library
+  sets `warningAsError`, a `check`, `check-files` or `check --all` that Lean accepts with a
+  warning fails the file: `rejected`, with `failure.kind` `warning_as_error`, and the
+  command exits `1`. The option is still never sent to Lean, so a draft's "declaration
+  uses `sorry`" stays a warning, and it alone does not fail a draft. A pass `check --all`
+  saved before is judged again as it is read. A file whose own source names
+  `warningAsError` keeps Lean's verdict.
+- A Lean option set as `-Dname=value` in `moreLeanArgs` or `weakLeanArgs` is read as
+  Lake reads it, `leanOptions` winning over it. Before, one such argument meant no option
+  of the lakefile was applied.
 - `delete-environment ID` shows what deleting an environment (its built libraries and
   base) takes with it: every workspace that uses it. Nothing is deleted until you run it
   again with `--confirm-workspaces N`, N being the count it showed. Another N fails with

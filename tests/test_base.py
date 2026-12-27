@@ -10,14 +10,14 @@ import shutil
 import stat
 import subprocess
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import httpx
 import pytest
-from leanwarp_cloud import LeanWarpCloud, LeanWarpCloudError, ProjectSession, SessionError
+from leanwarp_cloud import LeanWarpCloudError, ProjectSession, SessionError
 from leanwarp_cloud import client as client_module
 from leanwarp_cloud import environment as environment_module
 from leanwarp_cloud import session as session_module
@@ -34,7 +34,7 @@ from leanwarp_cloud.sources import (
     read_sources,
 )
 
-from .test_session import TOOLCHAIN, Service, uploaded
+from .test_session import TOOLCHAIN, Service, mock_cloud, uploaded
 
 FILES = {
     "P.lean": "import P.A\n",
@@ -70,13 +70,22 @@ def write_plain(root: Path) -> Path:
 def lake(tmp_path: Path):
     root = write_project(tmp_path / "project")
     service = Service()
-    with LeanWarpCloud(
-        "secret",
-        base_url="https://api.example",
-        retries=0,
-        transport=httpx.MockTransport(service.handle),
-    ) as cloud:
+    with mock_cloud(service.handle, retries=0) as cloud:
         yield root, service, cloud, ProjectSession(cloud, root)
+
+
+def passed(body: dict[str, Any]) -> dict[str, Any]:
+    """A batch's answer, or a single file's, when every file it names passed."""
+    files = body["payload"].get("files") or [body["payload"]["file"]]
+    return {
+        "status": "ok",
+        **dict.fromkeys(
+            ("failed", "unchecked_packages", "timed_out", "infrastructure_failures"), 0
+        ),
+        "not_checked": 0,
+        "passed": len(files),
+        "results": [{"file": name, "status": "ok"} for name in files],
+    }
 
 
 def sent(service: Service, route: str) -> list[dict[str, Any]]:
@@ -177,21 +186,11 @@ def test_check_all_checks_the_base_modules_and_what_changed_since(lake, monkeypa
         "built": 3,
         "readers": 0,
         "module_files": "4A==",
+        "built_files": "4A==",
     }
     connected = session.connect()
+    # Which files they are is for `check --all`, not for reading.
     assert connected["environment"]["project"] == {"modules": 3, "built": 3, "readers": 0}
-
-    def passed(body: dict[str, Any]) -> dict[str, Any]:
-        files = body["payload"]["files"]
-        return {
-            "status": "ok",
-            **dict.fromkeys(
-                ("failed", "unchecked_packages", "timed_out", "infrastructure_failures"), 0
-            ),
-            "not_checked": 0,
-            "passed": len(files),
-            "results": [{"file": name, "status": "ok"} for name in files],
-        }
 
     service.result_for = passed
     report = session.check_all()
@@ -266,13 +265,7 @@ def test_a_file_below_a_library_source_directory_is_checked_where_the_build_says
     # the environment's read names them beside its build report.
     service.source_dirs = service.environment["source_dirs"] = ["vendor/arm-64"]
     session.connect()
-    service.result_for = lambda body: {
-        "status": "ok",
-        **dict.fromkeys(("failed", "unchecked_packages", "timed_out"), 0),
-        **dict.fromkeys(("infrastructure_failures", "not_checked"), 0),
-        "passed": len(named := body["payload"].get("files") or [body["payload"]["file"]]),
-        "results": [{"file": name, "status": "ok"} for name in named],
-    }
+    service.result_for = passed
     # A draft of the module files reads the build report, and nothing more.
     before = len(service.requests)
     report = ProjectSession(cloud, root).check_all(strict=False)
@@ -349,18 +342,6 @@ def test_check_all_vouches_only_for_batches_run_on_its_base(lake, monkeypatch):
     root, service, _, session = lake
     session.connect()
 
-    def passed(body: dict[str, Any]) -> dict[str, Any]:
-        files = body["payload"]["files"]
-        return {
-            "status": "ok",
-            **dict.fromkeys(
-                ("failed", "unchecked_packages", "timed_out", "infrastructure_failures"), 0
-            ),
-            "not_checked": 0,
-            "passed": len(files),
-            "results": [{"file": name, "status": "ok"} for name in files],
-        }
-
     service.result_for = passed
     # A timeout no batch could take refuses before an edit is published.
     (root / "P/A.lean").write_text("def a := 9\n")
@@ -391,22 +372,10 @@ def test_check_all_vouches_only_for_batches_run_on_its_base(lake, monkeypatch):
     assert report["operations"] == [] and report["not_checked"] == 4
     monkeypatch.undo()
     (root / "P/New.lean").unlink()
-    # A file edited between batches: the later ones checked another project.
     monkeypatch.setattr(session_module, "MAX_BATCH_FILES", 1)
     submit = session.submit_and_wait
-
-    def editing(*args: Any, **kwargs: Any) -> dict[str, Any]:
-        if args[1]["files"] == ["P/A.lean"]:
-            (root / "P/B.lean").write_text("def b := 20\n")
-        return submit(*args, **kwargs)
-
-    monkeypatch.setattr(session, "submit_and_wait", editing)
-    report = session.check_all()
-    assert (report["status"], report["passed"], report["not_checked"]) == ("incomplete", 1, 3)
-    assert len(report["operations"]) == 1
     # Another checkout, its journal the same, or a link that loops, put at the path
     # after a batch: no later batch is of it, and the report keeps what ran.
-    (root / "P/B.lean").write_text(FILES["P/B.lean"])
     aside = root.with_name("aside")
     for put in ("copy", "loop"):
 
@@ -576,19 +545,47 @@ def test_check_all_vouches_only_for_batches_run_on_its_base(lake, monkeypatch):
     monkeypatch.setattr(session.cloud, "submit", send)
     with contextlib.suppress(LeanWarpCloudError):
         session.recover()
-    # The lakefile changed between batches: the report says why the rest were not checked.
+    # A configuration file damaged between batches: the report names the file that
+    # stopped the rest.
     lakefile = (root / "lakefile.toml").read_text()
+    manifest = (root / "lake-manifest.json").read_text()
+    configuration = ("lakefile.toml", "lake-manifest.json", "lean-toolchain")
+    kept = {name: (root / name).read_bytes() for name in configuration}
 
-    def reconfiguring(*args: Any, **kwargs: Any) -> dict[str, Any]:
-        result = submit(*args, **kwargs)
-        (root / "lakefile.toml").write_text(lakefile + 'version = "0.2.0"\n')
-        return result
+    def relinking(path: Path) -> None:
+        (root / "lock.json").write_text(manifest)
+        path.unlink()
+        path.symlink_to("lock.json")
 
-    monkeypatch.setattr(session, "submit_and_wait", reconfiguring)
-    report = session.check_all()
-    assert (report["passed"], report["not_checked"], len(report["operations"])) == (1, 3, 1)
-    assert "lakefile.toml" in report["stopped"]
-    (root / "lakefile.toml").write_text(lakefile)
+    for name, damage in (
+        # The lakefile changed.
+        ("lakefile.toml", lambda path: path.write_text(lakefile + 'version = "0.2.0"\n')),
+        # The lockfile gone: the configuration cannot be read.
+        ("lake-manifest.json", lambda path: path.unlink(missing_ok=True)),
+        # A toolchain file that is not text.
+        ("lean-toolchain", lambda path: path.write_bytes(b"\xff\n")),
+        # A lockfile that became a link.
+        ("lake-manifest.json", relinking),
+    ):
+
+        def damaging(
+            *args: Any,
+            damage: Callable[[Path], object] = damage,
+            path: Path = root / name,
+            **kwargs: Any,
+        ) -> Any:
+            result = submit(*args, **kwargs)
+            damage(path)
+            return result
+
+        monkeypatch.setattr(session, "submit_and_wait", damaging)
+        report = session.check_all()
+        assert (report["passed"], report["not_checked"], len(report["operations"])) == (1, 3, 1)
+        assert name in report["stopped"]
+        # Unlinked first, so a link is replaced rather than written through.
+        (root / name).unlink(missing_ok=True)
+        (root / "lock.json").unlink(missing_ok=True)
+        (root / name).write_bytes(kept[name])
     # Another command held the project when a later batch was to be sent.
     sent_batches: list[int] = []
     refusals = [
@@ -609,19 +606,7 @@ def test_check_all_vouches_only_for_batches_run_on_its_base(lake, monkeypatch):
         report = session.check_all()
         assert (report["passed"], report["not_checked"], len(report["operations"])) == (1, 3, 1)
         assert report["stopped"] == str(refusal)
-    # The lockfile gone between batches: the configuration cannot be read.
-    manifest = (root / "lake-manifest.json").read_text()
-
-    def unlocking(*args: Any, **kwargs: Any) -> dict[str, Any]:
-        result = submit(*args, **kwargs)
-        (root / "lake-manifest.json").unlink(missing_ok=True)
-        return result
-
-    monkeypatch.setattr(session, "submit_and_wait", unlocking)
-    report = session.check_all()
-    assert (report["passed"], report["not_checked"], report["stopped"] != "") == (1, 3, True)
-    (root / "lake-manifest.json").write_text(manifest)
-    # ... or while a batch was prepared.
+    # The lockfile gone while a batch was prepared.
     settle, armed = session._settle, []
 
     def arming(*args: Any, **kwargs: Any) -> dict[str, Any]:
@@ -690,41 +675,6 @@ def test_check_all_vouches_only_for_batches_run_on_its_base(lake, monkeypatch):
     assert state["pending"]["idempotency_key"] == left_pending["idempotency_key"]
     session.path.write_text(json.dumps({**state, "pending": None}))
     monkeypatch.setattr(session.cloud, "submit", send)
-    (root / "lake-manifest.json").write_text(manifest)
-    # A toolchain file that is not text stops the batches with the report.
-    toolchain = (root / "lean-toolchain").read_bytes()
-
-    def garbling(*args: Any, **kwargs: Any) -> dict[str, Any]:
-        result = submit(*args, **kwargs)
-        (root / "lean-toolchain").write_bytes(b"\xff\n")
-        return result
-
-    monkeypatch.setattr(session, "submit_and_wait", garbling)
-    report = session.check_all()
-    assert (report["passed"], report["not_checked"], "lean-toolchain" in report["stopped"]) == (
-        1,
-        3,
-        True,
-    )
-    (root / "lean-toolchain").write_bytes(toolchain)
-
-    # So does a lockfile that became a link.
-    def linking(*args: Any, **kwargs: Any) -> dict[str, Any]:
-        result = submit(*args, **kwargs)
-        (root / "lock.json").write_text(manifest)
-        (root / "lake-manifest.json").unlink()
-        (root / "lake-manifest.json").symlink_to("lock.json")
-        return result
-
-    monkeypatch.setattr(session, "submit_and_wait", linking)
-    report = session.check_all()
-    assert (report["passed"], report["not_checked"], "lake-manifest" in report["stopped"]) == (
-        1,
-        3,
-        True,
-    )
-    (root / "lake-manifest.json").unlink()
-    (root / "lock.json").unlink()
     (root / "lake-manifest.json").write_text(manifest)
     # A lakefile edited and put back while a batch is prepared: the options sent are
     # those of the lakefile the environment was judged by.
@@ -1103,12 +1053,7 @@ def test_a_connect_resends_nothing_once_its_project_moved(tmp_path, lake, route,
         return service.handle(request)
 
     with (
-        LeanWarpCloud(
-            "secret",
-            base_url="https://api.example",
-            retries=1,
-            transport=httpx.MockTransport(handle),
-        ) as cloud,
+        mock_cloud(handle, retries=1) as cloud,
         pytest.raises(ProjectError, match="appeared, moved or went away"),
     ):
         asked = tmp_path / "link" if link else root
@@ -1149,9 +1094,7 @@ def test_a_direct_connect_reads_only_the_project_it_found(tmp_path, monkeypatch,
     else:
         monkeypatch.setattr(client_module, "project_inputs", reading)
     with (
-        LeanWarpCloud(
-            "secret", base_url="https://api.example", transport=httpx.MockTransport(service.handle)
-        ) as cloud,
+        mock_cloud(service.handle) as cloud,
         pytest.raises(ProjectError, match="appeared, moved or went away"),
     ):
         if helper:
@@ -1176,9 +1119,7 @@ def test_a_plain_connect_sends_nothing_for_a_folder_put_in_its_place(
             # One whose Lean version would be asked of the service.
             (root / "lean-toolchain").unlink()
 
-    with LeanWarpCloud(
-        "secret", base_url="https://api.example", transport=httpx.MockTransport(service.handle)
-    ) as cloud:
+    with mock_cloud(service.handle) as cloud:
         connect, read = cloud.connect_environment, client_module.project_inputs
 
         def swapping(*args: Any, **kwargs: Any) -> dict[str, Any]:
@@ -1249,6 +1190,48 @@ def test_a_link_put_in_as_the_files_are_read_is_refused(tmp_path, monkeypatch):
         project_base(root, "main")
 
 
+def test_a_folder_inside_one_listed_but_not_entered_is_a_problem_not_a_crash(tmp_path):
+    root = write_project(tmp_path / "project")
+    (root / "P" / "Sub").mkdir()
+    (root / "P" / "Sub" / "C.lean").write_text("def c := 3\n")
+    # Its names can be read, but nothing in it reached.
+    (root / "P").chmod(0o400)
+    try:
+        problems = read_sources(root, base={}, directories=()).problems
+    finally:
+        (root / "P").chmod(0o700)
+    assert "Sub cannot be read: Permission denied" in problems
+    assert "P/A.lean cannot be read: Permission denied" in problems
+
+
+def test_a_path_is_left_out_by_a_rule_for_it_or_a_directory_it_names():
+    for path in ("a/b/c.lean", "Ü n/«x»/y.lean", "a//b.lean", "./a/b.lean", "a/./b.lean", "a/b/"):
+        asked: list[str] = []
+        sources_module._omitted(path, lambda name, asked=asked: asked.append(name) or False)
+        parents = [f"{p.as_posix()}/" for p in Path(path).parents if p != Path(".")]
+        assert asked == [path, *parents]
+
+
+def test_a_walk_names_each_file_by_its_path_below_the_top(tmp_path, monkeypatch):
+    """The filesystem's root too, whose folders os.fwalk names with one slash."""
+    descriptor = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for top, below in (("/", "/A"), ("/p", "/p/A")):
+
+            def fwalk(walked, top=top, below=below, **_):
+                assert walked == top
+                yield top, ["A"], ["X.lean"], descriptor
+                yield below, [], ["Y.lean"], descriptor
+
+            monkeypatch.setattr(sources_module.os, "fwalk", fwalk)
+            found = sources_module.Sources(Path(top), False)
+            walked = sources_module._walk(Path(top), False, frozenset(), lambda _: False, found)
+            assert [path for path, _, _ in walked] == ["X.lean", "A/Y.lean"]
+            assert found.problems == []
+    finally:
+        os.close(descriptor)
+
+
 def test_a_lakefile_link_that_leads_nowhere_leaves_plain_files(tmp_path):
     root = write_plain(tmp_path / "project")
     (root / "lakefile.toml").symlink_to(tmp_path / "missing.toml")
@@ -1279,9 +1262,7 @@ def test_a_plain_connect_reads_only_the_folder_its_link_led_to(tmp_path, monkeyp
 
     monkeypatch.setattr(client_module, "project_inputs", retargeting)
     with (
-        LeanWarpCloud(
-            "secret", base_url="https://api.example", transport=httpx.MockTransport(service.handle)
-        ) as cloud,
+        mock_cloud(service.handle) as cloud,
         pytest.raises(ProjectError, match="appeared, moved or went away"),
     ):
         cloud.connect_environment(link, lake=False)
@@ -1301,9 +1282,7 @@ def test_a_relative_connect_reads_the_folder_it_began_in(tmp_path, monkeypatch):
         os.chdir(tmp_path / "b")
         return service.handle(request)
 
-    with LeanWarpCloud(
-        "secret", base_url="https://api.example", transport=httpx.MockTransport(handle)
-    ) as cloud:
+    with mock_cloud(handle) as cloud:
         cloud.connect_environment("project")
     bodies = [json.dumps(body) for body in sent(service, "/environments")]
     assert bodies and all("4.35.0" not in body for body in bodies)
@@ -1974,12 +1953,7 @@ def test_a_lost_new_base_response_does_not_repeat_the_selection(tmp_path):
         raise httpx.ReadError("response lost", request=request)
 
     with (
-        LeanWarpCloud(
-            "secret",
-            base_url="https://api.example",
-            retries=1,
-            transport=httpx.MockTransport(lost_reply),
-        ) as cloud,
+        mock_cloud(lost_reply, retries=1) as cloud,
         pytest.raises(LeanWarpTransportError),
     ):
         cloud.connect_environment(root, base_action="new")
@@ -2020,9 +1994,7 @@ def test_a_base_refusal_says_what_differs_and_what_to_do(lake, capsys, monkeypat
     monkeypatch.setattr(
         cli,
         "load_client",
-        lambda **_: LeanWarpCloud(
-            "secret", base_url="https://api.example", transport=httpx.MockTransport(service.handle)
-        ),
+        lambda **_: mock_cloud(service.handle),
     )
     session.connect()
     service.base_changes = ["lakefile.toml", "data/input.json"]

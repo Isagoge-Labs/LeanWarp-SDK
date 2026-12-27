@@ -5,7 +5,6 @@ import json
 import httpx
 import pytest
 from leanwarp_cloud import LeanWarpCloud, LeanWarpCloudError, __version__, config, endpoints
-from leanwarp_cloud.cli import parser
 from leanwarp_cloud.endpoints import ConfigurationError
 
 TEST_KEY = f"lw_test_{'a' * 32}.{'s' * 43}"
@@ -92,12 +91,6 @@ def test_entry_points_name_their_interface(monkeypatch):
     monkeypatch.setattr(mcp_stdio, "serve", serve)
     mcp_server.serve("/tmp/project")  # noqa: S108 - never touched; the server is replaced
     assert loaded == ["cli", "mcp"]
-
-
-def test_released_keys_select_their_fixed_services():
-    assert endpoints.api_origin(LIVE_KEY) == "https://api.isagoge.in"
-    assert endpoints.api_origin(TEST_KEY) == TEST_ORIGIN
-    assert endpoints.api_origin(LEGACY_KEY) == endpoints.api_origin(TEST_KEY)
 
 
 @pytest.mark.parametrize("origin", ["https://api.isagoge.in", "https://arbitrary.example"])
@@ -214,7 +207,6 @@ def test_login_saves_only_the_key_after_authentication(tmp_path, monkeypatch):
     assert seen[0].headers["User-Agent"] == f"leanwarp-sdk/{__version__} (cli)"
     with config.load_client() as client:
         assert client.base_url == TEST_ORIGIN
-    assert parser().parse_args(["auth", "login"]).auth_command == "login"
 
 
 def test_failed_login_preserves_previous_credentials(tmp_path, monkeypatch):

@@ -22,9 +22,6 @@ from typing import Any
 from .client import LeanWarpCloud
 from .errors import UsageError
 
-# Context-manager and lifecycle methods are the async client's own.
-_OWN = frozenset({"close"})
-
 
 class AsyncLeanWarpCloud:
     """``await client.check(...)`` for every ``LeanWarpCloud`` method.
@@ -59,7 +56,7 @@ class AsyncLeanWarpCloud:
 
     def __getattr__(self, name: str) -> Callable[..., Awaitable[Any]]:
         method = getattr(LeanWarpCloud, name, None)
-        if name.startswith("_") or name in _OWN or not callable(method):
+        if name.startswith("_") or not callable(method):
             raise AttributeError(name)
 
         @functools.wraps(method)

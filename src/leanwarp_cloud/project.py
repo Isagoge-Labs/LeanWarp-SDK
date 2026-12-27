@@ -12,7 +12,7 @@ import posixpath
 import re
 import stat
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -86,7 +86,10 @@ _LAKEFILE_FIELD = re.compile(
 )
 # A literal list of string placeholders, the only Lean arguments read.
 _LAKEFILE_STRINGS = re.compile(r'#\[\s*(?:"[0-9]+"\s*(?:,\s*"[0-9]+"\s*)*)?\]')
-_LEAN_ARGUMENTS = ("moreLeanArgs", "weakLeanArgs")
+# Lean's arguments, in the order Lake passes them.
+_LEAN_ARGUMENTS = ("weakLeanArgs", "moreLeanArgs")
+# An argument that sets one option, as Lean reads it.
+_OPTION_ARGUMENT = re.compile(r"-D([^=]+)=(.*)", re.DOTALL)
 # The fields that say which modules a target holds.
 _HOLDING_FIELDS = ("srcDir", "roots", "globs", "root")
 # A quoted name with a dot in it names no file this reader can tell.
@@ -174,6 +177,9 @@ class ProjectLeanOptions:
     ignored: tuple[str, ...]
     # The libraries and executables, where they build with different options.
     targets: tuple[_Target, ...] = ()
+    # Whether `warningAsError` is set, which is never sent to Lean: a draft's `sorry`
+    # must stay a warning. A check's result applies it instead (`outcome.warnings_as_errors`).
+    warning_as_error: bool = False
 
     def of(self, path: object) -> ProjectLeanOptions:
         """The options to check the file at ``path`` with: those of the library that
@@ -212,7 +218,7 @@ class ProjectLeanOptions:
     @property
     def identity(self) -> str:
         """Equal only for the same options: as JSON, where `1` is not `true`."""
-        return json.dumps([self.applied, self.ignored], sort_keys=True)
+        return json.dumps([self.applied, self.ignored, self.warning_as_error], sort_keys=True)
 
     def public(self) -> dict[str, Any]:
         return {
@@ -268,7 +274,7 @@ def _option_assignments(value: Any) -> Iterator[tuple[str, Any]]:
 
 # A lakefile's options: the package's, each Lean target's (a library or an executable,
 # which Lake builds with its own), and whether all could be read. Each comes with the
-# fields that name it and its modules, as a `lakefile.toml` gives them.
+# fields that name it, its modules and its Lean arguments, as a `lakefile.toml` gives them.
 _Declared = tuple[list[tuple[str, Any]], Mapping[str, Any]]
 _LakefileOptions = tuple[_Declared, list[_Declared], bool]
 
@@ -310,19 +316,36 @@ def _held_modules(
     return "" if directory == "." else f"{directory}/", (*selected, *below)
 
 
-def _sets_options_by_argument(arguments: object) -> bool:
-    """Whether Lean arguments may set an option: `-D`, alone or among clustered short options."""
-    return isinstance(arguments, list) and any(
-        isinstance(argument, str) and re.match(r"-[^-=]*D", argument) is not None
-        for argument in arguments
-    )
+def _argument_options(target: Mapping[str, Any], field: str) -> list[tuple[str, Any]] | None:
+    """The options a target's Lean arguments in ``field`` set, each written
+    `-Dname=value`; None if one may set an option otherwise, such as `-D` alone or among
+    clustered short options."""
+    found: list[tuple[str, Any]] = []
+    arguments = target.get(field)
+    for argument in arguments if isinstance(arguments, list) else ():
+        if not isinstance(argument, str) or re.match(r"-[^-=]*D", argument) is None:
+            continue
+        if (option := _OPTION_ARGUMENT.fullmatch(argument)) is None:
+            return None
+        # Lean reads the text by the option's type: these are a `Bool` or a `Nat`.
+        text = option[2]
+        value: Any = (
+            text == "true"
+            if text in {"true", "false"}
+            else int(text)
+            if re.fullmatch(r"[0-9]+", text)
+            else text
+        )
+        found.append((option[1], value))
+    return found
 
 
 def _toml_options(text: str) -> _LakefileOptions:
     try:
         lakefile = _toml.loads(text)
     except _toml.TOMLDecodeError:
-        return ([], {}), [], True
+        # Lake accepts some files this parser refuses, so their options go unread.
+        return ([], {}), [], False
     libraries = [
         {**target, "executable": kind == "lean_exe"}
         for kind in ("lean_lib", "lean_exe")
@@ -330,15 +353,10 @@ def _toml_options(text: str) -> _LakefileOptions:
         for target in listed
         if isinstance(target, dict)
     ]
-    readable = not any(
-        _sets_options_by_argument(table.get(key))
-        for table in (lakefile, *libraries)
-        for key in _LEAN_ARGUMENTS
-    )
     return (
         (list(_option_assignments(lakefile.get("leanOptions"))), lakefile),
         [(list(_option_assignments(library.get("leanOptions"))), library) for library in libraries],
-        readable,
+        True,
     )
 
 
@@ -473,9 +491,10 @@ def _lean_options(text: str) -> _LakefileOptions:
     Only a narrow form is read: top-level `package`, `lean_lib` and `lean_exe` declarations
     whose indented `leanOptions` fields are literal lists, `++` and earlier in-file
     `Array LeanOption` definitions without parameters, and whose Lean arguments are
-    literal strings without `-D`. Anything else that could set an option, such as an unresolved
-    or namespaced name, a computed argument or a declaration this reader does not
-    find, makes the whole file unreadable: no option's value could then be certain.
+    literal strings (`_argument_options` reads them). Anything else that could set an
+    option, such as an unresolved or namespaced name, a computed argument or a
+    declaration this reader does not find, makes the whole file unreadable: no option's
+    value could then be certain.
     """
     skeleton = _lean_skeleton(text.replace("\r\n", "\n"))
     if skeleton is None:
@@ -549,14 +568,8 @@ def _lean_options(text: str) -> _LakefileOptions:
                 continue
             fields += 1
             if field[2] != "leanOptions":
-                literal = _LAKEFILE_STRINGS.fullmatch(expression) is not None
-                readable = (
-                    readable
-                    and literal
-                    and not _sets_options_by_argument(
-                        [strings[int(index)] for index in re.findall(r'"([0-9]+)"', expression)]
-                    )
-                )
+                readable = readable and _LAKEFILE_STRINGS.fullmatch(expression) is not None
+                held[field[2]] = [strings[int(i)] for i in re.findall(r'"([0-9]+)"', expression)]
                 continue
             listed = _lean_option_list(expression, before(index), strings)
             readable = readable and listed is not None
@@ -598,11 +611,11 @@ def project_lean_options(root: str | Path) -> ProjectLeanOptions:
     options this cannot see.
 
     Lake builds each library and executable with the package's options and then
-    its own, the later value of an option winning, so a file in one is checked with those
-    (`ProjectLeanOptions.of`). Any other file is checked only with the options every
-    target builds with at the same value; the rest are reported. If any option the
-    lakefile sets cannot be read, none is applied: an unread override could change any
-    of them.
+    its own, the later value of an option winning, and those of `leanOptions` over those
+    of `-D` arguments, so a file in one is checked with those (`ProjectLeanOptions.of`).
+    Any other file is checked only with the options every target builds with at the same
+    value; the rest are reported. If any option the lakefile sets cannot be read, none is
+    applied: an unread override could change any of them.
     """
     project = Path(root)
     # The lakefile Lake selects: a link that leads nowhere is none.
@@ -649,11 +662,12 @@ def unread_options_note(root: str | Path) -> str:
     then names `leanOptions`): which lakefile, and how to write them."""
     name = next((name for name in LAKEFILES if (Path(root) / name).is_file()), "the lakefile")
     how = (
-        "write each under [leanOptions] as `name = value`, not as a `-D` argument"
+        "write each under [leanOptions] as `name = value`, or as one `-Dname=value` argument"
         if name == "lakefile.toml"
         else "write `leanOptions` as a literal list, such as "
         "#[⟨`autoImplicit, false⟩, ⟨`maxRecDepth, 2000⟩], or as an earlier "
-        "`Array LeanOption` definition of one, with no `-D` argument"
+        "`Array LeanOption` definition of one, and each `-D` argument as one literal "
+        '"-Dname=value"'
     )
     return (
         f"LeanWarp could not read the Lean options {name} sets, so this ran with none of "
@@ -673,16 +687,28 @@ def lakefile_lean_options(name: str, raw: bytes | None) -> ProjectLeanOptions:
     except RecursionError:
         # Definitions nested deeper than this reader follows.
         return ProjectLeanOptions({}, ("leanOptions",))
-    scopes = [dict(package[0] + options) for options, _ in libraries] or [dict(package[0])]
+    # Lake passes the package's weak arguments, the target's, then the package's other
+    # arguments and the target's; `leanOptions` win over all of them.
+    arguments = [
+        [_argument_options(held, field) for field in _LEAN_ARGUMENTS]
+        for _, held in (package, *libraries)
+    ]
+    complete = complete and all(found is not None for both in arguments for found in both)
+    (weak, more), *own = [[found or [] for found in both] for both in arguments]
+    scopes = [
+        dict(weak + its_weak + more + its_more + package[0] + options)
+        for (options, _), (its_weak, its_more) in zip(libraries, own, strict=True)
+    ] or [dict(weak + more + package[0])]
 
-    def reported(applied: Iterable[str], scope: Mapping[str, Any]) -> ProjectLeanOptions:
+    def reported(applied: Collection[str], scope: Mapping[str, Any]) -> ProjectLeanOptions:
         kept = {
             name: scope[name]
             for name in applied
             if complete and _supported_lean_option(name, scope[name])
         }
         ignored = scope.keys() - kept.keys() | (set() if complete else {"leanOptions"})
-        return ProjectLeanOptions(kept, tuple(sorted(ignored)))
+        strict = complete and "warningAsError" in applied and scope["warningAsError"] is True
+        return ProjectLeanOptions(kept, tuple(sorted(ignored)), warning_as_error=strict)
 
     shared = reported(
         [
@@ -755,5 +781,5 @@ def _ignore_matcher(texts: Mapping[str, bytes]) -> Callable[[str], bool]:
         try:
             lines.extend(raw.decode("utf-8").splitlines())
         except UnicodeDecodeError as error:
-            raise ProjectError(f"{name} is not UTF-8 text") from error
+            raise ProjectError(f"{name} is not UTF-8 text; save it as UTF-8") from error
     return GitIgnoreSpec.from_lines(lines).match_file

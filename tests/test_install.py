@@ -246,21 +246,35 @@ def test_upgrade_command_follows_the_installation(tmp_path):
     ]
 
 
-def test_update_upgrades_then_refreshes_skills_with_the_new_release(monkeypatch):
+@pytest.fixture
+def uv_tool(monkeypatch):
+    """`leanwarp update` for a release installed as a uv tool."""
     monkeypatch.setattr(
         updates, "upgrade_command", lambda *_a, **_k: ["uv", "tool", "upgrade", "leanwarp"]
     )
-    commands: list[list[str]] = []
+
+
+def upgrading_to_9_9_9(
+    refreshed: subprocess.CompletedProcess[str], commands: list[list[str]] | None = None
+):
+    """Commands that upgrade to 9.9.9, whose `setup --refresh` answers ``refreshed``."""
 
     def run(command: Sequence[str]) -> subprocess.CompletedProcess[str]:
-        commands.append(list(command))
+        if commands is not None:
+            commands.append(list(command))
         if command[-1] == "--version":
             return completed(stdout="leanwarp 9.9.9\n")
         if command[-1] == "--refresh":
-            return completed(stdout=json.dumps({"agents": [{"agent": "agents", "skill": "/s"}]}))
+            return refreshed
         return completed()
 
-    report = updates.update(run=run)
+    return run
+
+
+def test_update_upgrades_then_refreshes_skills_with_the_new_release(uv_tool):
+    commands: list[list[str]] = []
+    refreshed = completed(stdout=json.dumps({"agents": [{"agent": "agents", "skill": "/s"}]}))
+    report = updates.update(run=upgrading_to_9_9_9(refreshed, commands))
     assert report["status"] == "updated" and report["version"] == "9.9.9"
     assert report["previous"] == __version__ and report["skills_refreshed"] == ["/s"]
     assert "compatible updates" in report["next"] and "uvx" in report["next"]
@@ -379,11 +393,7 @@ def test_setup_exits_nonzero_when_a_config_could_not_be_read(monkeypatch, capsys
     assert json.loads(capsys.readouterr().out)["agents"][0]["mcp"] == "unreadable_config"
 
 
-def test_update_reports_a_timeout_instead_of_crashing(monkeypatch):
-    monkeypatch.setattr(
-        updates, "upgrade_command", lambda *_a, **_k: ["uv", "tool", "upgrade", "leanwarp"]
-    )
-
+def test_update_reports_a_timeout_instead_of_crashing(uv_tool):
     def slow(command: Sequence[str]) -> subprocess.CompletedProcess[str]:
         raise subprocess.TimeoutExpired(list(command), 600)
 
@@ -391,38 +401,17 @@ def test_update_reports_a_timeout_instead_of_crashing(monkeypatch):
     assert report["status"] == "failed" and "timed out" in report["message"]
 
 
-def test_update_says_when_installed_skills_were_not_refreshed(monkeypatch):
-    monkeypatch.setattr(
-        updates, "upgrade_command", lambda *_a, **_k: ["uv", "tool", "upgrade", "leanwarp"]
-    )
-
-    def run(command: Sequence[str]) -> subprocess.CompletedProcess[str]:
-        if command[-1] == "--version":
-            return completed(stdout="leanwarp 9.9.9\n")
-        if command[-1] == "--refresh":
-            return completed(2, stdout='{"error": "local_error"}')
-        return completed()
-
-    report = updates.update(run=run)
+def test_update_says_when_installed_skills_were_not_refreshed(uv_tool):
+    refreshed = completed(2, stdout='{"error": "local_error"}')
+    report = updates.update(run=upgrading_to_9_9_9(refreshed))
     assert report["status"] == "skills_not_refreshed" and report["version"] == "9.9.9"
     assert "leanwarp setup --refresh" in report["message"]
 
 
-def test_update_says_which_skill_files_it_left_as_they_were(monkeypatch):
-    monkeypatch.setattr(
-        updates, "upgrade_command", lambda *_a, **_k: ["uv", "tool", "upgrade", "leanwarp"]
-    )
+def test_update_says_which_skill_files_it_left_as_they_were(uv_tool):
     left = {"path": "/home/u/.claude/skills/leanwarp/SKILL.md", "state": "user_file"}
     refreshed = {"agents": [{"agent": "claude-code", "skill": "/s", "skill_files_left": [left]}]}
-
-    def run(command: Sequence[str]) -> subprocess.CompletedProcess[str]:
-        if command[-1] == "--version":
-            return completed(stdout="leanwarp 9.9.9\n")
-        if command[-1] == "--refresh":
-            return completed(stdout=json.dumps(refreshed))
-        return completed()
-
-    report = updates.update(run=run)
+    report = updates.update(run=upgrading_to_9_9_9(completed(stdout=json.dumps(refreshed))))
     assert report["status"] == "skills_partly_refreshed"
     assert report["skill_files_left"] == [left] and report["skills_refreshed"] == ["/s"]
     assert "leanwarp setup --refresh" in report["message"]

@@ -229,6 +229,27 @@ def test_a_build_money_stop_and_an_sdk_error_start_with_their_code():
     assert refused(running) == "operation_running: the previous operation is still running"
     assert refused(UsageError("a line is from 1")) == "a line is from 1"
 
+    # What the session warned of before the error follows its message.
+    def kept() -> dict[str, Any]:
+        raise running
+
+    with pytest.raises(ToolError) as raised:
+        asyncio.run(_safe_tool(kept, told=lambda: ["Kept the replaced workspace w."])())
+    assert str(raised.value).endswith("still running; Kept the replaced workspace w.")
+
+
+def test_a_session_warning_reaches_the_next_result_once(served, tmp_path, monkeypatch):
+    _, server = served
+    note = "1 file(s) read a data file LeanWarp does not upload (Main.lean)"
+    monkeypatch.setattr("leanwarp_cloud.session.project_data_note", lambda sources: note)
+    monkeypatch.setattr("leanwarp_cloud.session.data_file_note", lambda readers: note)
+    # Connect's own note carries it, so its notices do not repeat it.
+    connected = call(server, "connect")
+    assert note in connected["note"] and "notices" not in connected
+    (tmp_path / "Main.lean").write_text("theorem candidate : True := trivial\n")
+    assert call(server, "check", {"file": "Main.lean"})["notices"] == [note]
+    assert "notices" not in call(server, "status")
+
 
 OPERATION_TOOLS = {
     "check": {"file": "Main.lean"},
@@ -265,10 +286,18 @@ def test_every_operation_tool_returns_its_operation_id(served, tool):
         assert json.loads(sent.content)["retention"] == "short"
     # An option is sent only when set.
     option = {
-        "check": {"through": "edit", "timeout": 90},
+        "check": {"through": "edit", "timeout": 90, "recheck_libraries": True},
+        "check_files": {"recheck_libraries": True},
+        "verify_batch": {"recheck_libraries": True},
         "try_tactics": {"timeout_ms": 500, "goals": True},
         "holes": {"at": [{"line": 1, "column": 30}]},
         "extract_decls": {"names": ["a"]},
+        "verify_target": {
+            "targets": [{"declaration": "a", "statement": "True"}],
+            "against": "Main.lean",
+            "theorems": ["a"],
+            "stop_at_first_rejection": True,
+        },
     }.get(tool)
     if option:
         call(server, tool, {**OPERATION_TOOLS[tool], **option})
@@ -319,8 +348,10 @@ def test_recover_returns_the_full_operation_on_request(served, tmp_path):
     for detail, expect_full in (("full", True), ("compact", False)):
         (tmp_path / "Main.lean").write_text(f"theorem t : True := by {detail}\n")
         service.lose = "/run"
-        with pytest.raises(Exception, match="transport_error"):
+        with pytest.raises(Exception, match=r"transport_error.*leanwarp recover.*leanwarp wait"):
             call(server, "check", {"file": "Main.lean", "wait_seconds": 0})
+        status = call(server, "status")
+        assert status["pending_request"] == "check" and "operation" not in status
         recovered = call(server, "recover", {"detail": detail})
         assert ("omitted" not in recovered) is expect_full
         if expect_full:
@@ -520,6 +551,8 @@ def test_a_shortened_trial_list_keeps_the_tactic_that_closed_the_goal():
     assert shown["result"]["results"][0]["tactic"] == "omega"
     # With goals, a row that fits comes whole: a goal without its hypotheses misleads.
     goal = {"target": "p", "hypotheses": [f"h{n} : p" for n in range(12)]}
+    holes = {"holes": [{"goals": [goal]}], "status": "ok"}
+    assert compact(operation(holes, "holes"))["result"] == holes
     left = {"tactic": "constructor", "state": "open", "goals": [goal] * 6, "goal_count": 6}
     answer = {"hole": {"goals": [goal]}, "results": [left], "coverage": {"through_line": 3}}
     assert compact(operation(answer, "try_tactics"))["result"] == answer
@@ -546,6 +579,25 @@ def test_a_shortened_trial_list_keeps_the_tactic_that_closed_the_goal():
     assert target["attempts"] == attempts[-2:]
     assert shown["omitted"]["result.targets[].attempts"] == 15
     assert len(raw["result"]["result"]["targets"][0]["attempts"]) == 17
+
+
+def test_a_verification_of_many_theorems_shows_what_failed_before_any_receipt():
+    proved = [
+        {
+            "declaration": f"t{n}",
+            "status": "verified",
+            "statement": "p",
+            "receipt": {"r": "x" * 900},
+        }
+        for n in range(200)
+    ]
+    refused = {"declaration": "u", "status": "rejected", "failure": {"kind": "axioms"}}
+    counts = {"targets": 201, "verified": 200, "rejected": 1, "not_checked": 0}
+    result = {"status": "rejected", "counts": counts, "targets": [*proved, refused]}
+    shown = compact(operation(result, "verify_target"))
+    assert shown["result"]["targets"][0] == refused and shown["result"]["counts"] == counts
+    assert "receipt" not in shown["result"]["targets"][1]
+    assert shown["omitted"]["result.targets[].receipt"] == 200
 
 
 def test_short_results_are_unchanged_but_for_the_envelope():
@@ -608,7 +660,7 @@ def test_the_compact_form_says_whether_the_work_was_decided():
     assert compact(reported(failed))["retryable"] is True
 
 
-def test_mcp_switches_to_an_installed_release_on_the_same_connection(tmp_path):
+def test_mcp_switches_to_an_installed_release_on_the_same_connection(tmp_path, mcp_errlog):
     """`leanwarp update` replaces the package under a running server. The server
     switches between requests, never during one, and the client sees one session."""
     import os
@@ -753,7 +805,7 @@ mcp_stdio._Connection = Connection
                     "XDG_CONFIG_HOME": str(tmp_path / "config"),
                 },
             )
-            async with stdio_client(parameters) as (read, write):
+            async with stdio_client(parameters, errlog=mcp_errlog) as (read, write):
                 recorded, relayed = anyio.create_memory_object_stream[Any](0)
 
                 async def record() -> None:

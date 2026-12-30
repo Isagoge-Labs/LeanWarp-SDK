@@ -44,6 +44,8 @@ VERDICT_FIELDS = (
     "lean_options_note",
     # How a check that used all its time can have longer, or what a partial one is.
     "hint",
+    # The libraries the environment built that its accepted checks trusted.
+    "trusted_libraries",
     # The names a declarations listing was asked for that the file does not declare.
     "not_found",
 )
@@ -53,7 +55,11 @@ _BUDGET_BYTES = 16 * 1024
 # Lists that mislead when cut, however the cut is counted: which axioms a declaration
 # depends on, and whether its statement or its proof uses a dependency.
 _UNCUT = frozenset(
-    {"result.axiom_audits[].axioms", "result.declarations[].dependency_evidence[].roles"}
+    {
+        "result.axiom_audits[].axioms",
+        "result.declarations[].dependency_evidence[].roles",
+        "result.holes[].goals[].hypotheses",
+    }
 )
 
 
@@ -73,11 +79,13 @@ def compact(operation: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(result, Mapping):
         return shown
     listed = result.get("holes")
-    chosen = isinstance(listed, list) and any(
-        isinstance(hole, Mapping) and "at" in hole for hole in listed
-    )
-    if operation.get("kind") == "inspect" or "axiom_audits" in result or "hole" in result or chosen:
-        # What was asked for by position or name comes whole when it fits.
+    if (
+        operation.get("kind") == "inspect"
+        or "axiom_audits" in result
+        or "hole" in result
+        or isinstance(listed, list)
+    ):
+        # Goals include their hypotheses. Keep them whole whenever they fit.
         candidate = {**shown, "result": result}
         if _fits(candidate):
             return candidate
@@ -90,8 +98,9 @@ def compact(operation: Mapping[str, Any]) -> dict[str, Any]:
     counts = _severities(result.get("diagnostics"))
     if counts:
         shown["counts"] = counts
+    result, receipts = _without_receipts(operation, result)
     for text, entries in _LIMITS:
-        omitted: dict[str, int] = {}
+        omitted = dict(receipts)
         shortened = _shorten(result, "result", text, entries, omitted)
         candidate = {**shown, "result": shortened, **({"omitted": omitted} if omitted else {})}
         if _fits(candidate):
@@ -101,12 +110,32 @@ def compact(operation: Mapping[str, Any]) -> dict[str, Any]:
     scalars = {
         key: value
         for key, value in result.items()
-        if _scalar(value) or (key in {"failure", "coverage"} and isinstance(value, Mapping))
+        if _scalar(value)
+        or (key in {"failure", "coverage", "counts"} and isinstance(value, Mapping))
     }
     left_out = {
         f"result.{key}": _size(value) for key, value in result.items() if key not in scalars
     }
     return {**shown, "result": scalars, "omitted": left_out}
+
+
+def _without_receipts(
+    operation: Mapping[str, Any], result: Mapping[str, Any]
+) -> tuple[Mapping[str, Any], dict[str, int]]:
+    """A verification of many theorems without the receipt of each, which would leave room
+    for few of them, and how many it leaves out."""
+    targets = result.get("targets")
+    if operation.get("kind") != "verify_target" or not isinstance(targets, list):
+        return result, {}
+    rows = [
+        {key: value for key, value in row.items() if key != "receipt"}
+        if isinstance(row, Mapping)
+        else row
+        for row in targets
+    ]
+    left_out = sum(isinstance(row, Mapping) and "receipt" in row for row in targets)
+    omitted = {"result.targets[].receipt": left_out} if left_out else {}
+    return {**result, "targets": rows}, omitted
 
 
 def _fits(candidate: Mapping[str, Any]) -> bool:
@@ -143,7 +172,7 @@ def _rank(entry: Any) -> int:
     if entry.get("unfinished") is True:
         return 0
     status = entry.get("status")
-    return 0 if isinstance(status, str) and status != "ok" else 1
+    return 0 if isinstance(status, str) and status not in ("ok", "verified") else 1
 
 
 def _severities(diagnostics: Any) -> dict[str, int]:

@@ -205,6 +205,9 @@ _RESPONSE_MARGIN = 2.0
 # The code of a refusal without the API's error envelope: something in front of the
 # API answered, not the API.
 _NO_ENVELOPE = "request_failed"
+# How long a connect keeps reading its build again through consecutive replies
+# without the API's error envelope, if its deadline is later.
+_MISSED_POLLS_SECONDS = 60.0
 # How long a transient failure keeps being retried when the caller set no deadline.
 # An MCP tool call must finish inside the client's own limit, about a minute.
 _RETRY_WINDOW_SECONDS = 60.0
@@ -217,7 +220,11 @@ _BACKOFF_CAP_SECONDS = 5.0
 
 
 def batch_payload(
-    codes: Iterable[Mapping[str, Any]], *, strict: bool, timeout: int | None
+    codes: Iterable[Mapping[str, Any]],
+    *,
+    strict: bool,
+    timeout: int | None,
+    recheck_libraries: bool = False,
 ) -> dict[str, Any]:
     """The verify_batch payload for these codes, as it is sent."""
     payload: dict[str, Any] = {
@@ -230,10 +237,16 @@ def batch_payload(
             for code in codes
         ],
         "strict": strict,
+        **recheck_field(recheck_libraries),
     }
     if timeout is not None:
         payload["timeout"] = timeout
     return payload
+
+
+def recheck_field(recheck_libraries: bool) -> dict[str, bool]:
+    """The payload field that re-checks libraries, sent only when asked for."""
+    return {"recheck_libraries": True} if recheck_libraries else {}
 
 
 def payload_bytes(value: Any) -> int:
@@ -404,6 +417,7 @@ class _Exchange:
     restarts: int = 0
     # Whether a base build is still to be told of (see `building`).
     build_cost: bool = False
+    try_automatic: bool = False
     # Before a possible paid build, phase "build_cost" with a dated "build_example".
     # Then each change in a waited-on build (its phase, or the reads it asks for), and
     # again every _PROGRESS_REPEAT_SECONDS it lasts; and, before any build, once as the
@@ -537,9 +551,7 @@ class _Exchange:
         self.report({"phase": "uploading", "files": files, "bytes": sum(sizes.values()), **notes})
 
     def building(self, inputs: ProjectInputs) -> None:
-        """Before a connect's first submission, which can start a paid base build even
-        without an upload: what a build of these inputs' files is charged for (see
-        `build_example`). Told once, and only when ``build_cost`` asks for it."""
+        """Tell the observer once, just before authorizing a build or retry."""
         if self.build_cost and inputs.base is not None:
             self.build_cost = False
             sizes = [size for _, size in inputs.base.listing.files.values()]
@@ -996,18 +1008,26 @@ class LeanWarpCloud:
             # Every request after the connect's first counts against its deadline.
             first = exchange.exempt
             exchange.spend()
+            check_build = exchange.build_cost and body.get("base_action") in ("first", "new")
             try:
                 try:
                     # A lost acknowledgement may hide a successful selection. Repeating
                     # it could overwrite another checkout's later choice.
                     environment = self._request(
-                        "POST", "environments", body=body, retry=body.get("base_action") != "new"
+                        "POST",
+                        "environments?check_build=true" if check_build else "environments",
+                        body=body,
+                        retry=body.get("base_action") != "new",
                     )
                 finally:
                     if first:
                         _BEFORE_FIRST.set(False)
                 return environment, dict(body.get("inputs", {}))
             except LeanWarpCloudError as error:
+                if check_build and error.code == "build_required":
+                    exchange.check()
+                    exchange.building(inputs)
+                    continue
                 if (
                     error.code == "base.changed"
                     and "changed" in error.details
@@ -1247,6 +1267,7 @@ class LeanWarpCloud:
         attached: Mapping[str, Any] | None = None,
         lakefile_like: bytes | None = None,
         new_workspace: bool = False,
+        _try_automatic: bool = False,
     ) -> dict[str, Any]:
         """The ready environment for the project at ``root``, waiting while it builds.
 
@@ -1316,7 +1337,8 @@ class LeanWarpCloud:
             deadline=time.monotonic() + timeout,
             progress=progress,
             pin=pin,
-            build_cost=pin.lake and base_action != "reuse",
+            build_cost=pin.lake and base_action != "reuse" and progress is not None,
+            try_automatic=_try_automatic,
             new_workspace=new_workspace,
         )
         bound = _CONNECT_DEADLINE.set(min(exchange.deadline, _CONNECT_DEADLINE.get()))
@@ -1378,6 +1400,9 @@ class LeanWarpCloud:
                         raise
                     # However long judging it took, nothing starts past the deadline.
                     exchange.check()
+                    if retried is None:
+                        exchange.building(current)
+                        exchange.check()
                     resumed = retried or self.retry_environment(
                         str(failed["environment_id"]), str(failed["attempt_id"])
                     )
@@ -1404,12 +1429,38 @@ class LeanWarpCloud:
         environment = failed
         while environment.get("phase") == "retiring":
             exchange.report(environment)
-            # Never asleep past the deadline, and no read once it has passed.
-            time.sleep(min(poll_seconds, exchange.remaining()))
-            exchange.check()
-            environment = self.environment(str(environment["environment_id"]))
+            environment = self._poll_environment(environment, exchange, poll_seconds)
         # What was submitted stays: a retry is of those inputs only.
         return {**failed, **environment}
+
+    def _poll_environment(
+        self, environment: Mapping[str, Any], exchange: _Exchange, poll_seconds: float
+    ) -> dict[str, Any]:
+        """The environment a connect waits on, read again after ``poll_seconds``.
+
+        A reply without the API's error envelope, such as a proxy's 403, is a missed
+        read, as in `wait`: the build goes on whether or not this client can read it.
+        It is read again until the connect's deadline, or until such replies have
+        lasted ``_MISSED_POLLS_SECONDS``, about a minute, when the last one is raised.
+        One the request already retried for its own window, such as a bare 502, is
+        raised at once."""
+        first_missed, missed, delay = math.inf, 0, poll_seconds
+        while True:
+            # Never asleep past the deadline, and no read once it has passed.
+            time.sleep(min(delay, exchange.remaining()))
+            exchange.check()
+            try:
+                return self.environment(str(environment["environment_id"]))
+            except LeanWarpCloudError as error:
+                first_missed = min(first_missed, time.monotonic())
+                if (
+                    error.code != _NO_ENVELOPE
+                    or error.retryable
+                    or time.monotonic() - first_missed >= _MISSED_POLLS_SECONDS
+                ):
+                    raise
+                delay = max(poll_seconds, _retry_delay(None, missed))
+                missed += 1
 
     def _connect(
         self,
@@ -1435,10 +1486,28 @@ class LeanWarpCloud:
                 resumed = None
                 inputs = _over(read_now, own, exchange.pin, attached)
             if resumed is None:
-                exchange.building(inputs)
                 try:
                     try:
                         environment, answered = self._submit(inputs, root, exchange)
+                    except LeanWarpCloudError as refusal:
+                        if not exchange.try_automatic or refusal.code != "base.changed":
+                            raise
+                        # A different checkout may already have prepared these
+                        # inputs. Reuse only, under the same deadline and checks.
+                        inputs = replace(
+                            inputs,
+                            request={
+                                **inputs.request,
+                                "base": inputs.automatic_base,
+                                "base_action": "reuse",
+                            },
+                        )
+                        try:
+                            environment, answered = self._submit(inputs, root, exchange)
+                        except LeanWarpCloudError as missing:
+                            if missing.code in ("base.missing", "base.changed"):
+                                raise refusal from None
+                            raise
                     except _BaseLost:
                         if attached is None or inputs.base is not None:
                             raise
@@ -1454,7 +1523,7 @@ class LeanWarpCloud:
                         raise reworded(error, f"{_NOT_ATTACHED}. It differs in {changed}") from None
                     if attached is None or (error.status, error.code) != (404, "not_found"):
                         raise
-                    raise ProjectError(_NOT_ATTACHED) from None
+                    raise _NoMatch(_NOT_ATTACHED) from None
                 if attached is not None and (
                     environment.get("environment_id") != attached["environment_id"]
                 ):
@@ -1540,10 +1609,7 @@ class LeanWarpCloud:
                     # The build reads files outside the project: this project's own.
                     environment = self._answer_or_reread(environment, root, exchange)
                     continue
-                # Never asleep past the deadline, and no read once it has passed.
-                time.sleep(min(poll_seconds, exchange.remaining()))
-                exchange.check()
-                environment = self.environment(str(environment["environment_id"]))
+                environment = self._poll_environment(environment, exchange, poll_seconds)
             if environment.get("state") != "ready":
                 # With what was submitted: a retry is of these inputs only.
                 raise EnvironmentBuildError({**environment, "inputs_sha256": inputs.digest})
@@ -1659,9 +1725,7 @@ class LeanWarpCloud:
 
         The limit covers total spending plus reserved credit; None means no limit.
         """
-        # Omitted profiles use the service's reviewed default.
-        # Explicit null prevents an older API's implicit zero-dollar cap from
-        # creating a workspace that can never execute.
+        # Omitted profiles use the service's default. Null means no limit.
         validate_spending_cap(max_spend_microusd)
         body: dict[str, Any] = {
             "environment_id": environment_id,
@@ -1763,6 +1827,7 @@ class LeanWarpCloud:
         retention: Retention | None = None,
         idempotency_key: str | None = None,
         deadline: float | None = None,
+        _stop_deadline: float | None = None,
     ) -> dict[str, Any]:
         body: dict[str, Any] = {
             "kind": kind,
@@ -1782,6 +1847,7 @@ class LeanWarpCloud:
             body=body,
             idempotency_key=idempotency_key or uuid4().hex,
             deadline=deadline,
+            stop_deadline=_stop_deadline,
         )
 
     def run(
@@ -1801,6 +1867,7 @@ class LeanWarpCloud:
         deadline: float | None = None,
         wait_seconds: float = 0,
         _retry: bool | None = None,
+        _stop_deadline: float | None = None,
     ) -> dict[str, Any]:
         """Upload changed sources and submit an operation on the revision they create.
 
@@ -1835,6 +1902,7 @@ class LeanWarpCloud:
             deadline=deadline,
             hold_seconds=wait_seconds,
             retry=_retry,
+            stop_deadline=_stop_deadline,
         )
 
     def _held_submission(
@@ -1847,7 +1915,7 @@ class LeanWarpCloud:
         or else the same request, with the same key, without the hold (``unheld``).
 
         The same key names the same operation, so the resend never pays twice. It is
-        sent at once after a refusal to hold, such as a full held lane's 503, or a
+        sent at once after a refusal to hold, such as a 503, or a
         failure on the way, ``before_resend`` first when the held one may have
         reached the service. A held request cut short there, by a timeout or a
         gateway's 502 or 504, is never sent with a hold again: no later submission of
@@ -1950,6 +2018,7 @@ class LeanWarpCloud:
         timeout: int | None = None,
         retention: Retention | None = None,
         idempotency_key: str | None = None,
+        recheck_libraries: bool = False,
     ) -> dict[str, Any]:
         """Check a file: strictly, or as a draft with ``strict=False``.
 
@@ -1957,9 +2026,17 @@ class LeanWarpCloud:
         the last change, or the last one on a line. Unless that is the file's last command,
         its result is ``partial``, never a success, and ``coverage`` says what it covers.
         ``timeout`` is the seconds of Lean's own work the file may take (1 to 300, 60 by
-        default).
+        default). A strict ``ok`` whose imports reach libraries the environment built
+        took them as built and names them in ``trusted_packages``;
+        `outcome.trusted_libraries` says so in one line. ``recheck_libraries`` re-checks
+        what the file uses of them with Lean's kernel instead: in seconds for most proofs,
+        over a minute for very deep ones over the environment's own Mathlib.
         """
-        payload: dict[str, Any] = {"file": file, "strict": strict}
+        payload: dict[str, Any] = {
+            "file": file,
+            "strict": strict,
+            **recheck_field(recheck_libraries),
+        }
         if through is not None:
             payload["through"] = through
         if timeout is not None:
@@ -2031,22 +2108,47 @@ class LeanWarpCloud:
         file: str,
         *,
         expected_revision: int,
-        candidate_declaration: str,
-        target_statement: str,
+        candidate_declaration: str | None = None,
+        target_statement: str | None = None,
         target_context: str = "",
+        targets: Sequence[Mapping[str, str]] | None = None,
+        against: str | None = None,
+        theorems: Sequence[str] | None = None,
+        stop_at_first_rejection: bool = False,
         execution_mode: Literal["reusable", "fresh"] = "reusable",
         timeout: int = 300,
         resource_profile: str | None = None,
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
+        """Verify theorems of a file against statements it cannot change.
+
+        One: ``candidate_declaration`` against ``target_statement``. Up to 256 in one
+        pass over the file: ``targets``, each ``{"declaration": …, "statement": …}``. Both
+        read the statements in ``target_context``. Or ``against``, a challenge: another
+        file of the workspace that states each theorem with ``sorry`` for its proof. Every
+        one it leaves unproved is checked, or only those named in ``theorems``.
+
+        A result of many has ``counts`` and each theorem's own answer in ``targets``, and
+        is ``ok`` only when all are ``verified``. ``stop_at_first_rejection`` leaves the
+        theorems after a rejected one unchecked. ``timeout`` is for all of them together.
+        """
+        if isinstance(theorems, (str, bytes)):
+            raise UsageError("theorems must be a list of theorem names, not one string")
+        given = {
+            "candidate_declaration": candidate_declaration,
+            "target_statement": target_statement,
+            "targets": None if targets is None else [dict(target) for target in targets],
+            "against": against,
+            "theorems": None if theorems is None else list(theorems),
+            "stop_at_first_rejection": stop_at_first_rejection or None,
+        }
         return self.submit(
             workspace_id,
             "verify_target",
             expected_revision=expected_revision,
             payload={
                 "file": file,
-                "candidate_declaration": candidate_declaration,
-                "target_statement": target_statement,
+                **{name: value for name, value in given.items() if value is not None},
                 "target_context": target_context,
                 "execution_mode": execution_mode,
                 "timeout": timeout,
@@ -2324,15 +2426,21 @@ class LeanWarpCloud:
         timeout: int | None = None,
         timeout_seconds: int | None = None,
         idempotency_key: str | None = None,
+        recheck_libraries: bool = False,
     ) -> dict[str, Any]:
         """Check up to 64 files in one operation; timeout bounds each file in seconds.
+        ``recheck_libraries`` as for `check`.
 
         Without timeout each file has 60 seconds. A timeout must fit the
         operation's budget for its files (timeout_seconds less 31, at most 300).
         """
         if not 1 <= len(files) <= MAX_BATCH_FILES:
             raise UsageError(f"check_files takes 1 to {MAX_BATCH_FILES} files")
-        payload: dict[str, Any] = {"files": list(files), "strict": strict}
+        payload: dict[str, Any] = {
+            "files": list(files),
+            "strict": strict,
+            **recheck_field(recheck_libraries),
+        }
         if timeout is not None:
             payload["timeout"] = timeout
         return self.submit(
@@ -2355,6 +2463,7 @@ class LeanWarpCloud:
         timeout_seconds: int | None = None,
         idempotency_key: str | None = None,
         deadline: float | None = None,
+        recheck_libraries: bool = False,
     ) -> dict[str, Any]:
         """Check up to 64 inline proofs in the workspace's environment in one operation.
 
@@ -2369,7 +2478,8 @@ class LeanWarpCloud:
         and an accepted entry carries its ``receipt`` (strict only). Without one, a
         strict ``ok`` means the source compiles, its declarations pass the kernel and
         it uses no extra axioms, and a draft one only that Lean found no errors; not
-        that it proves what you meant.
+        that it proves what you meant. ``recheck_libraries`` as for `check`, for the
+        codes without a target: one with a target re-checks what it uses already.
         """
         if not 1 <= len(codes) <= MAX_BATCH_PROOFS:
             raise UsageError(f"verify_batch takes 1 to {MAX_BATCH_PROOFS} proofs")
@@ -2377,7 +2487,9 @@ class LeanWarpCloud:
             workspace_id,
             "verify_batch",
             expected_revision=expected_revision,
-            payload=batch_payload(codes, strict=strict, timeout=timeout),
+            payload=batch_payload(
+                codes, strict=strict, timeout=timeout, recheck_libraries=recheck_libraries
+            ),
             timeout_seconds=timeout_seconds,
             idempotency_key=idempotency_key,
             deadline=deadline,
@@ -2533,11 +2645,29 @@ class LeanWarpCloud:
             "DELETE", f"operations/{_segment(operation_id)}", deadline=deadline, retry=True
         )
 
-    def delete(self, workspace_id: str, *, deadline: float | None = None) -> None:
-        """Delete a workspace. A failed attempt is resent; finding it gone then is success."""
+    def delete(
+        self,
+        workspace_id: str,
+        *,
+        generation: int | None = None,
+        revision: int | None = None,
+        deadline: float | None = None,
+    ) -> None:
+        """Delete a workspace. A failed attempt is resent; finding it gone then is success.
+
+        With ``generation`` or ``revision``, only while the workspace is still at them:
+        one started, synced or given work since is kept, refused with
+        ``workspace_changed``.
+        """
+        query: dict[str, str] = {}
+        for name, value in (("generation", generation), ("revision", revision)):
+            if value is not None:
+                if type(value) is not int or not 0 <= value < 2**63:
+                    raise UsageError(f"{name} must be a nonnegative 64-bit integer")
+                query[name] = str(value)
         self._request(
             "DELETE",
-            f"workspaces/{_segment(workspace_id)}",
+            f"workspaces/{_segment(workspace_id)}" + (f"?{urlencode(query)}" if query else ""),
             deadline=deadline,
             retry=True,
             gone_is_done=True,
@@ -2556,6 +2686,7 @@ class LeanWarpCloud:
         retry: bool | None = None,
         gone_is_done: bool = False,
         slow_is_final: bool = False,
+        stop_deadline: float | None = None,
     ) -> dict[str, Any]:
         """Send one request, resending it after a transient failure when that is safe.
 
@@ -2603,6 +2734,7 @@ class LeanWarpCloud:
         # Whether an earlier attempt may have taken effect: every one except those that
         # never connected or that the service refused unread.
         sent = False
+        stop_wait = 0.0
         for attempt in itertools.count():
             for owner, each in _ATTEMPT_CHECKS.get():
                 if owner is self:
@@ -2655,16 +2787,24 @@ class LeanWarpCloud:
                 ) from proxy_error
             except httpx.TransportError as transport_error:
                 _log_attempt(method, resource, "transport_error", attempt, started)
-                failure = LeanWarpTransportError(
+                sent = sent or not isinstance(transport_error, _NOT_SENT)
+                message = (
                     "the request timed out"
                     if isinstance(transport_error, httpx.TimeoutException)
-                    else "could not reach LeanWarp",
+                    else "could not reach LeanWarp"
+                )
+                if sent and method == "POST" and resource.endswith(("/run", "/operations")):
+                    message += (
+                        ". The operation may already have run. Retry the same request with "
+                        "the error's idempotency_key to retrieve it, then wait for it."
+                    )
+                failure = LeanWarpTransportError(
+                    message,
                     timed_out=isinstance(transport_error, httpx.TimeoutException),
                     idempotency_key=idempotency_key,
                 )
                 failure.__cause__ = transport_error
                 retry_after = None
-                sent = sent or not isinstance(transport_error, _NOT_SENT)
             except LeanWarpCloudError as error:
                 _log_attempt(method, resource, error.code, attempt, started)
                 error.idempotency_key = idempotency_key
@@ -2675,10 +2815,17 @@ class LeanWarpCloud:
                 _log_attempt(method, resource, response.status_code, attempt, started)
                 if response.is_success:
                     try:
-                        return _decoded(response, idempotency_key)
+                        result = _decoded(response, idempotency_key)
                     except LeanWarpCloudError as error:
                         error.resent = sent
                         raise
+                    # A run wraps the operation. A submission or file sync
+                    # returns the receipt directly.
+                    if stop_wait:
+                        receipt = result.get("operation", result)
+                        if isinstance(receipt, dict):
+                            _note_stop_wait(receipt, round(stop_wait * 1000))
+                    return result
                 failure = _refusal(response, idempotency_key)
                 failure.resent = sent
                 sent = sent or failure.code not in UNREAD_CODES
@@ -2689,14 +2836,28 @@ class LeanWarpCloud:
                 ):
                     raise failure
                 retry_after = failure.retry_after
+            # Time only backoff requested by a stopping worker. A held submission
+            # can be resent immediately, and other refusals have their own delays.
+            stopping = (
+                isinstance(failure, LeanWarpCloudError)
+                and failure.details.get("reason") == "worker_stopping"
+            )
+            # A longer inline wait extends MCP's retry window for a stopping
+            # worker. Even a zero result wait keeps normal submission retries.
+            until = retry_until
+            if stopping and stop_deadline is not None and deadline is None:
+                until = min(max(retry_until, stop_deadline), _CONNECT_DEADLINE.get())
+            paused = time.monotonic() if stopping else None
             if (
                 not may_retry
                 or (self._retries is not None and attempt >= self._retries)
-                or not _pause(_retry_delay(retry_after, attempt), retry_until)
+                or not _pause(_retry_delay(retry_after, attempt), until)
             ):
                 if time.monotonic() >= _CONNECT_DEADLINE.get():
                     raise ConnectTimeout() from failure
                 raise failure
+            if paused is not None:
+                stop_wait += time.monotonic() - paused
         raise AssertionError("unreachable: the attempts above never end")
 
     def _send(
@@ -2813,6 +2974,10 @@ _BASE_LOST = (
     "longer the base's. Connect from a checkout of the commit the base was built from, "
     f"or build a base from the files as they are: {new_base_choices()}"
 )
+
+
+class _NoMatch(ProjectError):
+    """A confirmation found no ready environment matching these inputs."""
 
 
 class _BaseLost(ProjectError):
@@ -2978,6 +3143,8 @@ def base_changed(
     project: str | None = None,
     base: str | None = None,
     connected: bool = False,
+    pending: bool = False,
+    ephemeral: bool = False,
 ) -> str:
     """What differs from the base, and how to make another. A connect names the
     ``project`` and ``base`` it asked for; a connected project's own base changed.
@@ -2985,13 +3152,14 @@ def base_changed(
     ``LEANWARP_UPDATE`` changed: LeanWarp was updated, not the folder."""
     shown = _shown(names, found)
     if connected:
+        why = f"The following inputs changed since the project's base was built: {shown}. "
+        if pending:
+            return why + "Run `leanwarp recover` to resend the saved request on its original base."
+        if ephemeral:
+            return why + "End this temporary workspace with `leanwarp stop --delete`."
         return (
-            f"changed since the project's base was built: {shown}. Nothing was built or sent. "
-            "A new base is charged from prepaid credit, separately from --max-spend, which "
-            "limits workspace use, so build one only by choice: `leanwarp stop`, "
-            "`leanwarp disconnect`, then `leanwarp connect --new-base` with the same "
-            "--base NAME and --max-spend. Repeat every original --library flag. End an "
-            "--ephemeral workspace with `leanwarp stop --delete` instead"
+            why + "To authorize a rebuild from prepaid credit and replace the shared base, "
+            "run `leanwarp connect --new-base`. Workspace limits do not cover builds."
         )
     if list(names) == [LEANWARP_UPDATE]:
         return rebuild_after_update(base)
@@ -3041,6 +3209,12 @@ def _refusal(response: httpx.Response, idempotency_key: str | None) -> LeanWarpC
     paths = error.get("paths")
     code = str(error.get("code", _NO_ENVELOPE))
     details: dict[str, Any] = {}
+    if (
+        response.status_code == 503
+        and code == "workspace_busy"
+        and error.get("reason") == "worker_stopping"
+    ):
+        details["reason"] = "worker_stopping"
     if code in _BASE_CODES:
         code = _BASE_CODES[code]
         message, details = _base_refusal(code, error) or (message, {})
@@ -3094,6 +3268,16 @@ def _retry_after(value: str) -> float | None:
         return None
     # datetime.UTC needs Python 3.11; the SDK supports 3.10.
     return max(0.0, (when - datetime.now(timezone.utc)).total_seconds())  # noqa: UP017
+
+
+def _note_stop_wait(receipt: dict[str, Any], milliseconds: object) -> None:
+    """Add this client's pre-admission wait without changing the service's total."""
+    if type(milliseconds) is int and milliseconds > 0:
+        timing = receipt.get("timing")
+        receipt["timing"] = {
+            **(timing if isinstance(timing, dict) else {}),
+            "stop_wait_ms": milliseconds,
+        }
 
 
 def _decoded(response: httpx.Response, idempotency_key: str | None) -> dict[str, Any]:

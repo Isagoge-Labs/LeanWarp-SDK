@@ -79,6 +79,11 @@ class ProjectInputs:
         return _sha256(_canonical({k: v for k, v in self.request.items() if k not in _BASE_FIELDS}))
 
     @property
+    def automatic_base(self) -> str:
+        """The separate base a dependency change prepares for these inputs."""
+        return "auto-" + self.digest[:48]
+
+    @property
     def lean_options(self) -> ProjectLeanOptions:
         """The Lean options of the lakefile these inputs hold, as they were read."""
         lakefile = self.request.get("lakefile")
@@ -272,7 +277,8 @@ def project_inputs(
         manifest = manifest_without_requires(lakefile_name, lakefile) if overrides is None else None
         if manifest is None:
             raise ProjectError(
-                f"{project} has no lake-manifest.json; run `lake update` (or `lake build`) once"
+                f"{project} has no lake-manifest.json. Ask the project maintainer to "
+                "provide the missing manifest before connecting."
             )
         notes.append(
             f"{project} has no lake-manifest.json and its {lakefile_name} requires no "
@@ -539,7 +545,7 @@ def _local_git(package: Mapping[str, Any]) -> bool:
     return (
         package.get("type") == "git"
         and isinstance(package.get("url"), str)
-        and package["url"].startswith(("/", "file:///"))
+        and package["url"].startswith(("/", "file:///", "./", "../"))
     )
 
 

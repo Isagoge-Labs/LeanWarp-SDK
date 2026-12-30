@@ -48,7 +48,8 @@ Open the agent in your Lean project and give it this instruction:
 
 > Run `leanwarp skill` and follow it. Use LeanWarp to check this Lean project
 > and verify proofs against their intended statements. Reuse the workspace
-> while you edit, and run `leanwarp stop` when you are done.
+> while you edit, and run `leanwarp stop` when all the work is done, not after
+> each round.
 
 `leanwarp skill` prints the workflow the agent follows: connect, check, read
 results, verify against a fixed statement, recover from lost responses and stop
@@ -62,8 +63,12 @@ MCP server should run the `leanwarp` command in their own folders instead. The a
 should use LeanWarp for all Lean work and never run Lean locally (`lean`, `lake build`).
 
 The skill also asks the agent to report real problems with LeanWarp itself
-through `leanwarp feedback`, and to tell you when it does. A report names the
-command that went wrong; it doesn't quote your source. To turn reports off, set
+through `leanwarp feedback`, and to tell you when it does. A report sends the
+summary and details the agent writes, with this project's workspace and its latest
+operation, or the one `--operation ID` (MCP `operation_id`) names; a later command
+changes which operation is the latest. No source file is attached, but the text is
+sent as written, so the skill tells the agent to leave out your source, proofs and
+secrets. To turn reports off, set
 `LEANWARP_FEEDBACK=off` in the agent's environment: the command then sends
 nothing and the MCP server offers no `feedback` tool.
 
@@ -85,6 +90,10 @@ with `connect --retry`.
 
 The command line is built for agents:
 
+- Use `--json` in a terminal. A pipe receives JSON automatically.
+- On `connect_timeout` (exit 3), repeat the same command to rejoin the build.
+  No proof operation has started. For an automatic build you can also run
+  `leanwarp sync` until ready, then retry the proof command.
 - Proof commands print a JSON result with `success`: `true`, `false`, or `null`
   while the operation is still running. On `null`, run `leanwarp wait` for the
   same operation; don't submit it again.
@@ -158,15 +167,25 @@ The [MCP reference](../src/leanwarp_cloud/skills/leanwarp/references/usage.md#mc
 lists every tool and its arguments. While editing, an agent mostly needs two:
 `check` with `draft: true` and `through: "edit"`, which says whether the proof it just
 changed works, and `try_tactics` with `goals: true`, which shows a hole's goals and what
-each tactic would leave. Neither waits for the rest of the file. Proof tools wait up to 20 seconds for their
+each tactic would leave. Neither usually waits for the rest of the file; a draft
+that cannot reuse the worker's earlier check of the file reads all of it, and its
+`coverage` says so. Proof tools wait up to 20 seconds for their
 result by default; set `wait_seconds` up to 40. Every operation tool returns its
 `operation_id`, and `wait`, `status` and `cancel` accept one. A project runs one
-operation at a time: while one runs, another is refused with `operation_running`,
-so an agent batches files or proofs with `check_files` or `verify_batch`. Results are compact, with
+operation at a time. A submission waits for the workspace within `wait_seconds`.
+An agent can batch files or proofs with `check_files` or `verify_batch`. Results are compact, with
 errors first and `omitted` counting what was left out; `detail: "full"` returns
 everything.
 
 ### Spending limits
+
+A change to Lake inputs can switch a connected project to a matching build.
+If no build matches, a lasting connection made with builds enabled rebuilds
+within prepaid credit and any shared limit. The command announces when a
+rebuild starts, and deletes the replaced workspace, if this folder created it
+with builds enabled and no other checkout has used it since, once the new one
+exists. Through MCP, the next tool result lists these events in `notices`. A workspace limit prevents the switch. Ask before
+authorizing `connect(new_base=True)`.
 
 Every key, workspace and build of your account shares one LeanWarp spending
 limit, which you set in the dashboard (or choose Unlimited). An agent reads what

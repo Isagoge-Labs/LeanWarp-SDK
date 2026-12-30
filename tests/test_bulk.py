@@ -24,6 +24,7 @@ from leanwarp_cloud import (
     target_sha256,
 )
 from leanwarp_cloud.bulk import _Run
+from leanwarp_cloud.client import MAX_BATCH_BYTES, batch_payload, payload_bytes
 
 from .test_session import mock_cloud
 
@@ -40,6 +41,8 @@ class Service:
         self.operations: dict[str, dict] = {}
         self.keys: dict[tuple[str, str], str] = {}
         self.charged: list[list[str]] = []
+        # Each charged request's payload besides its codes.
+        self.options: list[dict] = []
         self.kill_on_read: set[int] = set()
         self.reads = 0
         self.unchecked_once: set[str] = set()
@@ -139,6 +142,7 @@ class Service:
                     assert self.gate.wait(5)
                     raise httpx.ConnectError("refused", request=request)
                 self.charged.append([code["custom_id"] for code in codes])
+                self.options.append({k: v for k, v in body["payload"].items() if k != "codes"})
                 existing = self.keys[(match[1], key)] = f"op{len(self.operations)}"
                 results = []
                 for code in codes:
@@ -304,6 +308,24 @@ def test_dataset_runs_need_a_statement_unless_told_otherwise(tmp_path: Path) -> 
         api.verify_many(
             cursor(), output=tmp_path / "b.jsonl", environment_id="b", require_target=False
         )
+        # Such a run may re-check what it uses of the environment's libraries; a strict
+        # one only, refused before anything is sent.
+        rechecked = {"output": tmp_path / "c.jsonl", "environment_id": "b"}
+        with pytest.raises(UsageError, match="strict"):
+            api.verify_many(
+                unbound, **rechecked, require_target=False, recheck_libraries=True, strict=False
+            )
+        api.verify_many(unbound, **rechecked, require_target=False, recheck_libraries=True)
+        assert service.options == [{"strict": True}, {"strict": True, "recheck_libraries": True}]
+        # Its field counts toward the request's size: a proof that fills one has no room.
+        room = MAX_BATCH_BYTES - payload_bytes(batch_payload([], strict=True, timeout=None))
+        filled = {"custom_id": "big", "proof": "good"}
+        filled["proof"] += "-" * (room - payload_bytes(filled))
+        big = [{"id": "big", "proof": filled["proof"]}]
+        with pytest.raises(UsageError, match="leaves room"):
+            api.verify_many(big, **rechecked, require_target=False, recheck_libraries=True)
+        api.verify_many(big, output=tmp_path / "d.jsonl", environment_id="b", require_target=False)
+        assert service.charged[-1] == ["big"]
         client = AsyncLeanWarpCloud(client=api)
 
         async def together() -> list[dict]:
@@ -491,6 +513,24 @@ def test_a_chunk_cut_off_while_writing_is_replayed_exactly_as_sent(
         assert service.charged == [["p0", "p1", "p2"]]
         lines = [json.loads(line) for line in output.read_text().splitlines()]
         assert sorted(line["id"] for line in lines) == ["p0", "p1", "p2"]
+        # A chunk sent with recheck_libraries is read back only by a run that re-checks.
+        untargeted = [{"id": item["id"], "proof": item["proof"]} for item in dataset]
+        options = {
+            "output": tmp_path / "rechecked.jsonl",
+            "environment_id": "b",
+            "workspaces": 1,
+            "require_target": False,
+        }
+        with monkeypatch.context() as patch:
+            patch.setattr(_Run, "write", first_line_then_kill)
+            with pytest.raises(Killed):
+                api.verify_many(untargeted, recheck_libraries=True, **options)
+        # One item written, two in the journaled chunk: all three refused.
+        with pytest.raises(UsageError, match=r"^3 items.*recheck_libraries"):
+            api.verify_many(untargeted, **options)
+        assert api.verify_many(untargeted, recheck_libraries=True, **options)["skipped"] == 1
+        assert service.charged == [["p0", "p1", "p2"]] * 2
+        assert [request.get("recheck_libraries") for request in service.options] == [None, True]
     # A workspace that cannot be read fails the run instead of reporting success.
     service.unreadable = True
     with (
@@ -564,6 +604,11 @@ def test_a_verdict_is_reused_only_for_the_proof_target_settings_and_environment_
         api.verify_many(dataset, output=output, environment_id="b", workspaces=1)
         written = output.read_text()
         assert json.loads(written.splitlines()[1])["passed"] is True
+        # Without recheck_libraries, the input_sha256 an SDK before the option wrote,
+        # so its outputs resume.
+        assert json.loads(written.splitlines()[1])["input_sha256"] == (
+            "4b9c1b64a18f871712f8e48aac1a3029d22601ef5b78a8bcc92350e35823d420"
+        )
         # p1 passed; the same ID now holds another proof of another statement.
         changed = [*dataset[:1], {**dataset[1], "proof": "theorem t : False := bad"}, dataset[2]]
         changed_target = [
@@ -576,6 +621,7 @@ def test_a_verdict_is_reused_only_for_the_proof_target_settings_and_environment_
             (changed_target, {}),
             (dataset, {"timeout": 30}),
             (dataset, {"timeout_seconds": 300}),
+            (dataset, {"recheck_libraries": True}),
         ):
             with pytest.raises(UsageError, match="new output"):
                 api.verify_many(again, output=output, environment_id="b", workspaces=1, **options)

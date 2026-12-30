@@ -81,6 +81,16 @@ _DIGITS = bytes.maketrans(b"\x00\x01", b"01")
 _SMALL = 64
 
 
+def cache_note(configuration: bytes) -> str | None:
+    """Why this lakefile rules out recording or reusing any pass."""
+    if _ELABORATES_COMMENTS.search(configuration):
+        return (
+            "The lakefile mentions Verso. Documentation comments can read files during "
+            "checking, so this project records and reuses no passes."
+        )
+    return None
+
+
 def build_reads(project: Mapping[str, Any], reads: Any) -> dict[str, list[str]] | None:
     """The complete observations for this base, or None if it cannot be keyed.
 
@@ -258,7 +268,6 @@ def file_keys(
     read: Callable[[str], bytes | None],
     *,
     lean_options: Callable[[str], Mapping[str, Any]] = lambda _: {},
-    configuration: bytes = b"",
     reads: Mapping[str, list[str]] | None = None,
     base: Mapping[str, str] | None = None,
     built: frozenset[str] | None = None,
@@ -273,14 +282,11 @@ def file_keys(
     way to read other files (`READS_FILES`): a file whose closure holds one not so
     read has no key. An import no file of the tree can be is the toolchain's or a
     library's, which the identity names. ``lean_options`` gives those each file is checked with.
-    A lakefile ``configuration`` that may elaborate comments keys no file.
     Plain folders pass ``reads=None``. Lake projects pass at least an empty map, even
     without a base. ``facts`` holds each header read before by its digest (see
     `_header_fact`); those read now are added to it. One saved before stands for
     reading a copy that ``local``, each file's digest as this command's read of the
     folder found it, says has its digest."""
-    if _ELABORATES_COMMENTS.search(configuration):
-        return {}
     if facts is None:
         facts = {}
     # The tree in sorted order: a closure is a set of these indices, as bits.
@@ -578,14 +584,18 @@ class CheckCache:
         self._facts = len(facts)
 
     def answers(
-        self, keys: Mapping[str, str], identity: str | None
+        self, keys: Mapping[str, str], identity: str | None, *, recheck: bool = False
     ) -> tuple[dict[str, dict[str, Any]], int, int]:
         """Each keyed file that passed before, as ``ok`` with ``cached`` set and the
-        operation that checked it; how many other keyed files passed before only under
-        a check identity other than ``identity``, so are checked again; and how many
+        operation that checked it (for a ``recheck`` of libraries, only a pass that
+        trusted none, without ``trusted_packages``); how many other keyed files passed
+        before only under a check identity other than ``identity``, so are checked
+        again; and how many
         others passed before only in records without an identity, an SDK's before 0.2.20,
         so whether the file or the identity changed cannot be told."""
         recorded = self.read() if keys else {}
+        if recheck:
+            recorded = {key: row for key, row in recorded.items() if "trusted_packages" not in row}
         answered = {
             path: {
                 **{

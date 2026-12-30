@@ -3,15 +3,19 @@
 Every verification result (a check, each batch entry, a fixed-target verification)
 has one status. Verdicts: ``ok``, ``error`` (Lean's errors), ``rejected``
 (refused, with the reason in ``failure.kind``) and ``unchecked_packages``.
-On Lean 4.32 and later, strict checks can independently check imports your
-environment built. On earlier versions, or without confirmed coverage, an
-otherwise accepted file that imports from them gets ``unchecked_packages``,
-which names the affected packages. Only ``ok`` passes. No verdict: ``timeout``,
+A strict check trusts the libraries your environment built as built: an accepted
+file whose imports reach them is ``ok`` with ``trusted_packages`` naming them
+(`trusted_libraries` says so in one line). ``unchecked_packages`` names packages a
+check could not independently check. Only ``ok`` passes. No verdict: ``timeout``,
 ``infrastructure_failure`` and ``not_checked``; the proof was neither accepted
 nor refuted, so retry it when ``failure.retryable`` is true rather than repair
 it. One is the source's: ``incomplete_reading``, where Lean stopped reading the
 source before its end (for example at ``#exit``, or an ``import`` after the
 header), so the rest was never checked; not retryable: change the source.
+
+A verification of many theorems (``targets``) is ``ok`` when each is ``verified``,
+``rejected`` when one was, and ``incomplete``, no verdict, when none was but some were
+``not_checked``.
 
 A file rewrite that ran out of time before it reached any target (``failed``
 with no targets or only ``skipped`` ones, and ``timed_out`` ``file`` or
@@ -38,6 +42,8 @@ NON_VERDICTS = frozenset({"timeout", "infrastructure_failure", "not_checked"})
 #: from engines whose strict checks pass over unused unfinished imports, `_v2` before.
 #: A tuple, so a malformed (unhashable) policy is simply not one of them.
 FIXED_TARGET_POLICIES = ("fixed_target_kernel_check_v2", "fixed_target_kernel_check_v3")
+#: The policy of each receipt when one verification covers many theorems.
+TARGET_LIST_POLICY = "fixed_target_kernel_check_v4"
 _BATCHES = frozenset({"check_files", "verify_batch"})
 #: A batch's counters and the entry statuses each counts; together they partition the batch.
 BATCH_COUNTERS: Mapping[str, frozenset[str]] = {
@@ -224,11 +230,11 @@ def retryable_failure(failure: object) -> bool:
     return isinstance(failure, dict) and failure.get("retryable") is True
 
 
-def accepted_receipt(receipt: object) -> bool:
+def accepted_receipt(receipt: object, policies: tuple[str, ...] = FIXED_TARGET_POLICIES) -> bool:
     """Whether a fixed-target receipt is the checker's acceptance of a named theorem."""
     return (
         isinstance(receipt, dict)
-        and receipt.get("policy") in FIXED_TARGET_POLICIES
+        and receipt.get("policy") in policies
         and isinstance(receipt.get("candidate_declaration"), str)
         and bool(receipt["candidate_declaration"])
     )
@@ -393,8 +399,10 @@ def row_warnings_as_errors(row: dict[str, Any], *, draft: bool) -> dict[str, Any
         "message": f"{why}, and this file's library sets `warningAsError`, under which "
         "`lake build` fails a file for any warning",
     }
+    # A refused file passed nothing, so it trusted nothing either.
+    kept = {key: value for key, value in row.items() if key != "trusted_packages"}
     return {
-        **row,
+        **kept,
         "failure": failure,
         **({} if row["status"] == "partial" else {"status": "rejected"}),
     }
@@ -436,6 +444,8 @@ def _well_formed(kind: str, status: str, result: dict[str, Any]) -> bool:
             and type(result.get("source_changed")) is bool
             and (status != "rejected" or isinstance(result.get("reason"), str))
         )
+    if kind == "verify_target" and "targets" in result:
+        return _answered_targets(status, result)
     # A check or a fixed-target verification.
     if status == "ok" and kind == "verify_target":
         # Accepted only with the checker's receipt; without one, no verdict.
@@ -447,6 +457,28 @@ def _well_formed(kind: str, status: str, result: dict[str, Any]) -> bool:
     if status == "partial" and not isinstance(result.get("coverage"), dict):
         return False
     return isinstance(result.get("diagnostics"), list)
+
+
+def _answered_targets(status: str, result: dict[str, Any]) -> bool:
+    """Whether a verification of many theorems has the evidence of its verdict: `ok`,
+    the checker's receipt for every one of them; `rejected`, why one was refused, or what
+    they share was."""
+    targets = result["targets"]
+    if not isinstance(targets, list) or not all(isinstance(target, dict) for target in targets):
+        return False
+    if status == "rejected":
+        refused = [target for target in targets if target.get("status") == "rejected"]
+        return any(map(_named_failure, [*refused, result]))
+    return (
+        bool(targets)
+        and "failure" not in result
+        and all(
+            target.get("status") == "verified"
+            and accepted_receipt(target.get("receipt"), (TARGET_LIST_POLICY,))
+            and target["receipt"]["candidate_declaration"] == target.get("declaration")
+            for target in targets
+        )
+    )
 
 
 def _out_of_time_before_any_target(status: str, result: dict[str, Any]) -> bool:
@@ -622,6 +654,34 @@ class OperationOutcome:
         return self.judgement.success is True
 
 
+RECHECK_OPTION = "A check with `recheck_libraries`"
+
+
+def trusted_libraries(result: Mapping[str, Any], recheck: str = RECHECK_OPTION) -> str | None:
+    """One line naming the libraries the accepted strict checks of ``result`` (a check,
+    a batch's rows, or sorry2lemma's strict final check) trusted as built and did not
+    re-check, and what re-checks them (``recheck``: the CLI gives its exact command);
+    None where they trusted none."""
+    rows = result.get("results")
+    names = sorted(
+        {
+            str(name)
+            for row in (rows if isinstance(rows, list) else [result])
+            if isinstance(row, Mapping)
+            and "ok" in (row.get("status"), row.get("strict_final_check"))
+            and isinstance(trusted := row.get("trusted_packages"), Mapping)
+            and isinstance(packages := trusted.get("packages"), list)
+            for name in packages
+        }
+    )
+    if not names:
+        return None
+    return (
+        f"Trusted as built, not re-checked: {named(names)}, libraries your environment "
+        f"built that the imports reach. {recheck} re-checks them."
+    )
+
+
 def simplification_note(operation: Mapping[str, Any]) -> str | None:
     """Explain the target count in summaries without changing the operation."""
     if operation.get("kind") != "simplify_proofs" or operation.get("success") is not True:
@@ -649,11 +709,12 @@ def _partial_range(row: Any) -> tuple[float, ...]:
     )
 
 
-def reported(operation: dict[str, Any]) -> dict[str, Any]:
+def reported(operation: dict[str, Any], *, recheck: str = RECHECK_OPTION) -> dict[str, Any]:
     """Lead an operation with whether it passed and whether it was decided.
 
     ``success`` and ``decided`` are true, false, or null while running. A failure
-    that was decided is a wrong proof; one that was not is ours to retry.
+    that was decided is a wrong proof; one that was not is ours to retry. ``recheck``
+    is what `trusted_libraries` says re-checks the libraries a pass trusted.
     """
     outcome = OperationOutcome(operation)
     judgement = outcome.judgement
@@ -678,6 +739,10 @@ def reported(operation: dict[str, Any]) -> dict[str, Any]:
         shown["hint"] = _CHECK_TIMEOUT_HINT
     if operation.get("kind") == "check" and result.get("status") == "partial":
         shown["hint"] = _PARTIAL_HINT
+    if operation.get("kind") in ("check", "sorry2lemma", *_BATCHES) and (
+        trusted := trusted_libraries(result, recheck)
+    ):
+        shown["trusted_libraries"] = trusted
     if operation.get("kind") == "extract_decls" and (missing := not_found(result)):
         shown["not_found"] = missing
     if (

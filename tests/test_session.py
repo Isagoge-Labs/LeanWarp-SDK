@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import errno
+import functools
 import hashlib
 import json
 import os
@@ -250,6 +251,8 @@ class Service:
                     error = {"code": "base_changed", "changed": self.base_changes}
                     return httpx.Response(409, json={"error": error})
                 if pointed is None:
+                    if request.url.params.get("check_build") == "true":
+                        return httpx.Response(409, json={"error": {"code": "build_required"}})
                     needed.add(project["sha256"])
             if needed - set(self.blobs):
                 return httpx.Response(409, json={"error": {"code": "upload_required"}})
@@ -342,6 +345,7 @@ class Service:
                     "environment_id": "e",
                     "revision": self.revision,
                     "max_spend_microusd": self.max_spend_microusd,
+                    "generation": 1,
                     "check_identity": self.check_identity,
                     "source_dirs": self.source_dirs,
                     "capacity_note": (
@@ -511,7 +515,7 @@ def test_lost_response_recovers_exact_intent_after_restart(project, kind):
         assert "False" in service.sources["Main.lean"]
 
 
-def test_a_busy_workspace_names_the_projects_own_resent_request(project):
+def test_a_busy_workspace_waits_for_own_and_other_operations(project, monkeypatch):
     root, service, _, session = project
     session.connect()
     session.sync()
@@ -520,20 +524,31 @@ def test_a_busy_workspace_names_the_projects_own_resent_request(project):
         session.submit("check", {"file": "Main.lean"})
     (root / "Main.lean").write_text("theorem candidate : True := ⟨⟩\n")
     # The sync sends the check again first, which then holds the workspace.
-    with pytest.raises(LeanWarpCloudError) as busy:
-        session.sync()
     own = service.operation["operation_id"]
-    assert busy.value.code == "workspace_busy" and busy.value.details["operation_id"] == own
-    for said in ("own earlier request", f"{own} (check)", "`leanwarp wait`", "`leanwarp cancel`"):
-        assert said in str(busy.value)
-    assert session.wait()["state"] == "completed"
-    # Once it has ended, what runs is another client's: the refusal stays as it came.
-    service.faults = [httpx.Response(409, json={"error": BUSY})]
-    with pytest.raises(LeanWarpCloudError) as busy:
-        session.sync()
-    assert str(busy.value) == BUSY["message"] and not busy.value.details
-    assert service.requests[-1].method != "GET"  # Known to have ended: not read again.
     assert session.sync()["revision"] == 2
+    assert service.operation["operation_id"] == own and service.operation["state"] == "completed"
+    # Another client's operation: wait without reading or cancelling it.
+    from .test_retries import Clock
+
+    clock = Clock(monkeypatch)
+    service.faults = [httpx.Response(409, json={"error": BUSY})] * 2
+    before = len(service.requests)
+    service.pending_polls = 1
+    result = session.submit_and_wait("check", CHECK, wait_seconds=2.5)
+    assert result["state"] == "completed"
+    writes = [r for r in service.requests[before:] if r.method == "POST"]
+    assert len(writes) == 3 and all(r.url.path.endswith("/run") for r in writes)
+    assert len({(r.headers["Idempotency-Key"], r.content) for r in writes}) == 1
+    assert clock.sleeps == [1, 1]
+    # The last half second can be held, with time to receive its response.
+    assert writes[-1].url.params["wait_seconds"] == "0.500"
+    assert writes[-1].extensions["leanwarp_deadline"] is None
+    service.faults = [httpx.Response(409, json={"error": BUSY})] * 3
+    with pytest.raises(LeanWarpCloudError, match="timed out waiting") as busy:
+        session.submit_and_wait("check", CHECK, wait_seconds=1.5)
+    assert clock.sleeps[-2:] == [1, 0.5] and len(service.faults) == 1
+    assert busy.value.code == "workspace_busy"
+    assert session._read()["pending"] is None
 
 
 def test_changed_sources_deletions_and_proof_rejection_preserve_workspace(project):
@@ -1026,12 +1041,16 @@ def test_zero_wait_submits_without_polling(project):
     ]
     assert operation_reads == []
     assert not any("wait_seconds" in r.url.params for r in service.requests[reads_before:])
+    before = len(service.requests)
+    with pytest.raises(SessionError, match="timed out waiting"):
+        session.submit_and_wait("check", CHECK, wait_seconds=0)
+    assert _sent(service, before) == [("GET", pending["operation_id"])]
 
 
 @pytest.mark.parametrize("failure", ["cut", "busy", "unreached", "lost"])
 def test_a_held_submission_that_fails_is_resent_at_once_without_its_hold(project, failure):
     """With the same key, so as the same operation, paid once. A hold cut short is never
-    asked for again by this client; a full held lane, or a connection never made, costs
+    asked for again by this client; a refused hold, or a connection never made, costs
     only this submission its hold. Neither the journal nor any resend names a hold."""
     _, service, _, session = project
     session.connect()
@@ -2110,7 +2129,7 @@ def test_failed_attach_does_not_save_an_unpreviewed_baseline(account):
     assert session.connect(workspace_id="w")["remote_only"] == ["Old.lean"]
 
 
-def test_workspaces_mark_this_project_and_history_reads_every_page(account):
+def test_workspaces_mark_this_project_and_history_reads_every_page(account, monkeypatch):
     _, service, session = account
     listed = session.workspaces()["workspaces"]
     assert [item["this_project"] for item in listed] == [False, False]
@@ -2118,6 +2137,26 @@ def test_workspaces_mark_this_project_and_history_reads_every_page(account):
         list(session.history())
     session.connect(workspace_id="w")
     assert [item["this_project"] for item in session.workspaces()["workspaces"]] == [True, False]
+    # Each names the Lake package its environment's base was built from, where it has
+    # one, as the account's environments do.
+    service.environment["base"] = {"name": "default", "sha256": "b", "project": "projects_gamma"}
+    service.other_environments = [{"environment_id": "plain", "base": None}]
+    listed = session.workspaces()["workspaces"]
+    assert [item.get("project") for item in listed] == ["projects_gamma", None]
+    assert "project" not in listed[1]
+    # A workspace-only key cannot list environments: the workspaces come without it.
+    # Any other failure to read them is the listing's.
+    for status, code in ((403, "leanwarp_key_scope_denied"), (503, "unavailable")):
+
+        def refused(status: int = status, code: str = code) -> dict[str, Any]:
+            raise LeanWarpCloudError(status, code, "refused")
+
+        monkeypatch.setattr(session.cloud, "environments", refused)
+        if status == 403:
+            assert "project" not in session.workspaces()["workspaces"][0]
+        else:
+            with pytest.raises(LeanWarpCloudError):
+                session.workspaces()
     assert [item["operation_id"] for item in session.history()] == [f"op-{n}" for n in range(5)]
     first = session.history_page()
     assert first["next_cursor"] == "2" and len(first["operations"]) == 2
@@ -2199,7 +2238,8 @@ def test_a_connection_to_a_deleted_workspace_is_named_and_disconnect_forgets_it(
     _, service, session = account
     session.connect(workspace_id="w")
     service.unreadable["w"] = (404, "not_found")
-    for command in (session.status, session.stop):
+    submit = functools.partial(session.submit, "check", {"file": "Main.lean"})
+    for command in (session.status, session.stop, submit, session.connect):
         with pytest.raises(SessionError, match=r"no longer exists.*`leanwarp disconnect`") as gone:
             command()
         assert gone.value.code == "workspace_gone"
@@ -2408,8 +2448,9 @@ def test_apply_only_writes_editing_results(project, kind):
         payload.update(line=1, column=1)
     session.submit_and_wait(kind, payload, wait_seconds=0)
     before = (root / "Main.lean").read_bytes(), (service.revision, len(service.requests))
-    with pytest.raises(SessionError, match="only a suggest, sorry2lemma"):
+    with pytest.raises(SessionError, match=rf"latest operation is {kind} .*Rerun") as error:
         session.apply()
+    assert service.operation["operation_id"] in str(error.value)
     assert (root / "Main.lean").read_bytes() == before[0]
     assert service.revision == before[1][0]
     assert not any(r.method in {"PUT", "POST"} for r in service.requests[before[1][1] :])
@@ -2941,17 +2982,6 @@ def test_changed_sources_travel_with_their_operation_in_one_request(project):
     assert _sent(service, before) == [("POST", "operations")]
 
 
-def test_an_unfinished_previous_operation_is_still_read_before_submitting(project):
-    root, service, cloud, session = project
-    session.connect()
-    service.pending_polls = 1_000
-    session.submit_and_wait("check", {"file": "Main.lean"}, wait_seconds=0)
-    before = len(service.requests)
-    with pytest.raises(SessionError, match="still running"):
-        ProjectSession(cloud, root).submit("check", {"file": "Main.lean"})
-    assert _sent(service, before) == [("GET", service.operation["operation_id"])]
-
-
 def test_a_new_client_with_the_same_key_reuses_the_saved_account(project):
     root, service, _, session = project
     session.connect()
@@ -3098,6 +3128,12 @@ def test_submissions_carry_the_options_of_the_library_that_holds_the_file(projec
     assert body["payload"]["lean_options"] == {"autoImplicit": False}
     # Malformed ones are the service's to refuse.
     session.submit("check", {"file": "Q.lean", "lean_options": 1})
+    # A solution and its challenge are read with one set, so theirs must agree.
+    with pytest.raises(UsageError, match=r"its challenge Q\.lean different Lean options"):
+        session.submit("verify_target", {"file": "Main.lean", "against": "Q.lean"})
+    # A challenge the project does not hold is refused before anything is sent.
+    with pytest.raises(ProjectError, match=r"Gone\.lean"):
+        session.submit("verify_target", {"file": "Main.lean", "against": "Gone.lean"})
 
 
 def test_a_warning_fails_a_check_where_the_files_library_sets_warning_as_error(

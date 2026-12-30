@@ -76,6 +76,8 @@ GONE = httpx.Response(204)
 def cleanup(cloud: LeanWarpCloud, action: str):
     if action == "stop":
         return cloud.stop("w", generation=3)
+    if action == "delete":
+        return cloud.delete("w", generation=3, revision=7)
     return getattr(cloud, action)(OPERATION_ID if action == "cancel" else "w")
 
 
@@ -99,8 +101,10 @@ def test_naturally_idempotent_calls_are_retried(monkeypatch, action, failure):
     with cloud:
         cleanup(cloud, action)
     assert len(requests) == 3
-    if action == "stop":
+    if action in ("stop", "delete"):
         assert all(request.url.params["generation"] == "3" for request in requests)
+    if action == "delete":  # Each resend keeps the delete's conditions.
+        assert all(request.url.params["revision"] == "7" for request in requests)
     assert all("Idempotency-Key" not in request.headers for request in requests)
 
 
@@ -353,6 +357,7 @@ def test_a_lost_response_returns_the_key_so_the_caller_can_resend_safely(monkeyp
     error = raised.value
     assert error.code == "transport_error" and error.status is None
     assert error.retryable is True and error.timed_out is True
+    assert "idempotency_key" in str(error) and "wait" in str(error)
     assert error.idempotency_key == requests[0].headers["Idempotency-Key"]
     assert "lost" not in str(error)
 

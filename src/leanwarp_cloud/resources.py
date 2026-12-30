@@ -40,6 +40,20 @@ def published_worker_resources(catalog: Mapping[str, Any]) -> dict[str, Any]:
     return result
 
 
+def build_hold(catalog: Mapping[str, Any]) -> int:
+    """The service builds projects on the first usage-based profile it publishes."""
+    rows = catalog.get("resources")
+    if not isinstance(rows, list):
+        raise _unavailable()
+    for row in rows:
+        if isinstance(row, dict) and _usage_based(row):
+            hold = row.get("hold_microusd")
+            if type(hold) is int and hold > 0:
+                return hold
+            break
+    raise _unavailable()
+
+
 def starting_minute_microusd(row: Mapping[str, Any]) -> Any:
     """A price list row's minute price: a usage-based worker's starting one."""
     return row.get("minimum_minute_microusd" if _usage_based(row) else "minute_microusd")

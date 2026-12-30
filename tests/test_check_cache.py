@@ -210,6 +210,7 @@ def test_a_saved_pass_with_a_warning_fails_where_its_library_sets_warning_as_err
         result = passed(body)
         for row in result["results"]:
             row["diagnostics"] = [{"severity": "warning", "message": "unused variable `x`"}]
+            row["trusted_packages"] = {"packages": ["dep"], "message": "trusted"}
         return result
 
     service.result_for = linted
@@ -227,6 +228,7 @@ def test_a_saved_pass_with_a_warning_fails_where_its_library_sets_warning_as_err
     strict, plain = sorted(report["results"], key=lambda row: row["file"] != "Strict.lean")
     assert (strict["status"], strict["failure"]["kind"]) == ("rejected", "warning_as_error")
     assert plain["status"] == "ok" and "lean_options_ignored" not in strict
+    assert "trusted_packages" not in strict and plain["trusted_packages"]["packages"] == ["dep"]
     # Checked again, both libraries share a batch, and a failed row is never saved.
     (root / ".leanwarp" / CACHE_NAME).unlink()
     code, report = run(root, capsys, "check", "--all")
@@ -347,26 +349,45 @@ def test_a_batch_whose_worker_named_another_identity_is_not_recorded(chain, caps
     assert CheckCache(root / ".leanwarp").read() == {}
 
 
-def test_a_check_over_unchecked_packages_is_never_recorded_as_a_pass(chain, capsys):
+def test_a_pass_keeps_the_libraries_it_trusted_and_unchecked_packages_never_pass(chain, capsys):
     root, service = chain
     run(root, capsys, "connect")
+    trusted = {"packages": ["dep"], "message": "taken as built"}
 
-    def over_unchecked(body):
+    def over_packages(body):
         result = service._results(body)
         for row in result.get("results", []):
             if row["file"] == "Leaf.lean":
                 row.update(status="unchecked_packages", unchecked_packages={"packages": ["dep"]})
                 result.update(status="unchecked_packages", passed=result["passed"] - 1)
                 result["unchecked_packages"] = 1
+            elif row["file"] == "Middle.lean" and "recheck_libraries" not in body["payload"]:
+                row["trusted_packages"] = trusted
         return result
 
-    service.result_for = over_unchecked
+    service.result_for = over_packages
     code, report = run(root, capsys, "check", "--all")
     assert (code, report["status"], report["unchecked_packages"]) == (1, "unchecked_packages", 1)
     assert checked(service) == [sorted(CHAIN)]
-    # The others were passes; it is checked again.
+    said = report["trusted_libraries"]
+    command = f"`leanwarp --project {root} check --recheck-libraries --all` re-checks them."
+    assert said.startswith("Trusted as built, not re-checked: dep,") and said.endswith(command)
+    # The others were passes, and a reused one still says what it trusted; Leaf is
+    # checked again.
     code, report = run(root, capsys, "check", "--all")
     assert (code, report["cached"], checked(service)) == (1, 2, [["Leaf.lean"]])
+    rows = {row["file"]: row for row in report["results"]}
+    assert rows["Middle.lean"]["cached"] and rows["Middle.lean"]["trusted_packages"] == trusted
+    assert "trusted_packages" not in rows["Root.lean"]
+    assert report["trusted_libraries"] == said
+    # A pass that trusted libraries never answers a re-check; one that trusted none, or
+    # re-checked them, answers both.
+    code, report = run(root, capsys, "check", "--all", "--recheck-libraries")
+    assert (report["cached"], checked(service)) == (1, [["Leaf.lean", "Middle.lean"]])
+    assert "trusted_libraries" not in report
+    code, report = run(root, capsys, "check", "--all")
+    assert (report["cached"], checked(service)) == (2, [["Leaf.lean"]])
+    assert "trusted_libraries" not in report
 
 
 @pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="lists open files on Linux")
@@ -691,7 +712,7 @@ def test_a_new_package_command_can_read_files_even_when_the_base_had_no_readers(
 
 
 # A lakefile that elaborates documentation comments: one could read a file.
-@pytest.mark.parametrize("options", ["", 'leanOptions = { "doc.verso" = true }\n'])
+@pytest.mark.parametrize("options", ["", "leanOptions = { doc.verso = true }\n"])
 def test_a_lake_check_with_no_previous_readers_rechecks_after_a_flag_edit(
     project,  # noqa: F811
     capsys,
@@ -711,7 +732,9 @@ def test_a_lake_check_with_no_previous_readers_rechecks_after_a_flag_edit(
     assert run(root, capsys, "connect")[0] == 0
     (root / "Main.lean").write_text("import Dep\n#validateFlag\n")
     assert run(root, capsys, "check", "--all")[1]["passed"] == 2
-    assert run(root, capsys, "check", "--all")[1]["cached"] == (0 if options else 2)
+    report = run(root, capsys, "check", "--all")[1]
+    assert report["cached"] == (0 if options else 2)
+    assert ("Verso" in report.get("note", "")) == bool(options)
     checked(service)
     (root / "Flag.lean").write_text("-- changed\n")
     assert run(root, capsys, "check", "--all")[1]["cached"] == 0

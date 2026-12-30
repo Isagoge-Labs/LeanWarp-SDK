@@ -60,7 +60,7 @@ repair or simplification edits complete, with no axiom beyond Lean's own.
 
 ## Set up in three steps
 
-New connections require LeanWarp SDK 0.2.22 or later.
+New connections require LeanWarp SDK 0.2.24 or later.
 
 **1. Install.** In a terminal, with [uv](https://docs.astral.sh/uv/getting-started/installation/):
 
@@ -130,16 +130,22 @@ leanwarp verify LeanWarpExample.lean \
 
 Wait for that operation to finish too, then run `leanwarp stop` when you are done.
 
-Every command prints one JSON object. Results start with `success`: `true` when
+A terminal shows a short result. Piping output or passing `--json` prints one
+JSON object. Automatic builds and busy workspaces count toward `--wait`. If that time
+runs out before submission, repeat the command to rejoin a build or retry.
+If it was submitted, use `leanwarp wait`.
+
+JSON results start with `success`: `true` when
 the check passed or the proof was verified (a draft check passes even with `sorry`),
 `false` when it did not, and `null`
 while the work is still running, in which case run `leanwarp wait`. `decided` is
 `false` when there was no verdict (a timeout, or a check LeanWarp could not
 complete): retry it when `failure.retryable` is true, rather than changing the
-proof. Two failure kinds need a change instead:
-`incomplete_reading`, where Lean stopped reading the source before its end (for
-example at `#exit`, or an `import` after the header), so the rest was never
-checked; and `resource_limit`, whose `failure.message` says what to change (when
+proof. For `lean_crash`, Lean crashed while checking the file. Inspect the
+latest edits before checking again. For `missing_lake_input`, build locally or
+move the data into a Lean module. For `incomplete_reading`, Lean stopped reading
+the source before its end (for example at `#exit` or an `import` after the
+header). For `resource_limit`, follow `failure.message` (when
 the file's imports did not fit the worker's disk, the proof is not the cause, and
 the message says how to check it again).
 The exit code says the same thing: `0` passed, `1` did not pass, `2` the command
@@ -158,7 +164,8 @@ Give your agent the project directory and this instruction:
 
 > Run `leanwarp skill` and follow it. Use LeanWarp to check this Lean project
 > and verify proofs against their intended statements. Reuse the workspace
-> while you edit, and run `leanwarp stop` when you are done.
+> while you edit, and run `leanwarp stop` when all the work is done, not after
+> each round.
 
 For MCP clients, add the server `leanwarp --project /absolute/path/to/project mcp`,
 or `uvx leanwarp --project /absolute/path/to/project mcp`
@@ -180,7 +187,8 @@ against. You don't pick one from a list: your project defines it.
 - **A Lake project** runs against the Lean toolchain and libraries it pins:
   `leanwarp connect` sends its `lean-toolchain`, lakefile, `lake-manifest.json`
   and any path dependencies, LeanWarp builds the pinned libraries once, and
-  every later `connect` with the same inputs reuses them.
+  every later `connect` with the same inputs reuses them while the environment
+  exists.
   Run LeanWarp from the project's main folder, where its lakefile is, and give
   file paths from there, such as `sub/A.lean`. If a session is open in a folder
   inside the project, run `leanwarp stop` there, then `leanwarp connect` from the
@@ -203,6 +211,7 @@ the same inputs: if a build is under way, it rejoins it and answers any files
 it asks for.
 If a build fails, the error names the package or file; fix it locally and run
 `leanwarp connect --retry`. `leanwarp environments` lists your environments.
+An environment that has had no workspace for 7 days is deleted; connecting again rebuilds it. A stopped or disconnected workspace still keeps its environment.
 
 A workspace stays on its environment. To switch plain files between Mathlib and
 core Lean, run `leanwarp stop`, `leanwarp disconnect`, then `leanwarp connect`
@@ -220,8 +229,7 @@ builds it. That is the project's **base**; it never changes. A workspace holds o
 what differs from it, so you can edit, add, rename and delete files, or switch Git
 branches, and only the differences are sent.
 
-- `leanwarp connect` uses the base there is, or builds the first one. Checks and
-  syncs never build one.
+- `leanwarp connect` uses the base there is, or builds the first one.
 - `leanwarp connect --new-base` builds a new one from the files as they are, for
   every folder that uses that base. Run it when you are asked to, or when many files
   differ. Workspaces that are open keep the base they have.
@@ -229,6 +237,16 @@ branches, and only the differences are sent.
   code. It never changes the default one.
 - `leanwarp connect --no-build` builds nothing. `--ephemeral`, for CI, implies it
   unless `--base` names a separate base.
+
+After dependency or toolchain changes the next proof command or sync tries to
+reuse a matching base for free. Otherwise a lasting connection made with builds
+enabled rebuilds by default within prepaid credit and any shared limit. The
+command announces when a rebuild starts, and deletes the replaced workspace, if
+this folder created it with builds enabled, once the new one exists and no other
+checkout has used it since. A workspace
+limit prevents automatic switching. If asked to authorize a rebuild, use `leanwarp connect --new-base`.
+The replacement gets a separate cap no higher than the old remainder. The old
+workspace keeps its allowance.
 
 Bases belong to your account and are found by the project's package name, so a
 base may have been built from another project of the same name. If a dependency,

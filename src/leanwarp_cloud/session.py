@@ -26,7 +26,7 @@ from uuid import UUID, uuid4
 
 from .amounts import validate_spending_cap
 from .budget import money_stop, room_note, stop_now, summarized, usd
-from .check_cache import CheckCache, build_reads, file_keys
+from .check_cache import CheckCache, build_reads, cache_note, file_keys
 from .check_run import cut_off, requeued
 from .client import (
     DEFAULT_CONNECT_TIMEOUT_SECONDS,
@@ -42,8 +42,11 @@ from .client import (
     LeanWarpCloud,
     Pin,
     Retention,
+    _NoMatch,
+    _note_stop_wait,
     base_changed,
     build_example,
+    recheck_field,
 )
 from .compact import summary
 from .config import early_start_enabled
@@ -61,6 +64,7 @@ from .environment import (
 )
 from .errors import (
     UNREAD_CODES,
+    ConnectTimeout,
     EditError,
     EnvironmentBuildError,
     LeanWarpCloudError,
@@ -88,6 +92,7 @@ from .outcome import (
     retryable_failure,
     row_warnings_as_errors,
     startup_in_queue,
+    trusted_libraries,
     warnings_as_errors,
 )
 from .outcome import progress as execution_progress
@@ -99,7 +104,7 @@ from .project import (
     project_lean_options,
     unread_options_note,
 )
-from .resources import published_worker_resources, starting_minute_microusd
+from .resources import build_hold, published_worker_resources, starting_minute_microusd
 from .sources import (
     BASE_NAME,
     DEFAULT_BASE,
@@ -113,6 +118,7 @@ from .sources import (
     inside_project,
     module_path_problem,
     plan_upload,
+    project_data_note,
     read_file,
     read_sources,
 )
@@ -149,7 +155,7 @@ _LOCK_POLL_SECONDS = 0.05
 # meanwhile is told.
 _BUILDING_MARK = b"connect\n"
 _BUILDING_MESSAGE = (
-    "`leanwarp connect` is connecting this project, uploading its files or building its "
+    "LeanWarp is preparing this project, uploading its files or building its "
     "environment, which can take a while; let it finish. `leanwarp environments` shows "
     "a build's progress"
 )
@@ -255,6 +261,9 @@ class ProjectSession:
         # The base this folder was last connected to, written as it disconnects: only
         # named in a refusal of another. Beside the journal, so older clients read it.
         self.last_base = self.directory / "last-base"
+        # Only a lasting, build-enabled connect authorizes automatic builds. Bind
+        # that choice to its workspace, outside the backwards-compatible journal.
+        self.automatic = self.directory / "automatic.json"
         # The base build this folder's connect waits on, while it runs: `cancel` reads it
         # without the lock that connect holds, and cancels that build and no other.
         self.build = self.directory / "build.json"
@@ -275,7 +284,6 @@ class ProjectSession:
         says so."""
         if os.name != "posix":
             raise SessionError("project sessions require macOS, Linux or WSL")
-        import fcntl
 
         try:
             # Its lakefile too, if it has one now: no file is written, nor journal
@@ -286,6 +294,7 @@ class ProjectSession:
         except ProjectError as error:
             raise _Unentered(str(error)) from None
         before = getattr(self._command, "folder", None)
+        previous_lock = getattr(self._command, "lock", None)
         try:
             self.directory.mkdir(mode=0o700, exist_ok=True)
             if self.directory.is_symlink() or not self.directory.is_dir():
@@ -300,19 +309,7 @@ class ProjectSession:
                 raise _Unentered(str(error)) from None
             raise
         try:
-            give_up = time.monotonic() + _LOCK_WAIT_SECONDS
-            while True:
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except BlockingIOError as error:
-                    if time.monotonic() >= give_up:
-                        raise SessionError(
-                            _BUILDING_MESSAGE if _held_by_build(fd) else _BUSY_MESSAGE,
-                            code="project_busy",
-                            retryable=True,
-                        ) from error
-                    time.sleep(_LOCK_POLL_SECONDS)
+            self._take_lock(fd, _LOCK_WAIT_SECONDS)
             # Only a hint for a command refused meanwhile. The file holds the mark or
             # nothing: a connect that held the lock last may have left it.
             with suppress(OSError):
@@ -323,6 +320,7 @@ class ProjectSession:
             try:
                 held.check()
                 self._command.folder, installed = held, True
+                self._command.lock = fd
                 state = self._read()
                 self._bind_account(state)
             except ProjectError as error:
@@ -333,7 +331,49 @@ class ProjectSession:
         finally:
             if installed:
                 self._command.folder = before
+                self._command.lock = previous_lock
             os.close(fd)
+
+    @staticmethod
+    def _take_lock(fd: int, seconds: float) -> None:
+        import fcntl
+
+        give_up = time.monotonic() + seconds
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError as error:
+                if time.monotonic() >= give_up:
+                    raise SessionError(
+                        _BUILDING_MESSAGE if _held_by_build(fd) else _BUSY_MESSAGE,
+                        code="project_busy",
+                        retryable=True,
+                    ) from error
+                time.sleep(min(_LOCK_POLL_SECONDS, max(0, give_up - time.monotonic())))
+
+    @contextmanager
+    def _waiting(
+        self, state: dict[str, Any], hold: _Hold, inputs: ProjectInputs | None = None
+    ) -> Iterator[None]:
+        """Let status, wait and cancel run. Only resume on the same journal."""
+        import fcntl
+
+        fd = self._command.lock
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        yield
+        self._take_lock(fd, min(_LOCK_WAIT_SECONDS, hold.left()))
+        self._in_folder()
+        if self._read() != state:
+            raise SessionError(
+                "the connection changed while waiting; check `leanwarp status` and try again",
+                code="project_busy",
+                retryable=True,
+            )
+        if inputs is None:
+            self._environment(state)
+        elif self._inputs(state).digest != inputs.digest:
+            raise SessionError("the project changed while waiting. Run this command again")
 
     def _read(self) -> dict[str, Any]:
         return _read_journal(self.path, self.cloud.base_url)
@@ -481,7 +521,7 @@ class ProjectSession:
     def _cache(self, name: str, value: Any, folder: Pin | None = None) -> None:
         """Save a value for `_cached`. After the lock, ``folder`` is the one the command
         held: saved only there, never through a link, or else left out."""
-        kept = ("account", "finished_operation", "change_limits")
+        kept = ("account", "finished_operation", "change_limits", "warned_worker")
         cache = {key: self._cached(key) for key in kept if key != name}
         cache[name] = value
         if folder is not None:
@@ -599,9 +639,8 @@ class ProjectSession:
             ),
         )
 
-    def _environment(self, state: dict[str, Any]) -> ProjectInputs:
-        """Refuse to run a project whose toolchain, lakefile, lockfile or path
-        dependencies changed since it connected: they define its environment. The
+    def _environment(self, state: dict[str, Any], *, refresh: _Hold | None = None) -> ProjectInputs:
+        """Only a fresh sync or submission may switch to another environment. The
         inputs read are returned, of their files only the lakefile: a dependency's
         sources would stay in memory beside the next read's."""
         inputs = self._inputs(state)
@@ -612,7 +651,31 @@ class ProjectSession:
             return replace(inputs, blobs=blobs, names=None)
         if changed and _base(state) is not None:
             found = found_nothing(state.get("input_observations", {}))
-            raise SessionError(base_changed(changed, found, connected=True), code="base.changed")
+            ephemeral = self._ephemeral_matches(state)
+            message = base_changed(
+                changed,
+                found,
+                connected=True,
+                pending=bool(state.get("pending")),
+                ephemeral=ephemeral,
+            )
+            if (
+                refresh is not None
+                and not ephemeral
+                and not inputs.plain
+                and inputs.digest != state["environment"][1]
+            ):
+                with self.cloud.attempts_checked(self._command.folder.check):
+                    try:
+                        self._refresh(state, inputs, message, refresh)
+                    except ConnectTimeout:
+                        raise ConnectTimeout(
+                            "Timed out preparing the changed project. No operation was submitted. "
+                            "Any build already started continues. Run `leanwarp sync` until "
+                            "it finishes, then retry, or repeat this command to rejoin it."
+                        ) from None
+                return self._environment(state)
+            raise SessionError(message, code="base.changed")
         raise SessionError(
             "the project's toolchain, lakefile, lockfile or path dependencies changed "
             "since it was connected; run `leanwarp stop`, `leanwarp disconnect` and "
@@ -692,6 +755,7 @@ class ProjectSession:
         so and how to write them (`unread_options_note`). A file whose library sets
         `warningAsError` and that Lean accepted with a warning fails (`warnings_as_errors`)."""
         submitted = self._submitted(str(operation.get("operation_id")))
+        _note_stop_wait(operation, submitted.get("stop_wait_ms"))
         warned = submitted.get("warning_as_error")
         if isinstance(warned, dict) and isinstance(warned.get("files"), list):
             operation = _operation_warnings_as_errors(
@@ -737,11 +801,12 @@ class ProjectSession:
         credit separately from the workspace's spending limit. ``progress`` reports build changes.
 
         A Lake project's own files are built with it once, as its base: the first
-        connect builds the base named ``default``, and later ones use it. The workspace
+        connect builds the base named ``default``. When its inputs differ, an unnamed
+        lasting connect also tries the automatic base for this project's inputs. The workspace
         holds only what differs from the base, so its files can be any branch's.
         ``new_base`` builds a new base from the files as they are, for the connects
-        after it; a connected project keeps its own base until it disconnects. ``base`` names a
-        separate base, such as one for a pull request's code, and never moves
+        after it. With changed inputs it also replaces the connected workspace.
+        ``base`` names a separate base, such as one for a pull request's code, and never moves
         ``default``. With ``build`` false nothing is built: there must be a base.
 
         The project's `lean-toolchain`, lakefile, `lake-manifest.json` and path
@@ -832,10 +897,27 @@ class ProjectSession:
                     f"this project is connected to workspace {state['workspace_id']}; run "
                     "`leanwarp stop` and `leanwarp disconnect` before connecting to another"
                 )
+            connected_base = _base(state)
+            if (
+                state.get("workspace_id")
+                and new_base
+                and connected_base
+                and not ephemeral
+                and not self._ephemeral_matches(state)
+                and base in (None, connected_base["name"])
+                and self._changed_environment(state, self._inputs(state))
+            ):
+                # Explicit permission to replace the named base, retaining the
+                # connected libraries and what is left of any workspace limit.
+                workspace = self._replace_workspace(state, max_spend_microusd, automatic=False)
+                max_spend_microusd = workspace["max_spend_microusd"]
+                resource_profile = resource_profile or workspace.get("resource_profile")
+                max_resource_profile = max_resource_profile or workspace.get("max_resource_profile")
+                base = connected_base["name"]
+                if libraries is None:
+                    libraries = state.get("libraries")
+                self._unbind(state)
             if state.get("workspace_id"):
-                connected_base = _base(state)
-                # A connected project keeps its base, one whose creation this connect
-                # just recovered as well: nothing says where its base's name points now.
                 if new_base or (base is not None and base != (connected_base or {}).get("name")):
                     raise SessionError(
                         "a connected project keeps its base; run `leanwarp stop` and `leanwarp "
@@ -854,8 +936,11 @@ class ProjectSession:
                         "`leanwarp stop` and `leanwarp disconnect`, then connect again"
                     )
                 self._environment(state)
-                workspace = self.cloud.workspace(self._workspace(state))
+                workspace = self._read_connected(self._workspace(state))
                 self._check_cap(workspace, max_spend_microusd)
+                if not build or workspace_id is not None:
+                    self._in_folder()
+                    self.automatic.unlink(missing_ok=True)
                 return self._started(state, workspace, held)
             limit_note = None
             if workspace_id is None and max_spend_microusd is not None:
@@ -879,14 +964,11 @@ class ProjectSession:
 
             def report(observed: Mapping[str, Any]) -> None:
                 said.extend(observed.get("notes") or ())
-                if observed.get("state") == "building":
-                    self._record_build(observed)
                 if progress is not None:
                     progress(observed)
 
             try:
-                environment = self.cloud.connect_environment(
-                    self.root,
+                environment = self._select_environment(
                     retry=retry,
                     timeout=timeout,
                     progress=report,
@@ -894,10 +976,14 @@ class ProjectSession:
                     mathlib=mathlib,
                     base=base or DEFAULT_BASE,
                     base_action=action,
+                    _try_automatic=lake
+                    and base is None
+                    and not new_base
+                    and not ephemeral
+                    and workspace_id is None,
                     # The project as it was when this began, at every read and request.
                     lake=pin or folder,
                     attached=attached,
-                    lakefile_like=self._connected_lakefile(),
                     new_workspace=workspace_id is None,
                 )
             except LeanWarpCloudError as error:
@@ -905,7 +991,7 @@ class ProjectSession:
                 if error.code == "base.missing":
                     named = f"the base `{base or DEFAULT_BASE}`"
                     message = message.replace("the base this connect names", named, 1)
-                # Only a hint: a connect without --base still means the default base.
+                # An earlier explicit selection is only a hint.
                 last = self._last_base()
                 if error.code in ("base.changed", "base.missing") and last not in (
                     None,
@@ -919,41 +1005,12 @@ class ProjectSession:
                 if message == error.message:
                     raise
                 raise reworded(error, message) from None
-            except EnvironmentBuildError:
-                # Ended, so `cancel` no longer finds it: cancelled, it says so here.
-                self._in_folder()
-                self.build.unlink(missing_ok=True)
-                raise
-            self._in_folder()
-            self.build.unlink(missing_ok=True)
             # Nothing is connected or being created, so any earlier mark is stale.
             self.ephemeral.unlink(missing_ok=True)
-            journal = [
-                environment["environment_id"],
-                environment["inputs_sha256"],
-                environment["lean_toolchain"],
-            ]
-            state["input_observations"] = environment["input_observations"]
-            if mathlib:
-                state.pop("mathlib", None)
-            else:
-                state["mathlib"] = False
-            state["libraries"] = selected
-            state["files"] = {}
-            state["environment"] = journal
-            for key in ("base", "inputs"):
-                state.pop(key, None)
-            # As the inputs connected were read, whatever the checkout became since.
-            if environment["lake"]:
-                state["base"] = _environment_base(environment)
-                state["inputs"] = environment["inputs"]
-                self._keep_lakefile(project, environment["inputs"])
-                # Checked before a workspace depends on it.
-                self._listing(state)
-            # What the first sync would refuse, before a worker is started for it.
-            sources = self._sources(state, confirm=False)
+            self.automatic.unlink(missing_ok=True)
+            sources = self._install(state, environment, mathlib, selected, project)
             missing = sorted(path for path, digest in sources.changes.items() if digest is None)
-            data = data_file_note(sources.data_readers)
+            data = project_data_note(sources)
             if data not in said:
                 self._warn(data)
             notes = [
@@ -962,21 +1019,20 @@ class ProjectSession:
             ]
             note = {"note": ". ".join(notes)} if notes else {}
             if workspace_id is not None:
-                attached = self._attach(state, journal, workspace_id, max_spend_microusd)
+                attached = self._attach(
+                    state, state["environment"], workspace_id, max_spend_microusd
+                )
                 return self._started(state, attached, held, **note)
-            arguments: dict[str, Any] = {
-                "environment_id": environment["environment_id"],
-                "max_spend_microusd": max_spend_microusd,
-            }
-            if resource_profile is not None:
-                arguments["resource_profile"] = resource_profile
-            if max_resource_profile is not None:
-                arguments["max_resource_profile"] = max_resource_profile
-            key = uuid4().hex
-            if ephemeral:
-                # Before the request, so that a lost response still leaves it deletable.
-                self._mark_ephemeral({"create": key})
-            workspace = self._request(state, "create_workspace", arguments, idempotency_key=key)
+            workspace = self._create_workspace(
+                state,
+                max_spend_microusd,
+                resource_profile,
+                max_resource_profile,
+                ephemeral=ephemeral,
+                automatic_base=(base or DEFAULT_BASE)
+                if environment["lake"] and action != "reuse"
+                else None,
+            )
             return self._started(
                 state,
                 workspace,
@@ -984,6 +1040,285 @@ class ProjectSession:
                 environment=_environment_report(environment),
                 limit_note=limit_note,
                 **note,
+            )
+
+    def _select_environment(
+        self, *, progress: Callable[[Mapping[str, Any]], None], **options: Any
+    ) -> dict[str, Any]:
+        """Record the exact build for cancel, including after a local timeout."""
+
+        def report(observed: Mapping[str, Any]) -> None:
+            if observed.get("state") == "building":
+                self._record_build(observed)
+            progress(observed)
+
+        try:
+            environment = self.cloud.connect_environment(
+                self.root, progress=report, lakefile_like=self._connected_lakefile(), **options
+            )
+        except EnvironmentBuildError:
+            self._in_folder()
+            self.build.unlink(missing_ok=True)
+            raise
+        self._in_folder()
+        self.build.unlink(missing_ok=True)
+        return environment
+
+    def _install(
+        self,
+        state: dict[str, Any],
+        environment: Mapping[str, Any],
+        mathlib: bool,
+        selected: list[str],
+        project: Path | None,
+    ) -> Sources:
+        state["environment"] = [
+            environment["environment_id"],
+            environment["inputs_sha256"],
+            environment["lean_toolchain"],
+        ]
+        state["input_observations"] = environment["input_observations"]
+        if mathlib:
+            state.pop("mathlib", None)
+        else:
+            state["mathlib"] = False
+        state["libraries"] = selected
+        state["files"] = {}
+        for key in ("base", "inputs"):
+            state.pop(key, None)
+        # As the inputs connected were read, whatever the checkout became since.
+        if environment["lake"]:
+            state["base"] = _environment_base(environment)
+            state["inputs"] = environment["inputs"]
+            self._keep_lakefile(project, environment["inputs"])
+            # Checked before a workspace depends on it.
+            self._listing(state)
+        # What the first sync would refuse, before a worker is started for it.
+        return self._sources(state, confirm=False)
+
+    def _create_workspace(
+        self,
+        state: dict[str, Any],
+        max_spend_microusd: int | None,
+        resource_profile: str | None,
+        max_resource_profile: str | None,
+        *,
+        ephemeral: bool = False,
+        automatic_base: str | None,
+    ) -> dict[str, Any]:
+        arguments: dict[str, Any] = {
+            "environment_id": state["environment"][0],
+            "max_spend_microusd": max_spend_microusd,
+        }
+        if resource_profile is not None:
+            arguments["resource_profile"] = resource_profile
+        if max_resource_profile is not None:
+            arguments["max_resource_profile"] = max_resource_profile
+        key = uuid4().hex
+        if ephemeral:
+            # Before the request, so that a lost response still leaves it deletable.
+            self._mark_ephemeral({"create": key})
+        elif automatic_base is not None:
+            # Permission follows only this creation, even if its response is lost.
+            with suppress(OSError):
+                self._write(
+                    self.automatic, json.dumps({"create": key, "base": automatic_base}).encode()
+                )
+        return self._request(state, "create_workspace", arguments, idempotency_key=key)
+
+    def _replace_workspace(
+        self, state: dict[str, Any], cap: int | None, *, automatic: bool
+    ) -> dict[str, Any]:
+        """Close only the observed idle generation. An explicit replacement
+        gets its own limit. The old workspace keeps its existing allowance."""
+        workspace_id = self._workspace(state)
+        old = self._read_connected(workspace_id)
+        if (
+            old.get("workspace_id") != workspace_id
+            or old.get("revision") != state["revision"]
+            or type(old.get("generation")) is not int
+            or "max_spend_microusd" not in old
+        ):
+            raise SessionError("the workspace changed; run `leanwarp reconcile` first")
+        if old.get("max_spend_microusd") is not None:
+            if automatic:
+                raise SessionError(
+                    "the workspace now has a spending limit; run `leanwarp connect --new-base`"
+                )
+            remaining = self._budget(workspace_id)["workspace"]["available_microusd"]
+            if remaining is None:
+                raise SessionError("the workspace limit changed; check `leanwarp budget`")
+            cap = min(int(remaining), cap) if cap is not None else int(remaining)
+        stopped = self.cloud.stop(workspace_id, generation=old["generation"], require_idle=True)
+        if (
+            stopped.get("workspace_id") != workspace_id
+            or stopped.get("generation") != old["generation"]
+            or stopped.get("state") not in ("stopped", "stopping")
+        ):
+            raise SessionError("LeanWarp did not confirm the stop; run `leanwarp status`")
+        return {**old, "max_spend_microusd": cap}
+
+    def _automatic_base(self, workspace: str) -> str | None:
+        """The original base if this folder may build and replace the workspace."""
+        mark = _read_mark(self.automatic)
+        if (
+            isinstance(mark, dict)
+            and mark.get("workspace_id") == workspace
+            and isinstance(mark.get("base"), str)
+            and BASE_NAME.fullmatch(mark["base"]) is not None
+        ):
+            return str(mark["base"])
+        return None
+
+    def _refresh(
+        self, state: dict[str, Any], inputs: ProjectInputs, message: str, hold: _Hold
+    ) -> None:
+        """Try the project's named base, then a separate one for these inputs.
+        Never repoint another checkout's base or reset a workspace limit."""
+        hold.start()
+        workspace = self._workspace(state)
+        original = self._automatic_base(workspace)
+        name = original or state["base"]["name"]
+        libraries = state.get("libraries", [])
+
+        last_phase = None
+
+        def progress(observed: Mapping[str, Any]) -> None:
+            nonlocal last_phase
+            if observed.get("state") == "building":
+                if last_phase is None:
+                    self._warn("Project dependencies changed. A rebuild has started.")
+                phase = observed.get("phase") or "queued"
+                if phase != last_phase:
+                    self._warn(
+                        f"preparing the changed project ({phase}). See `leanwarp environments`."
+                    )
+                    last_phase = phase
+
+        def select(
+            base: str, action: BaseAction, candidate: Mapping[str, Any] | None = None
+        ) -> dict[str, Any]:
+            if hold.left() <= 0:
+                raise ConnectTimeout()
+            with suppress(OSError):
+                os.pwrite(self._command.lock, _BUILDING_MARK, 0)
+            return self._select_environment(
+                progress=progress,
+                timeout=hold.left(),
+                libraries=libraries,
+                base=base,
+                base_action=action,
+                lake=self._command.folder,
+                new_workspace=True,
+                attached=candidate,
+            )
+
+        try:
+            budget = self._budget(workspace)
+        except (KeyError, TypeError, ValueError, LeanWarpError) as error:
+            if isinstance(error, LeanWarpCloudError) and _absent(error):
+                raise _gone(workspace) from error
+            raise SessionError(
+                "Could not verify the spending limits. " + message, code="base.changed"
+            ) from error
+        if budget["workspace"].get("limit_microusd", 0) is not None:
+            raise SessionError(
+                "The spending limit belongs to this workspace and cannot transfer to a new "
+                "one automatically. " + message,
+                code="base.changed",
+            )
+        try:
+            environment = select(name, "reuse")
+        except LeanWarpCloudError as error:
+            if error.code not in ("base.changed", "base.missing"):
+                raise
+            # A different branch or an older selection can still match. The
+            # service confirms all inputs, including recorded reads, by ID.
+            for candidate in reversed(self.cloud.environments()["environments"]):
+                if (
+                    candidate.get("state") != "ready"
+                    or candidate.get("lean_toolchain") != inputs.request["lean_toolchain"]
+                    or (candidate.get("base") or {}).get("project") != inputs.project_name
+                    or candidate.get("environment_id") == state["environment"][0]
+                ):
+                    continue
+                try:
+                    environment = select(name, "reuse", candidate)
+                    break
+                except _NoMatch:
+                    continue
+                except LeanWarpCloudError as mismatch:
+                    if mismatch.code != "base.changed":
+                        raise
+            else:
+                if original is None:
+                    raise SessionError(message, code="base.changed") from None
+                automatic = inputs.automatic_base
+                # A running build can hold the last available credit. Join it
+                # before checking the funds needed to start another.
+                try:
+                    environment = select(automatic, "reuse")
+                except LeanWarpCloudError as missing:
+                    if missing.code not in ("base.missing", "base.changed"):
+                        raise
+                    required = build_hold(self.cloud.resources())
+                    if int(budget["available_microusd"]) < required:
+                        reason = (
+                            "The shared spending limit has too little room"
+                            if budget["limited_by"] == "account"
+                            else "There is too little prepaid credit"
+                        )
+                        raise SessionError(
+                            f"Project dependencies changed. {reason} to start a rebuild. "
+                            "Check `leanwarp budget` before retrying.",
+                            code="base.changed",
+                        ) from None
+                    if missing.code == "base.changed":
+                        raise SessionError(message, code="base.changed") from None
+                    environment = select(automatic, "first")
+        self._await_previous(state, hold, inputs)
+        while True:
+            try:
+                old = self._replace_workspace(state, None, automatic=True)
+                break
+            except LeanWarpCloudError as busy:
+                self._wait_busy(state, hold, busy, inputs)
+        self._unbind(state)
+        self._install(state, environment, True, libraries, self.root)
+        self._create_workspace(
+            state,
+            None,
+            old.get("resource_profile"),
+            old.get("max_resource_profile"),
+            automatic_base=original,
+        )
+        self._warn(
+            f"Prepared a new environment for the changed project. Replaced workspace "
+            f"{workspace} with {self._workspace(state)}."
+        )
+        self._warn(left_out_note(environment))
+        # Only once the new workspace is bound: a failed creation leaves the old one
+        # stopped. Only one this folder created with builds enabled, as its automatic
+        # mark says; one it attached to stays. Its environment is deleted once unused
+        # for 7 days.
+        if original is None:
+            self._warn(f"Kept the previous workspace {workspace}.")
+            return
+        replaced = old["workspace_id"]
+        try:
+            # Only as it was stopped: another checkout may have used it since.
+            self.cloud.delete(replaced, generation=old["generation"], revision=old["revision"])
+        except LeanWarpError as error:
+            if error.code == "workspace_changed":
+                self._warn(f"Kept the replaced workspace {replaced}: another checkout used it.")
+                return
+            self._warn(
+                f"Could not delete the replaced workspace {replaced} ({error.code}); "
+                f"run `leanwarp delete --confirm {replaced}`."
+            )
+        else:
+            self._warn(
+                f"Deleted the previous workspace {replaced}, including its files and results."
             )
 
     def _base_action(
@@ -1111,6 +1446,29 @@ class ProjectSession:
             return None
         budget = self._quiet_budget(workspace_id)
         return None if budget is None else room_note(budget)
+
+    def _spending_note_due(self, settled: threading.Event) -> bool:
+        """Remember the CLI warning once per worker, even across CLI processes."""
+        try:
+            folder = Pin.now(self.root)
+            workspace = self._workspace(self._read())
+            read = self.cloud.workspace(
+                workspace, deadline=time.monotonic() + _QUICK_READ_SECONDS, retry=False
+            )
+            generation = read.get("generation")
+            if type(generation) is not int:
+                return True
+            # Before admission the command's worker may not have started yet.
+            if read.get("state") in {"stopping", "stopped"}:
+                generation += 1
+            worker = [workspace, generation]
+            if settled.is_set() or self._cached("warned_worker") == worker:
+                return False
+            self._cache("warned_worker", worker, folder)
+        except (LeanWarpError, OSError):
+            # A failed read should not suppress a warning.
+            return True
+        return True
 
     def capacity_note(self) -> str | None:
         """A warning when the project's libraries leave the connected workspace's
@@ -1377,15 +1735,41 @@ class ProjectSession:
         }
 
     def workspaces(self) -> dict[str, Any]:
-        """The account's workspaces, marking the one this project is connected to."""
+        """The account's workspaces, marking the one this project is connected to.
+
+        Each names as ``project`` the Lake package its environment's base was built
+        from, where it has one.
+        """
         connected = self._read().get("workspace_id")
         listed = self.cloud.workspaces().get("workspaces")
         if not isinstance(listed, list) or not all(isinstance(item, dict) for item in listed):
             raise SessionError("LeanWarp's workspace list was incomplete; try again")
+        projects = self._environment_projects()
+        workspaces = []
+        for item in listed:
+            project = projects.get(item.get("environment_id"))
+            named = {} if project is None else {"project": project}
+            workspaces.append(
+                {**item, **named, "this_project": item.get("workspace_id") == connected}
+            )
+        return {"workspaces": workspaces}
+
+    def _environment_projects(self) -> dict[str, str]:
+        """The Lake package each environment's base was built from, by environment ID;
+        none with a workspace-only key, which cannot list environments."""
+        try:
+            listed = self.cloud.environments()["environments"]
+        except LeanWarpCloudError as error:
+            if error.status == 403 and error.code == "leanwarp_key_scope_denied":
+                return {}
+            raise
         return {
-            "workspaces": [
-                {**item, "this_project": item.get("workspace_id") == connected} for item in listed
-            ]
+            environment["environment_id"]: base["project"]
+            for environment in listed
+            if isinstance(environment, Mapping)
+            and isinstance(environment.get("environment_id"), str)
+            and isinstance(base := environment.get("base"), Mapping)
+            and isinstance(base.get("project"), str)
         }
 
     def history_page(
@@ -1509,7 +1893,7 @@ class ProjectSession:
         if not isinstance(owner, str) or not owner or owner != state.get("owner_id", owner):
             raise SessionError("this project belongs to another account; restore its credentials")
         try:
-            self.cloud.workspace(state["workspace_id"])
+            workspace = self.cloud.workspace(state["workspace_id"])
         except LeanWarpCloudError as error:
             if not _absent(error):
                 raise
@@ -1525,6 +1909,23 @@ class ProjectSession:
         except ProjectError as error:
             return {**report, "compatible": False, "message": str(error)}
         if changed is not None:
+            if (
+                changed
+                and base is not None
+                and not inputs.plain
+                and inputs.digest != state["environment"][1]
+                and not self._ephemeral_matches(state)
+                and workspace.get("max_spend_microusd") is None
+                and self._automatic_base(state["workspace_id"]) is not None
+            ):
+                if not report["compatible"]:
+                    return report
+                report["message"] = (
+                    "Project dependencies changed. The next `leanwarp sync` or proof command "
+                    "will reuse a matching base or prepare a separate one and replace this "
+                    "workspace."
+                )
+                return report
             return {
                 **report,
                 "compatible": False,
@@ -1533,6 +1934,7 @@ class ProjectSession:
                         changed,
                         found_nothing(state.get("input_observations", {})),
                         connected=True,
+                        ephemeral=self._ephemeral_matches(state),
                     )
                     if changed and _base(state) is not None
                     else "the project's toolchain, lakefile, lockfile or path dependencies "
@@ -1552,21 +1954,25 @@ class ProjectSession:
         with self._locked() as state:
             self._settle(state)
             try:
-                return self._sync(state)[0]
+                return self._sync(state, refresh=True)[0]
             finally:
                 # One sent nothing, or another connection carried it.
                 self.cloud._drop_early()
 
-    def _sync(self, state: dict[str, Any]) -> tuple[dict[str, Any], ProjectInputs]:
+    def _sync(
+        self, state: dict[str, Any], *, wait: int = MAX_EXECUTION_SECONDS, refresh: bool = False
+    ) -> tuple[dict[str, Any], ProjectInputs]:
         """The sync's receipt, and the validated inputs it read."""
-        update, hashes, inputs = self._source_update(state)
+        hold = _Hold(wait, inline=False)
+        update, hashes, inputs = self._source_update(state, refresh=hold if refresh else None)
         if update is None:
             receipt = {"workspace_id": self._workspace(state), "revision": state["revision"]}
             return receipt, inputs
-        return self._request(state, "sync_files", update, hashes=hashes), inputs
+        self._await_previous(state, hold)
+        return self._request(state, "sync_files", update, hashes=hashes, hold=hold), inputs
 
     def _source_update(
-        self, state: dict[str, Any], *, requests: bool = True
+        self, state: dict[str, Any], *, requests: bool = True, refresh: _Hold | None = None
     ) -> tuple[dict[str, Any] | None, dict[str, str | None], ProjectInputs]:
         """The update this project's sources need, or None, the changes it leaves the
         workspace with, by hash, and the validated inputs. ``requests`` where a request
@@ -1574,8 +1980,8 @@ class ProjectSession:
         _check_apply_recovery(self.directory)
         if requests:
             self.cloud._open_early()
-        workspace = self._workspace(state)
-        inputs = self._environment(state)
+        self._workspace(state)
+        inputs = self._environment(state, refresh=refresh)
         # Files the configuration read are supplied by the environment as the
         # build read them, not by workspace sources. Validate their observations
         # above before omitting them. A listed directory fixes its entries, not the contents
@@ -1586,7 +1992,7 @@ class ProjectSession:
             return None, sources.changes, inputs
         self._warn(data_file_note(sources.data_readers.intersection(upload)))
         update: dict[str, Any] = {
-            "workspace_id": workspace,
+            "workspace_id": self._workspace(state),
             "expected_revision": state["revision"],
             "files": {path: sources.texts[path] for path in upload},
             "delete_paths": delete,
@@ -1643,6 +2049,9 @@ class ProjectSession:
         _check_timeout(timeout_seconds)
         asked, timeout_seconds = timeout_seconds, execution_timeout(kind, payload, timeout_seconds)
         files = payload.get("files") if kind == "check_files" else [payload.get("file")]
+        against = payload.get("against") if kind == "verify_target" else None
+        if against is not None:
+            files = [payload.get("file"), against]
         named = _batch or files
         unnamed = [
             file
@@ -1662,6 +2071,7 @@ class ProjectSession:
                 "the payload holds NaN or infinity, which JSON cannot carry"
             ) from error
         with self._locked(_folder) as state:
+            _hold = _hold or _Hold(timeout_seconds or MAX_EXECUTION_SECONDS, inline=False)
             # Nothing pending is replayed for a pinned submission elsewhere.
             if _pinned is not None and _pin(state) != _pinned:
                 raise _Superseded
@@ -1672,7 +2082,9 @@ class ProjectSession:
             # sent again on this configuration stays in the journal to recover.
             with _superseding(_pinned):
                 settled = self._settle(state)
-                update, hashes, _ = self._source_update(state)
+                update, hashes, _ = self._source_update(
+                    state, refresh=_hold if _pinned is None else None
+                )
             if _pinned is not None and (update is not None or _pin(state) != _pinned):
                 raise _Superseded
             if isinstance(named, list | tuple) and all(isinstance(path, str) for path in named):
@@ -1684,6 +2096,12 @@ class ProjectSession:
                 # Its modules are in any of the libraries, never in an executable.
                 lakefile = lakefile.of_libraries()
             groups = _option_groups(lakefile, files, payload)
+            if len(groups) > 1 and against is not None:
+                raise UsageError(
+                    f"the lakefile gives {payload.get('file')} and its challenge {against} "
+                    "different Lean options, under which one statement can mean two things: "
+                    "move the challenge into the library of the file it is for"
+                )
             if len(groups) > 1:
                 raise UsageError(
                     "these files belong to libraries with different Lean options, and an "
@@ -1697,6 +2115,7 @@ class ProjectSession:
             warned: list[str] = []
             for path in files if isinstance(files, list | tuple) else [None]:
                 own = lakefile.of(path)
+                own.check_names()
                 given = payload.get("lean_options", own.applied)
                 # One that is not an object is the service's to refuse.
                 sent = given.keys() if isinstance(given, Mapping) else ()
@@ -1729,18 +2148,8 @@ class ProjectSession:
             # the resent request just started; submitting it too would pay twice.
             if update is None and settled is not None and _same_submission(settled[0], body, asked):
                 return settled[1]
-            # A finished operation never runs again, so only an unfinished one is read.
-            if (
-                state.get("operation_id")
-                and self._cached("finished_operation") != state["operation_id"]
-            ):
-                previous = self._previous_operation(state)
-                if previous is not None and previous.get("state") not in _TERMINAL_STATES:
-                    raise SessionError(
-                        "the previous operation is still running; run `leanwarp wait` or "
-                        "`leanwarp cancel` first",
-                        code="operation_running",
-                    )
+            # A recovered submission above may itself be the one holding the workspace.
+            self._await_previous(state, _hold)
             fails = {"files": warned, "draft": payload.get("strict") is False} if warned else None
             if update is None:
                 return self._request(
@@ -1778,14 +2187,15 @@ class ProjectSession:
         _folder: Pin | None = None,
         _batch: Sequence[str] = (),
         _to_end: bool = False,
+        _exclude_stop: bool = False,
     ) -> dict[str, Any]:
         """Submit, then poll briefly for the result in the same call.
 
         The service holds the submission until its operation ends, up to the wait, so
         a short operation's result is its answer; one still running is then polled for
-        what is left of the wait, which starts at the send. An acknowledged submission
-        is durable, so neither an expired wait nor a failed poll raises: the
-        still-running operation is returned and the caller continues with wait().
+        what is left of the wait, including time waiting for a busy workspace.
+        After acknowledgement, an expired wait or failed poll returns the
+        still-running operation. The caller continues with wait().
         Polling never cancels server work.
 
         A ``check_files`` whose files belong to libraries with different Lean options
@@ -1813,8 +2223,20 @@ class ProjectSession:
             lakefile = project_lean_options(self.root)
             groups = _option_groups(lakefile, payload.get("files"), payload)
             if len(groups) > 1:
-                return self._split_batch(groups, payload, None if _to_end else wait_seconds, asked)
-        hold = _Hold(wait_seconds) if wait_seconds > 0 else None
+                return self._split_batch(
+                    groups,
+                    payload,
+                    None if _to_end else wait_seconds,
+                    {**asked, "_exclude_stop": _exclude_stop},
+                )
+        # Blocking commands keep their execution-sized admission wait. Hold the
+        # submission like an inline call, then leave polling to the blocking caller.
+        # check --all asks for zero here and manages its own progress and deadline.
+        if _to_end:
+            limit = execution_timeout(kind, payload, timeout_seconds)
+            hold = _Hold(limit or MAX_EXECUTION_SECONDS, inline=wait_seconds > 0)
+        else:
+            hold = _Hold(wait_seconds)
         operation = self.submit(
             kind,
             payload,
@@ -1823,7 +2245,11 @@ class ProjectSession:
             _hold=hold,
             **asked,
         )
-        left = 0.0 if hold is None else hold.left()
+        left = 0.0 if _to_end else hold.left()
+        if _exclude_stop and hold.started_at is not None and not _to_end:
+            # Only the CLI default gives the result back the time spent waiting
+            # for a prior stop. An explicit wait remains one budget.
+            left += (operation.get("timing") or {}).get("stop_wait_ms", 0) / 1000
         if left <= 0 or operation.get("state") in _TERMINAL_STATES:
             self._note_finished(operation, folder)
             return operation
@@ -1872,12 +2298,17 @@ class ProjectSession:
         pinned: _Pin | None = None
         waiting = deque(groups)
         while waiting and "stopped" not in shown:
-            left = 0.0 if wait_seconds is None else wait_seconds - (time.monotonic() - started)
+            left = (
+                _HELD_SUBMIT_SECONDS
+                if wait_seconds is None
+                else wait_seconds - (time.monotonic() - started)
+            )
             try:
                 operation = self.submit_and_wait(
                     "check_files",
                     {**payload, "files": waiting[0]},
                     wait_seconds=max(0.0, left),
+                    _to_end=wait_seconds is None,
                     _pinned=pinned,
                     _batch=files,
                     **asked,
@@ -1889,6 +2320,8 @@ class ProjectSession:
                 shown["stopped"] = f"{why}; check the files in `not_sent` again"
                 break
             waiting.popleft()
+            if asked.get("_exclude_stop"):
+                started += (operation.get("timing") or {}).get("stop_wait_ms", 0) / 1000
             if wait_seconds is None and not OperationOutcome(operation).terminal:
                 # One that cannot be read to its end is reported as still running.
                 with suppress(LeanWarpError):
@@ -2050,11 +2483,36 @@ class ProjectSession:
             **({"warning_as_error": warned} if warned else {}),
             **({"analysis": str(analysis)} if analysis is not None else {}),
         }
-        state["pending"] = pending
-        # Nothing is sent yet: a pinned batch that cannot record it stops there.
-        with _superseding(pinned):
-            self._save(state)
-        return self._replay(state, pinned=pinned, first=True, hold=hold)
+        while True:
+            state["pending"] = pending
+            # Nothing is sent yet: a pinned batch that cannot record it stops there.
+            with _superseding(pinned):
+                self._save(state)
+            try:
+                return self._replay(state, pinned=pinned, first=True, hold=hold)
+            except LeanWarpCloudError as busy:
+                # Only after definite refusal and reconciliation of any committed
+                # upload. An interrupted wait leaves no work to send later.
+                if hold is None or state["pending"] is not None:
+                    raise
+                with _superseding(pinned):
+                    self._wait_busy(state, hold, busy)
+                # The same body and key replay even a partially committed run.
+
+    def _wait_busy(
+        self,
+        state: dict[str, Any],
+        hold: _Hold,
+        busy: LeanWarpCloudError,
+        inputs: ProjectInputs | None = None,
+    ) -> None:
+        if (busy.status, busy.code) != (409, "workspace_busy"):
+            raise busy
+        if (left := hold.left()) > 0:
+            with self._waiting(state, hold, inputs):
+                time.sleep(min(1.0, left))
+        if hold.left() <= 0:
+            raise reworded(busy, _BUSY_TIMEOUT) from None
 
     def _replay(
         self,
@@ -2109,6 +2567,17 @@ class ProjectSession:
 
                 with self.cloud.resends_checked(check):
                     result = self._sent(method, pending, hold, check)
+        except LeanWarpTransportError as error:
+            if method in {"run", "submit"} and error.retryable:
+                pending_error = reworded(
+                    error,
+                    "Could not reach LeanWarp. The operation may already have run. "
+                    "Once reconnected, use `leanwarp recover` or `leanwarp wait` "
+                    "before submitting again.",
+                )
+                pending_error.pending_submission = True
+                raise pending_error from error
+            raise
         except LeanWarpCloudError as error:
             # Definite rejection has no accepted effect. Auth/transient/ambiguous
             # errors keep the intent recoverable, including a rotated key later.
@@ -2127,7 +2596,8 @@ class ProjectSession:
                     else:
                         state["pending"] = None
                         self._save(state)
-            self._name_own_operation(state, error)
+            if method != "create_workspace" and _absent(error):
+                raise _gone(state["workspace_id"]) from error
             raise
         if method == "run":
             result = self._ran_operation(pending, result)
@@ -2159,6 +2629,11 @@ class ProjectSession:
             # an interruption between the two leaves a mark resending can confirm.
             if self._ephemeral_mark() == {"create": pending["idempotency_key"]}:
                 self._mark_ephemeral({"workspace_id": result["workspace_id"]})
+            mark = _read_mark(self.automatic)
+            if isinstance(mark, dict) and mark.get("create") == pending["idempotency_key"]:
+                bound = {"workspace_id": result["workspace_id"], "base": mark.get("base")}
+                with suppress(OSError):
+                    self._write(self.automatic, json.dumps(bound).encode())
             state["workspace_id"] = result["workspace_id"]
             state["revision"] = result["revision"]
         elif method == "sync_files":
@@ -2182,6 +2657,11 @@ class ProjectSession:
                 "lean_options_ignored": pending.get("lean_options_ignored"),
                 "warning_as_error": pending.get("warning_as_error"),
             }
+            # A later poll only knows the server's timings. Keep our wait with
+            # the latest submission, bound to the same operation ID.
+            timing = result.get("timing")
+            if isinstance(timing, dict) and "stop_wait_ms" in timing:
+                record["stop_wait_ms"] = timing["stop_wait_ms"]
         # Accepted: a pinned batch that cannot record it stops there, its request kept
         # in the journal as it was sent, to be recovered with the same key.
         with _superseding(pinned):
@@ -2221,42 +2701,53 @@ class ProjectSession:
         which ``check`` comes before."""
         send: Callable[..., dict[str, Any]] = getattr(self.cloud, method)
         arguments = {**pending["arguments"], "idempotency_key": pending["idempotency_key"]}
-        if method not in {"submit", "run"} or hold is None:
+        if hold is None:
             return send(**arguments)
-        hold.sent_at = time.monotonic()
+        # Limit the server hold, leaving the normal transport timeout for the
+        # response and any same-key resend after a dropped response.
+        hold.start()
+        if not hold.inline or hold.left() <= 0:
+            return send(**arguments)
+        # Blocking commands can have a much longer execution budget. Only an
+        # inline wait can extend the retry window for a stopping worker.
+        arguments["_stop_deadline"] = time.monotonic() + min(hold.left(), MAX_INLINE_WAIT_SECONDS)
 
         def held() -> dict[str, Any]:
             # Sent once: a failure is resent without the hold (`_held_submission`).
             receipt = self.cloud.run(
-                **arguments, wait_seconds=min(hold.seconds, _HELD_SUBMIT_SECONDS), _retry=False
+                **arguments,
+                wait_seconds=min(max(0, hold.left()), _HELD_SUBMIT_SECONDS),
+                _retry=False,
             )
             return receipt if method == "run" else self._ran_operation(pending, receipt)
 
         return self.cloud._held_submission(held, lambda: send(**arguments), check)
 
-    def _name_own_operation(self, state: Mapping[str, Any], error: LeanWarpCloudError) -> None:
-        """Have a ``workspace_busy`` refusal name the running operation when it is this
-        project's own latest, such as one a resend just started; another client's, or one
-        that cannot be read, leaves the refusal as it came."""
+    def _await_previous(
+        self, state: dict[str, Any], hold: _Hold, inputs: ProjectInputs | None = None
+    ) -> None:
         own = state.get("operation_id")
-        if (error.status, error.code) != (409, "workspace_busy") or not own:
+        if not own or self._cached("finished_operation") == own:
             return
-        if self._cached("finished_operation") == own:
+        started = time.monotonic()
+        previous = self._previous_operation(state)
+        if previous is None or previous.get("state") in _TERMINAL_STATES:
             return
-        with suppress(LeanWarpError):
-            # One brief try: the project's lock is held, and the refusal stands without it.
-            deadline = time.monotonic() + _QUICK_READ_SECONDS
-            read = self.cloud._read_operation(own, deadline, 0, retry=False)
-            running = self._checked_operation(state, read)
-            if running.get("state") in _TERMINAL_STATES:
-                return
-            error.message = (
-                f"this project's own earlier request is still running: operation {own} "
-                f"({running.get('kind')}). Wait for it with `leanwarp wait` (to stop it, run "
-                "`leanwarp cancel` first), then run this command again"
-            )
-            error.args = (error.message,)
-            error.details["operation_id"] = own
+        if hold.started_at is None:
+            hold.started_at = started
+        if (left := hold.left()) > 0:
+            with self._waiting(state, hold, inputs):
+                try:
+                    self._checked_operation(state, self.cloud.wait(own, timeout=left))
+                except OperationTimeout:
+                    raise SessionError(
+                        _BUSY_TIMEOUT, code="operation_running", retryable=True
+                    ) from None
+                except LeanWarpCloudError as error:
+                    if (error.status, error.code) != (404, "not_found"):
+                        raise  # Only finished operations expire.
+        if hold.left() <= 0:
+            raise SessionError(_BUSY_TIMEOUT, code="operation_running", retryable=True)
 
     @staticmethod
     def _ran_operation(pending: Mapping[str, Any], result: Mapping[str, Any]) -> dict[str, Any]:
@@ -2402,14 +2893,18 @@ class ProjectSession:
                 return self._status(state)
             return self._replay(state, deliberate=True)
 
-    def _status(self, state: dict[str, Any], operation_id: str | None = None) -> dict[str, Any]:
-        workspace = self._workspace(state)
+    def _read_connected(self, workspace_id: str) -> dict[str, Any]:
+        """The connected workspace as LeanWarp has it; ``workspace_gone`` once deleted."""
         try:
-            read = self.cloud.workspace(workspace)
+            return self.cloud.workspace(workspace_id)
         except LeanWarpCloudError as error:
             if _absent(error):
-                raise _gone(workspace) from error
+                raise _gone(workspace_id) from error
             raise
+
+    def _status(self, state: dict[str, Any], operation_id: str | None = None) -> dict[str, Any]:
+        workspace = self._workspace(state)
+        read = self._read_connected(workspace)
         self._keep_change_limits(read, self._command.folder)
         result = {
             "workspace": read,
@@ -2424,6 +2919,9 @@ class ProjectSession:
         # service from before usage was published.
         with suppress(LeanWarpCloudError, LeanWarpTransportError):
             result["history_usage"] = self.cloud.workspace_usage(workspace)
+        if (pending := state.get("pending")) is not None:
+            result["pending_request"] = pending["arguments"].get("kind", pending["method"])
+            result["hint"] = "Run `leanwarp recover` to resolve the pending request."
         if operation_id is not None:
             try:
                 result["operation"] = self._checked_named(
@@ -2433,7 +2931,7 @@ class ProjectSession:
                 if error.status != 404 or error.code != "not_found":
                     raise
                 result["operation_expired"] = True
-        elif state.get("operation_id"):
+        elif pending is None and state.get("operation_id"):
             operation = self._previous_operation(state)
             if operation is None:
                 result["operation_expired"] = True
@@ -2442,7 +2940,8 @@ class ProjectSession:
         return result
 
     def status(self, *, operation_id: str | None = None) -> dict[str, Any]:
-        """The workspace and an operation: the latest, or the one named. A folder
+        """The workspace and the latest operation, or the one named. A request
+        awaiting recovery replaces the latest operation. A folder
         never connected is told so, and left as it was; one whose workspace LeanWarp no
         longer has raises `SessionError` ``workspace_gone``, naming `disconnect`. An
         operation a spending limit or the credit stopped has its `money_stop`, priced as
@@ -2714,15 +3213,19 @@ class ProjectSession:
             # Only a hint for a later refusal: a disconnect never fails for it.
             with suppress(OSError):
                 self._write(self.last_base, base["name"].encode("utf-8"))
+        self._unbind(state)
+        self._save(state)
+        # Removed only from the folder the command holds: never another put in its place.
+        for path in (self.listing, self.ephemeral, self.automatic):
+            self._in_folder()
+            path.unlink(missing_ok=True)
+
+    @staticmethod
+    def _unbind(state: dict[str, Any]) -> None:
         for key in ("workspace_id", "revision", "operation_id", "operation_revision", "base"):
             state.pop(key, None)
         state["files"] = {}
         state["pending"] = None
-        self._save(state)
-        # Removed only from the folder the command holds: never another put in its place.
-        for path in (self.listing, self.ephemeral):
-            self._in_folder()
-            path.unlink(missing_ok=True)
 
     def apply(self) -> dict[str, Any]:
         """Write the latest suggest or file-rewrite result into its file, then upload it.
@@ -2758,8 +3261,10 @@ class ProjectSession:
             kind = operation.get("kind")
             if kind not in EDITING_KINDS:
                 raise SessionError(
-                    "only a suggest, sorry2lemma, have2lemma, simplify_proofs or "
-                    "repair_proofs result can be applied"
+                    f"The latest operation is {kind} ({operation['operation_id']}). "
+                    "Apply uses only the latest result. Rerun the editing tool "
+                    "(suggest, sorry2lemma, have2lemma, simplify_proofs or repair_proofs), "
+                    "then run `leanwarp apply`."
                 )
             if operation.get("state") != "completed":
                 raise SessionError("the latest operation has not completed; run `leanwarp wait`")
@@ -3031,6 +3536,7 @@ class ProjectSession:
         cache: bool = True,
         every_file: bool = False,
         progress: Callable[[Mapping[str, Any]], None] | None = None,
+        recheck_libraries: bool = False,
     ) -> dict[str, Any]:
         """Check this project's Lean files, as one result.
 
@@ -3058,10 +3564,10 @@ class ProjectSession:
         report there, the batch as still running, and ``stopped`` says how to cancel it:
         it is raised as `CheckAllInterrupted`, a ``KeyboardInterrupt`` with ``report``.
         ``status`` is ``ok``, ``failed`` (a file was refused),
-        ``incomplete`` or ``unchecked_packages`` (every file checked, some
-        without confirmed independent package coverage). Independently checked
-        package imports count toward a normal pass. The worker can reuse checked
-        imports across edits. ``success`` and ``decided`` follow the batch status.
+        ``incomplete`` or ``unchecked_packages`` (every file checked, some over
+        packages that could not be re-checked). A pass over libraries the environment
+        built trusted them, and ``trusted_libraries`` names them in one line
+        (`outcome.trusted_libraries`). ``success`` and ``decided`` follow the batch status.
         Both are null if an operation outlived its
         wait (see `block_seconds`), or could no longer be read; its files and the
         rest are then ``not_checked``, ``running`` names it, its entry in
@@ -3106,8 +3612,16 @@ class ProjectSession:
         whose only passes an SDK before 0.2.20 recorded, without an identity, and ``note``
         then says so. Over a base whose build failed some modules, a pass is reused only in
         the exact project tree it passed in, and ``note`` says how many failed.
+
+        ``recheck_libraries`` (strict only) re-checks what each file uses of the
+        libraries the environment's build compiled instead of trusting them (see
+        `LeanWarpCloud.check`); a recorded pass that trusted them is not reused then.
         """
         _refuse_subfolder(self.root)
+        if recheck_libraries and not strict:
+            raise UsageError("recheck_libraries re-checks for a strict check's verdict")
+        # Running it again keeps asking for the re-check: without it, a pass trusts them.
+        rerun = "`leanwarp check --all" + (" --recheck-libraries`" if recheck_libraries else "`")
         # Before the sync below: a refused batch must not have published edits first.
         _check_timeout(timeout_seconds)
         _check_file_timeout(file_timeout, timeout_seconds)
@@ -3126,7 +3640,9 @@ class ProjectSession:
             closing.enter_context(self._one_scan(strict=strict))
             with self._locked() as state:
                 self._settle(state)
-                inputs = self._sync(state)[1]
+                sync, inputs = self._sync(
+                    state, wait=timeout_seconds or MAX_EXECUTION_SECONDS, refresh=True
+                )
                 lakefile = inputs.lean_options
                 workspace, revision = self._workspace(state), state["revision"]
                 pinned = _pin(state)
@@ -3180,21 +3696,30 @@ class ProjectSession:
                             }
                         )
                     else:
+                        lakefile.of(path).check_names()
                         files.append(path)
                 cannot_check = [row["file"] for row in skipped]
                 # A build that compiles no file of the project checks none, as `lake build`.
                 if not (files or cannot_check or outside):
                     raise UsageError("this project has no .lean files to check")
+                named_lakefile = inputs.request.get("lakefile")
+                disabled = (
+                    cache_note(inputs.blobs[named_lakefile["sha256"]])
+                    if strict and named_lakefile
+                    else None
+                )
                 keys = (
                     {}
-                    if identity is None
+                    if identity is None or disabled
                     else self._file_keys(
                         state, inputs, identity, files, snapshot, project, built, record
                     )
                 )
                 self._command.capture = None
                 cached, outdated, older_sdk = (
-                    record.answers(keys, identity) if cache else ({}, 0, 0)
+                    record.answers(keys, identity, recheck=recheck_libraries)
+                    if cache
+                    else ({}, 0, 0)
                 )
                 # The files whose warnings fail them: a pass reused is judged again too.
                 warned = {
@@ -3213,7 +3738,7 @@ class ProjectSession:
                 order, the options each was checked without, and how to give files that
                 timed out longer. A batch is sent only while the lakefile read above is
                 the project's, so its options are those of every row, reused or not."""
-                if timing := _batches_timing(report["operations"]):
+                if timing := _batches_timing([sync, *report["operations"]]):
                     report["timing"] = timing
                 report["results"] = [
                     _with_ignored(
@@ -3222,6 +3747,8 @@ class ProjectSession:
                     )
                     for entry in sorted(report["results"], key=lambda entry: entry["file"])
                 ]
+                if trusted := trusted_libraries(report):
+                    report["trusted_libraries"] = trusted
                 if _UNREAD in lakefile.ignored:
                     report["lean_options_note"] = unread_options_note(self.root)
                 if not report["timed_out"]:
@@ -3233,7 +3760,9 @@ class ProjectSession:
                         "the most a file can have, so no longer time is possible"
                     )
                     return
-                draft = "" if strict else " --draft"
+                draft = (" --recheck-libraries" if recheck_libraries else "") + (
+                    "" if strict else " --draft"
+                )
                 report["hint"] = (
                     f"{report['timed_out']} file(s) used all {spent} seconds of Lean's work "
                     f"they had: check one with `leanwarp check-files FILE{draft} --file-timeout "
@@ -3265,6 +3794,7 @@ class ProjectSession:
             partial = _partial_base_note(project) if keys else None
             reused = sum(row["status"] == "ok" for row in cached.values())
             notes = [
+                *([disabled] if disabled else []),
                 *([_outdated_note(outdated)] if outdated else []),
                 *([_older_sdk_note(older_sdk)] if older_sdk else []),
                 *([partial] if partial else []),
@@ -3327,7 +3857,7 @@ class ProjectSession:
                                 else ""
                             )
                             + ". It may still finish: `leanwarp wait` collects it; then "
-                            "run `leanwarp check --all` again"
+                            f"run {rerun} again"
                         )
                         return {**latest, "waited_seconds": seconds}
                     except OperationTimeout as error:
@@ -3352,7 +3882,7 @@ class ProjectSession:
                     + f" after {seconds:,} s of waiting"
                     + f"{progress_words(execution_progress(latest))}. "
                     "It may still finish: `leanwarp wait` collects it; then run "
-                    "`leanwarp check --all` again"
+                    f"{rerun} again"
                 )
                 return {**latest, "waited_seconds": seconds}
 
@@ -3371,9 +3901,11 @@ class ProjectSession:
                         {
                             "files": files,
                             "strict": strict,
+                            **recheck_field(recheck_libraries),
                             **({} if file_timeout is None else {"timeout": file_timeout}),
                         },
                         wait_seconds=0,
+                        _to_end=True,
                         timeout_seconds=timeout_seconds,
                         _pinned=pinned,
                         _folder=folder,
@@ -3394,6 +3926,9 @@ class ProjectSession:
                     return {**operation, "state": "unknown", "waited_seconds": seconds}
                 if finished is None:
                     raise SessionError(_OPERATION_EXPIRED)
+                timing = operation.get("timing")
+                if isinstance(timing, dict):
+                    _note_stop_wait(finished, timing.get("stop_wait_ms"))
                 return finished
 
             def superseded(error: Exception, waiting: list[int]) -> str | None:
@@ -3704,10 +4239,10 @@ class ProjectSession:
                     f"row in `results`. Left: {left}"
                     + (f", {second} of them to check again alone" if second else "")
                     + (
-                        "; run `leanwarp check --all` again once the limit or the credit that "
+                        f"; run {rerun} again once the limit or the credit that "
                         "stopped it allows (`money_stop` says which, and who changes it)"
                         if unpaid
-                        else "; run `leanwarp check --all` again to check them"
+                        else f"; run {rerun} again to check them"
                     )
                     + (
                         f". `cannot_check` lists {len(cannot_check)} more that no run checks"
@@ -3847,7 +4382,6 @@ class ProjectSession:
             "environment_inputs": inputs.digest,
         }
         lakefile = inputs.lean_options
-        named = inputs.request.get("lakefile")
         captured: dict[str, bytes] = self._command.capture
         # Each file as this command's read of the folder found it, which says where a
         # header fact saved for a digest stands for reading the file.
@@ -3863,7 +4397,6 @@ class ProjectSession:
             tree,
             lambda path: captured[path] if path in captured else read_file(self.root, path),
             lean_options=lambda path: lakefile.of(path).applied,
-            configuration=b"" if named is None else inputs.blobs[named["sha256"]],
             reads=None if inputs.plain and _base(state) is None else reads,
             base=base,
             built=built,
@@ -4262,6 +4795,45 @@ def _directories(value: object) -> bool:
     )
 
 
+def left_out_note(environment: object) -> str | None:
+    """How many of the project's modules an environment's base left out, and why; None
+    when it holds them all or does not say. The reader count spans the entire build."""
+    project = environment.get("project") if isinstance(environment, Mapping) else None
+    if not isinstance(project, Mapping):
+        return None
+    # An older runtime does not count `excluded`.
+    modules, built, excluded, readers = (
+        project.get(key, 0) for key in ("modules", "built", "excluded", "readers")
+    )
+    names = project.get("failed")
+    if not all(type(count) is int for count in (modules, built, excluded, readers)):
+        return None
+    if not isinstance(names, list) or modules <= built:
+        return None
+    # LeanWarp names at most the first 20 that failed.
+    failed = modules - built - excluded
+    reasons = []
+    if excluded:
+        reasons.append(
+            f"{excluded} compiled with dependencies the base could not track. "
+            "Each workspace rebuilds them as needed."
+        )
+        if readers:
+            reasons.append(
+                f"Across the whole build, {readers} read other project files. "
+                "This count includes readers the base kept."
+            )
+    if failed > 0:
+        shown = [str(name) for name in names[:10]]
+        more = f" and {failed - len(shown)} more" if failed > len(shown) else ""
+        listed = f" ({', '.join(shown)}{more})" if shown else ""
+        reasons.append(
+            f"{failed} failed to build{listed}: run `leanwarp check-files` on them to see "
+            "the errors"
+        )
+    return f"the base holds {built} of the project's {modules} modules. {' '.join(reasons)}"
+
+
 def _environment_report(environment: Mapping[str, Any]) -> dict[str, Any]:
     report = {
         key: environment.get(key)
@@ -4449,8 +5021,7 @@ def _money_stopped(report: dict[str, Any], operation: Mapping[str, Any]) -> bool
 
 # How long a money stop's report waits for the budget it adds (`ProjectSession.priced`),
 # a connect or a CLI note for each of its notes (`ProjectSession._quiet_budget` and
-# `ProjectSession.capacity_note`), and a refusal for the operation it names
-# (`ProjectSession._name_own_operation`).
+# `ProjectSession.capacity_note`).
 _QUICK_READ_SECONDS = 2.0
 
 
@@ -4593,12 +5164,19 @@ def block_seconds(timeout_seconds: int | None) -> float:
     return (timeout_seconds or MAX_EXECUTION_SECONDS) + _BLOCK_GRACE_SECONDS
 
 
-def _batches_timing(operations: Sequence[Mapping[str, Any]]) -> dict[str, int]:
-    """The main parts of the batches' ``timing``, added up: the batches run in turn, so
-    ``total_ms`` is their whole time. ``local_imports_ms`` is the worker's own measure of
-    building the project's imports, usually within ``run_ms``."""
-    parts = ("total_ms", "queued_ms", "worker_ms", "upload_ms", "run_ms", "local_imports_ms")
-    timings = [operation.get("timing") or {} for operation in operations]
+def _batches_timing(receipts: Sequence[Mapping[str, Any]]) -> dict[str, int]:
+    """Sum the batches' service times. A stop can delay the initial file sync
+    or a batch submission. Those waits are separate from ``total_ms``."""
+    parts = (
+        "total_ms",
+        "stop_wait_ms",
+        "queued_ms",
+        "worker_ms",
+        "upload_ms",
+        "run_ms",
+        "local_imports_ms",
+    )
+    timings = [receipt.get("timing") or {} for receipt in receipts]
     return {
         part: sum(timing.get(part, 0) for timing in timings)
         for part in parts
@@ -4753,22 +5331,30 @@ def _pin(state: Mapping[str, Any]) -> _Pin | None:
     return (state.get("workspace_id"), (_base(state) or {}).get("sha256"), state["revision"])
 
 
+_BUSY_TIMEOUT = (
+    "timed out waiting for the workspace. Your operation was not submitted. "
+    "Let the running operation finish, then run this command again"
+)
+
+
 @dataclass
 class _Hold:
-    """A submission's wait (``seconds``, more than 0), counted from its send, held or
-    not once this client asks for no holds (``sent_at``, ``time.monotonic()``, which
-    `ProjectSession._sent` notes): waiting for the project's lock or reading sources
-    before it takes none of the wait."""
+    """One budget for a busy workspace and, if inline, waiting for our result."""
 
     seconds: float
-    sent_at: float | None = None
+    inline: bool = True
+    started_at: float | None = None
+
+    def start(self) -> None:
+        if self.started_at is None:
+            self.started_at = time.monotonic()
 
     def left(self) -> float:
         """What is left of the wait: all of it when this call sent no submission, as
         when it answered with a lost one's resend."""
-        if self.sent_at is None:
+        if self.started_at is None:
             return self.seconds
-        return self.seconds - (time.monotonic() - self.sent_at)
+        return self.seconds - (time.monotonic() - self.started_at)
 
 
 class _Superseded(Exception):

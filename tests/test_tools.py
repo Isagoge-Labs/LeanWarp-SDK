@@ -193,7 +193,7 @@ def test_cli_installed_project_workflow_and_skill(tmp_path):
         assert json.loads(command("stop"))["state"] == "stopped"
 
 
-def test_mcp_stdio_uses_same_project_session_without_key_arguments(tmp_path):
+def test_mcp_stdio_uses_same_project_session_without_key_arguments(tmp_path, mcp_errlog):
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
 
@@ -211,7 +211,7 @@ def test_mcp_stdio_uses_same_project_session_without_key_arguments(tmp_path):
                 },
             )
             async with (
-                stdio_client(parameters) as (read, write),
+                stdio_client(parameters, errlog=mcp_errlog) as (read, write),
                 ClientSession(read, write) as client,
             ):
                 initialized = await client.initialize()
@@ -241,6 +241,8 @@ def test_mcp_stdio_uses_same_project_session_without_key_arguments(tmp_path):
                 } <= {t.name for t in catalog.tools}
                 hints = {t.name: t.annotations for t in catalog.tools}
                 assert hints["delete"].destructiveHint is True
+                # A check is not confirmed on each call: notices announce a replacement.
+                assert hints["check"].destructiveHint is False
                 assert hints["history"].readOnlyHint is True
                 assert "api_key" not in json.dumps([t.inputSchema for t in catalog.tools])
                 connect_schema = next(t.inputSchema for t in catalog.tools if t.name == "connect")
@@ -774,6 +776,16 @@ PROOFS = [
             {"files": ["Main.lean"], "strict": False},
         ),
         (
+            ["check-files", "Main.lean", "--recheck-libraries"],
+            "check_files",
+            {"files": ["Main.lean"], "strict": True, "recheck_libraries": True},
+        ),
+        (
+            ["check", "Main.lean", "--recheck-libraries"],
+            "check",
+            {"file": "Main.lean", "strict": True, "recheck_libraries": True},
+        ),
+        (
             ["verify-batch", "PROOFS", "--proof-timeout", "20"],
             "verify_batch",
             {"codes": PROOFS, "strict": True, "timeout": 20},
@@ -889,6 +901,64 @@ def test_cli_verify_batch_refuses_malformed_jsonl_before_submitting(
     )
 
 
+def test_cli_verifies_a_file_against_a_challenge(tmp_path, monkeypatch, capsys):
+    service = Service()
+    cli = _batch_cli(tmp_path, monkeypatch, service)
+    (tmp_path / "Challenge.lean").write_text("theorem t : True := sorry\n")
+    refused = {**_REFUSED, "line": 7, "failure": {"kind": "axioms", "message": "u uses choice"}}
+    service.result_for = lambda body: {
+        "status": "rejected",
+        "counts": {"targets": 3, "verified": 1, "rejected": 1, "not_checked": 1},
+        "targets": [_PROVED, refused, _UNREAD],
+        "proved_in_challenge": ["helper"],
+    }
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    capsys.readouterr()
+    verify = ["--project", str(tmp_path), "verify", "Main.lean"]
+    against = [*verify, "--against", "Challenge.lean"]
+    named = ["--theorem", "t", "--theorem", "u", "--stop-at-first-rejection"]
+    assert cli.main([*against, *named]) == 1
+    # What stopping left unchecked is counted, not listed.
+    assert capsys.readouterr().out.splitlines() == [
+        "Verify target — failed",
+        "1 of 3 theorems verified, 1 rejected, 1 not checked",
+        "u, line 7 of the challenge  rejected",
+        "u uses choice",
+        "Proved in the challenge: helper",
+    ]
+    body = json.loads(next(r.content for r in reversed(service.requests) if r.method == "POST"))
+    late = {**_UNREAD, "failure": {"kind": "time_limit", "message": "Out of time."}}
+    service.result_for = lambda body: {
+        "status": "incomplete",
+        "counts": {"targets": 3, "verified": 1, "rejected": 0, "not_checked": 2},
+        "targets": [_PROVED, late, late],
+    }
+    assert cli.main(against) == 4
+    assert capsys.readouterr().out.splitlines() == [
+        "Verify target — no verdict",
+        "1 of 3 theorems verified, 2 not checked",
+        "Out of time.",
+    ]
+    assert body["payload"] == {
+        "file": "Main.lean",
+        "against": "Challenge.lean",
+        "theorems": ["t", "u"],
+        "stop_at_first_rejection": True,
+        "execution_mode": "reusable",
+    }
+    assert "Challenge.lean" in service.sources
+    sent = len(service.requests)
+    for arguments, reason in (
+        ([*verify, "--declaration", "t"], "--declaration with --target, or --against"),
+        ([*verify, "--declaration", "t", "--target", "True", *named], "apply with --against"),
+        ([*against, "--target", "True"], "--against states every theorem itself"),
+    ):
+        with pytest.raises(SystemExit):
+            cli.main(arguments)
+        assert reason in capsys.readouterr().out
+    assert len(service.requests) == sent
+
+
 def test_mcp_exposes_apply_and_source_tool_schemas(tmp_path):
     from leanwarp_cloud.mcp_server import create_server
 
@@ -969,6 +1039,10 @@ def test_edits_apply_only_to_the_exact_source_and_promised_result():
 
 V2 = {"policy": "fixed_target_kernel_check_v2", "candidate_declaration": "t"}
 V3 = {**V2, "policy": "fixed_target_kernel_check_v3"}
+V4 = {**V2, "policy": "fixed_target_kernel_check_v4"}
+_PROVED = {"declaration": "t", "status": "verified", "receipt": V4}
+_REFUSED = {"declaration": "u", "status": "rejected", "failure": {"kind": "axioms"}}
+_UNREAD = {"declaration": "v", "status": "not_checked", "failure": {"kind": "stopped"}}
 # A tactic search that closed nothing, having tried each of its two candidates.
 _SEARCH = {
     "status": "not_closed",
@@ -1013,6 +1087,38 @@ _ERROR = {"severity": "error", "message": "unsolved goals"}
         ("verify_target", {"status": "ok", "receipt": {**V3, "policy": []}}, False, False),
         ("verify_target", {"status": "ok"}, False, False),
         ("verify_target", {"status": "ok", "receipt": {"policy": V2["policy"]}}, False, False),
+        ("verify_target", {"status": "ok", "receipt": V4}, False, False),
+        # Many theorems: each verified on its own receipt, or one refused.
+        ("verify_target", {"status": "ok", "targets": [_PROVED]}, True, True),
+        ("verify_target", {"status": "ok", "targets": []}, False, False),
+        ("verify_target", {"status": "ok", "receipt": V3, "targets": [_REFUSED]}, False, False),
+        ("verify_target", {"status": "ok", "targets": [_PROVED, _UNREAD]}, False, False),
+        (
+            "verify_target",
+            {"status": "ok", "targets": [{**_PROVED, "receipt": V3}]},
+            False,
+            False,
+        ),
+        (
+            "verify_target",
+            {"status": "ok", "targets": [{**_PROVED, "declaration": "u"}]},
+            False,
+            False,
+        ),
+        (
+            "verify_target",
+            {"status": "rejected", "targets": [_PROVED, _REFUSED, _UNREAD]},
+            False,
+            True,
+        ),
+        (
+            "verify_target",
+            {"status": "rejected", "failure": {"kind": "policy"}, "targets": []},
+            False,
+            True,
+        ),
+        ("verify_target", {"status": "rejected", "targets": [_UNREAD]}, False, False),
+        ("verify_target", {"status": "incomplete", "targets": [_PROVED, _UNREAD]}, False, False),
         # Missing, unknown or malformed results decide nothing.
         ("check", {}, False, False),
         ("check", {"status": "open_goals"}, False, False),
@@ -1144,6 +1250,7 @@ def test_tactic_verdict_when_the_budget_skips_candidates(
         ("check", {"status": "error", "error": {"code": "timeout"}}),
         ("check", {"status": "rejected", "diagnostics": []}),
         ("verify_target", {"status": "rejected", "failure": {}, "diagnostics": []}),
+        ("verify_target", {"status": "ok", "targets": ["t"]}),
         # Batches: integer counters that partition the results.
         ("check_files", {**_batch("ok", ["ok"]), "failed": False}),
         ("check_files", {**_batch("ok", ["ok"]), "passed": True}),

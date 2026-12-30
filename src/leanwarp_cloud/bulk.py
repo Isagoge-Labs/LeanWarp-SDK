@@ -61,7 +61,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from .client import MAX_BATCH_BYTES, MAX_BATCH_PROOFS, batch_payload, payload_bytes
+from .client import (
+    MAX_BATCH_BYTES,
+    MAX_BATCH_PROOFS,
+    batch_payload,
+    payload_bytes,
+    recheck_field,
+)
 from .errors import LeanWarpCloudError, LeanWarpError, LeanWarpTransportError, UsageError
 from .outcome import BATCH_COUNTERS, financially_stopped
 
@@ -160,16 +166,18 @@ def _items(raw: Iterable[Mapping[str, Any]], *, require_target: bool, room: int)
 _JOIN = len(", ")
 
 
-def _empty_bytes(strict: bool, timeout: int | None) -> int:
+def _empty_bytes(strict: bool, timeout: int | None, recheck_libraries: bool) -> int:
     """Bytes of a verify_batch payload around its entries."""
-    return payload_bytes(batch_payload([], strict=strict, timeout=timeout))
+    return payload_bytes(
+        batch_payload([], strict=strict, timeout=timeout, recheck_libraries=recheck_libraries)
+    )
 
 
-def _chunks(items: list[_Item], *, strict: bool, timeout: int | None) -> Iterator[list[_Item]]:
+def _chunks(items: list[_Item], *, empty: int) -> Iterator[list[_Item]]:
     """Consecutive chunks whose verify_batch payload fits MAX_BATCH_BYTES: its size is
-    the empty payload's, each entry's, and the join between entries."""
+    the ``empty`` payload's, each entry's, and the join between entries."""
     chunk: list[_Item] = []
-    size = empty = _empty_bytes(strict, timeout)
+    size = empty
     for item in items:
         if chunk and (len(chunk) == MAX_BATCH_PROOFS or size + _JOIN + item.size > MAX_BATCH_BYTES):
             yield chunk
@@ -263,6 +271,19 @@ def _key(*parts: object) -> str:
 _SETTINGS = ("strict", "timeout", "timeout_seconds")
 #: The fields of a chunk's request besides its proofs, as journaled, hashed and sent.
 _REQUEST = (*_SETTINGS, "revision")
+#: A setting journaled, hashed and sent only when on, so a run without it keeps the
+#: keys and input_sha256 it had before the option existed, and resumes as it was.
+_RECHECK = "recheck_libraries"
+
+
+def _recheck(request: Mapping[str, Any]) -> list[Any]:
+    """``recheck_libraries`` as a journaled request holds it: only when on."""
+    return [request[_RECHECK]] if _RECHECK in request else []
+
+
+def _settings(request: Mapping[str, Any]) -> list[Any]:
+    """A request's settings, as input_sha256 hashes them."""
+    return [request.get(name) for name in _SETTINGS] + _recheck(request)
 
 
 def _input_sha256(item: _Item, settings: list[Any]) -> str:
@@ -318,6 +339,7 @@ def verify_many(
     require_target: bool = True,
     timeout: int | None = None,
     timeout_seconds: int | None = None,
+    recheck_libraries: bool = False,
     keep_workspaces: bool = False,
     rerun_lost: bool = False,
 ) -> dict[str, Any]:
@@ -333,27 +355,33 @@ def verify_many(
     exactly as it was sent, never charged again. A chunk that cannot be (its result
     was removed, its workspace is not in this run, its items changed, or it is too
     old to replay safely) runs again, and is charged again, only with
-    ``rerun_lost``. A resumed run must give each written item the same proof and
-    target, and the same ``strict``, ``timeout`` and ``timeout_seconds``; otherwise
-    it is refused, and changed items go to a new ``output``. An output is verified in
-    one environment: once its first proof chunk is journaled or a verdict written,
-    a resumed run with another ``environment_id``, or ``workspace_ids`` in another,
-    is refused, and so are ``workspace_ids`` in different environments or in none.
-    One run at a time uses an output; another run of it meanwhile, by any path to
-    it, is refused at once.
+    ``rerun_lost``. ``recheck_libraries`` (strict only) re-checks what each entry
+    without a target uses of the libraries the environment built, instead of trusting
+    them, as for `LeanWarpCloud.check`; an entry with a target re-checks what it uses
+    already. A resumed run must give each written item the same proof and target,
+    and the same ``strict``, ``timeout``, ``timeout_seconds`` and
+    ``recheck_libraries``; otherwise it is refused, and changed items go to a new
+    ``output``. An output is verified in one environment: once its first proof chunk
+    is journaled or a verdict written, a resumed run with another ``environment_id``,
+    or ``workspace_ids`` in another, is refused, and so are ``workspace_ids`` in
+    different environments or in none. One run at a time uses an output; another run
+    of it meanwhile, by any path to it, is refused at once.
 
     Each line has ``id``, ``status``, ``passed``, ``decided``, ``environment_id``,
     ``target_sha256`` (the statement it was checked against), ``input_sha256`` (its
     proof, target and settings), ``operation_id`` and the batch entry under
-    ``result``. ``passed`` is true only for ``ok``: an ``unchecked_packages`` entry
-    is decided but did not pass. ``decided`` is false for ``timeout``,
-    ``infrastructure_failure`` and
+    ``result``. ``passed`` is true only for ``ok``; an entry without a target names in
+    ``trusted_packages`` the libraries the environment built that it trusted. An
+    ``unchecked_packages`` entry is decided but did not pass.
+    ``decided`` is false for ``timeout``, ``infrastructure_failure`` and
     ``not_checked``: no verdict was reached, and ``passed`` is false. Such a line
     is written, so a resumed run skips it; to try those items again, write them
     to a new output. Returns the counts: ``passed``, ``failed`` (decided failures),
     ``undecided``, ``written`` and ``skipped``.
     """
-    room = MAX_BATCH_BYTES - _empty_bytes(strict, timeout)
+    if recheck_libraries and not strict:
+        raise UsageError("recheck_libraries re-checks for a strict check's verdict")
+    room = MAX_BATCH_BYTES - _empty_bytes(strict, timeout, recheck_libraries)
     # Read here, on the caller's thread, which an iterable such as a database
     # cursor may be bound to.
     pending = _items(items, require_target=require_target, room=room)
@@ -378,6 +406,7 @@ def verify_many(
                     strict=strict,
                     timeout=timeout,
                     timeout_seconds=timeout_seconds,
+                    recheck_libraries=recheck_libraries,
                     keep_workspaces=keep_workspaces,
                     rerun_lost=rerun_lost,
                 )
@@ -413,11 +442,19 @@ def _verify(
     strict: bool,
     timeout: int | None,
     timeout_seconds: int | None,
+    recheck_libraries: bool,
     keep_workspaces: bool,
     rerun_lost: bool,
 ) -> dict[str, Any]:
     """`verify_many`, under its run's lock."""
-    settings = [strict, timeout, timeout_seconds]
+    options = {
+        "strict": strict,
+        "timeout": timeout,
+        "timeout_seconds": timeout_seconds,
+        **recheck_field(recheck_libraries),
+    }
+    settings = _settings(options)
+    empty = _empty_bytes(strict, timeout, recheck_libraries)
     by_id = {item.id: item for item in pending}
     plan = run.plan()
     header = next((line for line in plan if line.get("type") == "run"), None)
@@ -474,15 +511,15 @@ def _verify(
     for identifier, index in owner.items():
         request = plan[index].get("request")
         # Compared as encoded, as input_sha256 is: 1 and True are different settings.
-        sent = [request.get(name) for name in _SETTINGS] if isinstance(request, dict) else None
+        sent = _settings(request) if isinstance(request, dict) else None
         if sent is not None and json.dumps(sent) != json.dumps(settings):
             changed.append(identifier)
     if changed:
         raise UsageError(
             f"{len(changed)} items, such as {changed[0]!r}, have a verdict in {run.output} "
             "or were sent with another proof, target or settings (strict, timeout, "
-            "timeout_seconds) than this run gives them; resume with the same ones, or "
-            "write the changed items to a new output"
+            "timeout_seconds, recheck_libraries) than this run gives them; resume with the "
+            "same ones, or write the changed items to a new output"
         )
 
     asked = {
@@ -559,13 +596,13 @@ def _verify(
         return _key(
             run_id,
             [[item.id, item.digest] for item in chunk],
-            [request[name] for name in _REQUEST],
+            [request[name] for name in _REQUEST] + _recheck(request),
             attempt,
         )
 
     def again(owned: Iterable[_Item], attempt: int) -> list[_Chunk]:
         """New chunks of the given unfinished items: a new attempt, charged anew."""
-        parts = _chunks(list(owned), strict=strict, timeout=timeout)
+        parts = _chunks(list(owned), empty=empty)
         return [_Chunk(part, {item.id for item in part}, attempt) for part in parts]
 
     replays: dict[str, queue.Queue[_Chunk]] = {lane: queue.Queue() for lane in lanes}
@@ -580,7 +617,7 @@ def _verify(
         key = str(line.get("key"))
         replayable = (
             isinstance(request, dict)
-            and sorted(request) == sorted(_REQUEST)
+            and request.keys() - {_RECHECK} == set(_REQUEST)
             and len(known) == len(line["ids"])
             and key == chunk_key(known, request, line["attempt"])
             and line["workspace_id"] in replays
@@ -657,9 +694,7 @@ def _verify(
 
     def _journal(chunk: _Chunk, workspace_id: str, revision: int) -> None:
         """Record the exact request before it is first sent."""
-        chunk.request = dict(
-            zip(_REQUEST, (strict, timeout, timeout_seconds, revision), strict=True)
-        )
+        chunk.request = {**options, "revision": revision}
         chunk.key = chunk_key(chunk.items, chunk.request, chunk.attempt)
         chunk.journaled_at = time.time()
         run.record(
@@ -858,6 +893,7 @@ def _verify(
                         strict=request["strict"],
                         timeout=request["timeout"],
                         timeout_seconds=request["timeout_seconds"],
+                        recheck_libraries=request.get(_RECHECK, False),
                         idempotency_key=chunk.key,
                         deadline=deadline,
                     )

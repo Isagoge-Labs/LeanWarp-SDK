@@ -33,6 +33,7 @@ LAKEFILES = ("lakefile.lean", "lakefile.toml")
 LEAN_OPTION_NAMES = frozenset(
     {
         "autoImplicit",
+        "doc.verso",
         "relaxedAutoImplicit",
         "maxSynthPendingDepth",
         "maxHeartbeats",
@@ -192,6 +193,21 @@ class ProjectLeanOptions:
         alike = len({target.options.identity for target in held}) == 1
         return held[0].options if known and alike else self
 
+    def check_names(self) -> None:
+        """Refuse an atomic dotted key before a check can pass without Lake's option."""
+        for name in self.ignored:
+            if (
+                re.search(r"«[^»]*\.[^»]*»", name)
+                and not name.startswith("weak.")
+                # For a file in no target, ignored also lists other libraries'
+                # own options. Only their shared options apply here.
+                and all(name in target.options.ignored for target in self.targets)
+            ):
+                raise ProjectError(
+                    f"lakefile.toml sets the unknown Lean option {name}. "
+                    "Leave dotted option names unquoted in leanOptions."
+                )
+
     def of_libraries(self) -> ProjectLeanOptions:
         """The options every library builds with at the same value, whatever an
         executable does: those for work on modules of several."""
@@ -254,6 +270,10 @@ def _lakefile_text(raw: bytes | None) -> str | None:
 
 def _flattened(table: Mapping[str, Any], prefix: str = "") -> Iterator[tuple[str, Any]]:
     for name, value in table.items():
+        # TOML has already nested unquoted dots. A dot still in a key belongs
+        # to one Lake Name component, even in the middle of a longer name.
+        if "." in name:
+            name = f"«{name}»"
         if isinstance(value, dict):
             yield from _flattened(value, f"{prefix}{name}.")
         else:
@@ -358,6 +378,46 @@ def _toml_options(text: str) -> _LakefileOptions:
         [(list(_option_assignments(library.get("leanOptions"))), library) for library in libraries],
         True,
     )
+
+
+def data_libraries(project: Path, files: Collection[str]) -> dict[str, list[_Glob]]:
+    """With data dependencies, each source directory and the globs there that
+    need project inputs. Keep other directories too, to resolve indirect imports."""
+    if (project / "lakefile.lean").is_file():
+        return {}
+    text = _lakefile_text(_lakefile_bytes(project, "lakefile.toml"))
+    if not text or "needs" not in text:
+        return {}
+    (_, package), targets, _ = _toml_options(text)
+    inputs: set[str] = set()
+    for kind in ("input_file", "input_dir"):
+        entries = package.get(kind)
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, dict) or not isinstance(name := entry.get("name"), str):
+                continue
+            path = entry.get("path", name)
+            if isinstance(path, str):
+                relative = posixpath.normpath(path)
+                if relative not in files and relative not in (
+                    *LAKEFILES,
+                    "lean-toolchain",
+                    "lake-manifest.json",
+                ):
+                    inputs.add(name)
+    libraries: dict[str, list[_Glob]] = {}
+    for _, target in targets:
+        if target["executable"] or (modules := _held_modules(package, target)) is None:
+            continue
+        directory, globs = modules
+        selected = libraries.setdefault(directory, [])
+        needs = target.get("needs")
+        if isinstance(needs, list) and any(
+            isinstance(name, str) and name in inputs for name in needs
+        ):
+            selected.extend(globs)
+    return libraries if any(libraries.values()) else {}
 
 
 def _lean_skeleton(text: str) -> tuple[str, list[str]] | None:
@@ -595,7 +655,8 @@ def _lean_options(text: str) -> _LakefileOptions:
 def _supported_lean_option(name: str, value: Any) -> bool:
     bare = name.removeprefix("weak.")
     return (
-        (bare in LEAN_OPTION_NAMES or bare.startswith(LEAN_OPTION_PREFIXES))
+        (bare != "doc.verso" or type(value) is bool)
+        and (bare in LEAN_OPTION_NAMES or bare.startswith(LEAN_OPTION_PREFIXES))
         and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*", bare) is not None
         and (
             type(value) is bool

@@ -25,6 +25,7 @@ from leanwarp_cloud.environment import (
 )
 from leanwarp_cloud.errors import ConnectTimeout, EnvironmentBuildError, LeanWarpCloudError
 from leanwarp_cloud.project import ProjectError, newest_toolchain
+from leanwarp_cloud.session import left_out_note
 
 from .test_session import TOOLCHAIN, Service
 
@@ -270,6 +271,12 @@ def test_lake_inputs_are_read_without_lake_and_every_input_changes_the_request(t
     assert tree["dir"] == ".lake/packages/mine"
     listed = json.loads(inputs.blobs[tree["sha256"]])["files"]
     assert [item["path"] for item in listed] == ["Mine.lean"]
+    for url in ("../mine", "./repos/mine"):
+        packages = [*MANIFEST_PACKAGES, {**local, "url": url}]
+        (project / "lake-manifest.json").write_text(
+            json.dumps({"version": "1.1.0", "packages": packages})
+        )
+        assert tree in project_inputs(project).request["path_trees"]
     # A submodule's own `.git` file is repository metadata too, never uploaded.
     (checkout / "sub").mkdir()
     (checkout / "sub" / ".git").write_text("gitdir: ../.git/modules/sub\n")
@@ -553,7 +560,7 @@ def test_lake_inputs_refuse_what_lake_would_not_build_from(tmp_path, monkeypatch
     }
     assert "the lock Lake would write" in inputs.notes[0]
     (project / "lakefile.toml").write_text('name = "project"\n[[require]]\nname = "batteries"\n')
-    with pytest.raises(ProjectError, match="lake update"):
+    with pytest.raises(ProjectError, match="Ask the project maintainer"):
         project_inputs(project)
     # Plain files outside any Lake project run on the newest supported toolchain.
     plain = tmp_path / "plain"
@@ -743,7 +750,7 @@ def test_cli_reports_a_long_build_on_stderr_without_a_terminal(tmp_path, monkeyp
         used["account_workspaces"]["used"] = 95
         assert session._quiet_workspaces_left("w") is None
     assert busy[0].code == "project_busy" and busy[0].message == (
-        "`leanwarp connect` is connecting this project, uploading its files or building its "
+        "LeanWarp is preparing this project, uploading its files or building its "
         "environment, which can take a while; let it finish. `leanwarp environments` shows "
         "a build's progress"
     )
@@ -772,9 +779,8 @@ def test_cli_reports_a_long_build_on_stderr_without_a_terminal(tmp_path, monkeyp
         ({"modules": 40, "built": 5, "readers": 0, "failed": names}, "35 failed to build"),
         ({"modules": 40, "built": 40, "excluded": 0, "readers": 0, "failed": []}, None),
     ):
-        cli._warn_left_out_modules({"environment": {"project": project_build}})
-        err = capsys.readouterr().err
-        assert (said in err and ", M9.lean and 25 more)" in err) if said else err == ""
+        note = left_out_note({"project": project_build})
+        assert (said in note and ", M9.lean and 25 more)" in note) if said else note is None
     # A configuration's reads are each named wherever they are, in the project or not,
     # but only those here: Lake asks after paths that are not too.
     beside = [f"../{index}" for index in range(11)]
@@ -1744,7 +1750,7 @@ def test_changed_environment_file_requires_reconnect_before_first_update(tmp_pat
         before = session.path.read_bytes()
         service.requests.clear()
         # It names what changed and the way to a new base.
-        with pytest.raises(SessionError, match=named + r".*disconnect.*--new-base") as error:
+        with pytest.raises(SessionError, match=named + r".*connect --new-base") as error:
             if command == "sync":
                 session.sync()
             else:
@@ -1986,7 +1992,7 @@ def test_environment_directory_listing_keeps_existing_source_bytes_mutable(tmp_p
         assert service.sources["Sources/Main.lean"] == source.read_text()
         (directory / "New.lean").write_text("def added := 1\n")
         service.requests.clear()
-        with pytest.raises(SessionError, match=r"Sources.*disconnect.*--new-base"):
+        with pytest.raises(SessionError, match=r"Sources.*connect --new-base"):
             session.submit("check", {"file": "Sources/Main.lean"})
         assert service.requests == []
 
@@ -2046,7 +2052,7 @@ def test_committed_environment_file_keeps_its_build_bytes_until_reconnect(tmp_pa
             if kept:
                 session.submit("check", {"file": "Main.lean"})
                 continue
-            with pytest.raises(SessionError, match=r"Config\.lean.*disconnect.*--new-base"):
+            with pytest.raises(SessionError, match=r"Config\.lean.*connect --new-base"):
                 session.submit("check", {"file": "Main.lean"})
             assert service.requests == []
 

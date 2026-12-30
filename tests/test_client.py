@@ -261,6 +261,23 @@ def test_explicit_idempotency_key_supports_recovery_after_client_restart() -> No
     assert seen == ["persisted-intent-123"]
 
 
+def test_verify_target_takes_theorem_names_never_the_letters_of_one() -> None:
+    sent: list[object] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content)["payload"]["theorems"])
+        return httpx.Response(202, json={"operation_id": "op"})
+
+    with client(handle) as api:
+        for one in ("ab", b"ab"):
+            with pytest.raises(UsageError, match="list of theorem names"):
+                api.verify_target(
+                    "w", "A.lean", expected_revision=1, against="C.lean", theorems=one
+                )  # type: ignore[arg-type]
+        api.verify_target("w", "A.lean", expected_revision=1, against="C.lean", theorems=["ab"])
+    assert sent == [["ab"]]
+
+
 def test_streamed_response_limit_stops_before_an_unbounded_result() -> None:
     class ExcessiveBody(httpx.SyncByteStream):
         def __iter__(self):
@@ -762,7 +779,7 @@ def test_a_retry_after_a_lost_stored_input_offers_every_input_again(tmp_path: Pa
         )
     assert ready["state"] == "ready"
     # Each upload is told, the repair's right after the first one's.
-    assert [item["phase"] for item in seen] == ["build_cost", "uploading", "uploading"]
+    assert [item["phase"] for item in seen] == ["uploading", "uploading", "build_cost"]
     # The inputs are offered again (and the missing one sent) after the failed
     # submission, before the build is retried.
     routes = [route for _, route in requests]
@@ -828,6 +845,63 @@ def test_an_interrupted_build_is_retryable_and_retried_once_its_cleanup_ends(
         assert raised.value.retryable and raised.value.code == "build_interrupted"
         ready = api.connect_environment(tmp_path, retry=True, timeout=30, poll_seconds=0)
     assert ready["state"] == "ready"
+
+
+def test_a_proxys_refusal_while_a_build_runs_is_a_missed_read_for_a_minute(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    example_project(tmp_path)
+    building = {"environment_id": "e", "attempt_id": "a", "state": "building"}
+    ready = {**building, "state": "ready", "error": None}
+    # Each read's reply, then refusals: None is one from something in front of the
+    # API, without its error envelope.
+    script: list[dict | None] = []
+    reads: list[float] = []
+    served: list[dict] = []
+    refusal = [403]
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        path = request.url.path.removeprefix("/v1/leanwarp/")
+        if path == "environments":
+            # Submitted again once built, to attach to it.
+            return (
+                httpx.Response(200, json=ready)
+                if ready in served
+                else httpx.Response(202, json=building)
+            )
+        if path == "environments/e":
+            reads.append(time.monotonic())
+            reply = script.pop(0) if script else None
+            if reply is None:
+                return httpx.Response(refusal[0], text="<html>Refused</html>")
+            served.append(reply)
+            return httpx.Response(200, json=reply)
+        return httpx.Response(404)
+
+    # A stray one is a missed read: the build goes on, and so does the connect.
+    script[:] = [building, None, ready]
+    with client(handle) as api:
+        assert api.connect_environment(tmp_path, timeout=30, poll_seconds=0)["state"] == "ready"
+    assert len(reads) == 3
+    # One that lasts is raised once such replies have lasted a minute, long before
+    # the connect's default deadline of hours.
+    clock = _Clock()
+    monkeypatch.setattr(client_module.time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(client_module.time, "sleep", clock.sleep)
+    reads.clear()
+    served.clear()
+    with client(handle) as api, pytest.raises(LeanWarpCloudError) as raised:
+        api.connect_environment(tmp_path, poll_seconds=0)
+    assert (raised.value.status, raised.value.code) == (403, "request_failed")
+    assert len(reads) > 10 and 60 <= reads[-1] - reads[0] <= 65
+    # A bare 502 the request already retried for its own minute is raised at once,
+    # not read past for another.
+    refusal[0] = 502
+    reads.clear()
+    with client(handle) as api, pytest.raises(LeanWarpCloudError) as raised:
+        api.connect_environment(tmp_path, poll_seconds=0)
+    assert (raised.value.status, raised.value.code) == (502, "request_failed")
+    assert len(reads) > 1 and reads[-1] - reads[0] <= 65
 
 
 def test_a_build_retried_elsewhere_during_cleanup_is_joined_not_selected_again(
@@ -898,6 +972,10 @@ class SlowUploads:
         # A request of more bytes than this is cut too.
         self.longest = 10**9
         self.sending = self.most = 0
+        # Each request waits, once, until this many are in flight, so a loaded machine
+        # cannot keep them apart; a client that never sends that many gives up the wait
+        # after `patience` seconds.
+        self.together, self.met, self.patience = 1, threading.Event(), 5.0
         self.lock = threading.Lock()
 
     def handle(self, request: httpx.Request) -> httpx.Response:
@@ -918,8 +996,12 @@ class SlowUploads:
             self.flying.append(self.sending)
             early = len(self.flying) <= self.cuts
             cut = early or self.sizes[-1] > self.longest
+            if self.sending >= self.together:
+                self.met.set()
         if early:
             self.cut.wait(10)
+        if not self.met.wait(self.patience):
+            self.met.set()
         time.sleep(0.02)
         with self.lock:
             self.sending -= 1
@@ -953,6 +1035,8 @@ def test_blobs_are_sent_several_at_once_and_each_after_all_it_names(
         monkeypatch.setattr(client_module, "_UPLOAD_BATCH", batch)
         monkeypatch.setattr(client_module, "_UPLOAD_GROUP", group)
         service = SlowUploads()
+        if group == 1:
+            service.together = min(8, batch)
         with service.client() as api:
             api.upload_project_inputs(ProjectInputs({}, ordered, listings))
         assert service.stored == contents and len(service.puts) == len(contents)

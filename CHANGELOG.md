@@ -3,6 +3,92 @@
 What changed in the `leanwarp` command, its MCP server and the Python library, by release.
 Update an installed SDK with `leanwarp update`.
 
+## 0.2.24
+
+- **Strict checks trust the libraries your environment built**, on every Lean
+  version, as a local `lake build` does: an own Mathlib, CSLib or a path package. A
+  check that once ended `unchecked_packages`, or ran slowly or without a verdict over
+  a large library, is now `ok` and names the libraries its imports reach in
+  `trusted_packages`. Their proofs are not re-checked; a `sorry` or an extra axiom
+  your file uses from them still fails it. The CLI says which in one line, once per
+  result or batch, and so do MCP and Python (`trusted_libraries`); a pass reused from
+  `check --all`'s record keeps it. `verify` still re-checks what a theorem uses.
+  `sorry2lemma`'s strict final check trusts them too: it is `ok` and names them, where
+  it was `unchecked_packages` and left the result `partial`.
+- **Re-check libraries on request**: `check --recheck-libraries` (also with `--all`,
+  `check-files` and `verify-batch`; MCP and Python `recheck_libraries`) re-checks with
+  Lean's kernel what a strict check uses of the libraries your environment's build
+  compiled, instead of trusting them. It takes as long as the proof's use of them is
+  deep: seconds for most proofs, over a minute for very deep ones over your own Mathlib.
+  The `trusted_libraries` line now gives the CLI command that re-checks, and names the
+  option in MCP and Python. An older LeanWarp answers `option_unsupported`.
+- Python `verify_many` takes `recheck_libraries` too, for items without a target (strict
+  only). A resumed run must pass the same value, as for `strict` and `timeout`; outputs
+  written without it resume as before.
+- **Verify a whole file against a specification in one pass**: `verify FILE --against
+  CHALLENGE.lean` checks up to 256 theorems that the challenge file states with `sorry`
+  for their proofs, and answers for each: `verified`, `rejected` or `not_checked`. It
+  passes only when all are verified. `--theorem` checks only those named. MCP
+  `verify_target` and Python take `against`, or `targets` for a list of statements. An
+  older LeanWarp answers `option_unsupported`; one theorem at a time works as before.
+- Checks honor the boolean lakefile option `doc.verso`. Strict `check --all`
+  explains why a lakefile mentioning Verso prevents pass reuse.
+- With `lakefile.toml`, `connect` counts direct and indirect importers of
+  libraries that need project data. A missing Lake input during import
+  preparation names the input and stops retries for the affected file.
+- After dependency changes the next sync or proof command reuses a matching base
+  for free or, on a lasting build-enabled connection, rebuilds by default within
+  credit and any shared limit. A workspace limit prevents an automatic switch.
+  Commands announce when a rebuild starts. An automatic switch deletes the replaced
+  workspace, if this folder created it with builds enabled, once the new one exists
+  and no other checkout has used it since; if that deletion fails, the command says so.
+- An automatic rebuild after a dependency change says, as `connect` does, how many of
+  the project's modules the new base left out and why (in `notices` for MCP).
+- `workspaces` names in `project` the Lake package each workspace's environment was
+  built from, where it has a base.
+- `inspect` past the end of a line in the file answers `cursor_outside_proof` with
+  "position is not in a tactic proof or on a proof placeholder", not "position is
+  outside the document".
+- An environment that has had no workspace for 7 days is deleted. Connecting again
+  rebuilds it. A stopped or disconnected workspace keeps its environment.
+- MCP results list in `notices` what the command warned of: an automatic rebuild,
+  its progress, a replaced workspace kept or not deleted, and data files an upload
+  reads.
+- Terminal results say `ran` for tools that are not verdicts, such as trials and
+  rewrites, with their status. They show a failure's code and whether it is
+  retryable, the lakefile options a check went without, and for `check --all` the
+  files outside the build and the passes reused.
+- A sync or operation on a workspace deleted elsewhere fails with `workspace_gone`,
+  naming `leanwarp disconnect` and `leanwarp connect`, as `status` and `stop` did.
+- `--block` can return a short operation's result in the submission response.
+  It continues to wait for unfinished operations.
+- The agent guide explains running `#eval main` during a check and using
+  `analyze` across built modules.
+- Commands wait for a busy workspace within their wait budget.
+- `connect` keeps waiting on a build through a refusal that something in front of the
+  API sent, such as a proxy's 403, as `wait` does, and stops only once such replies
+  have lasted about a minute. Before, one ended the command while the build went on.
+- Terminal results are plain text. Pipes and `--json` keep the existing JSON.
+- **`verify` accepts a statement that uses packages built for your account**: Mathlib at
+  your project's own commit, or any library it depends on. The checker re-checks with
+  Lean's kernel what the statement and the proof use from them. Before, a target context
+  that reached one was `rejected` with `unchecked_packages`. In the receipt, each entry of
+  `account_packages` now also has `statement`: `true` when the statement's imports reach
+  the package, `false` when only the proof's do. A worker that can't re-check the packages
+  still answers `unchecked_packages`.
+- A project on another commit of the official Mathlib repository builds its environment
+  from Mathlib's public cache, instead of compiling Mathlib from source.
+- After a stop, `timing.stop_wait_ms` shows how long the client waited between
+  retries while the previous worker shut down. It appears on submissions and
+  file syncs, separately from the operation's `total_ms`. If the worker is still
+  stopping when retries end, the CLI reports `reason` as `worker_stopping`.
+- The skill, the MCP server's instructions and the agent prompt in the README say
+  what a stop costs: the next operation starts a new worker and builds again the
+  project files it imports. Stop once the work is done, not between rounds.
+- LeanWarp requires 0.2.24: older SDKs, which do not say when a strict pass trusted
+  the libraries your environment built, are refused new work with
+  `sdk_upgrade_required`; run `leanwarp update`.
+
 ## 0.2.23
 
 - History, `export` and MCP `history` read a check that a warning failed, where the file's
@@ -340,9 +426,10 @@ Also new:
 - `analyze exports` gives each `doc` without the whitespace before its `-/`: on Lean
   before 4.36, most ended in a space or a line break.
 - `connect` is refused before it uploads or builds anything when the account holds as
-  many workspaces or environments as it may, or is building 4 environments at once:
-  `workspace_limit_exceeded`, `environment_limit_exceeded` or `build_limit`. It was
-  refused only after the upload, and for workspaces after a base build it had paid for.
+  many workspaces or environments as it may, or is building as many environments as
+  it may at once: `workspace_limit_exceeded`, `environment_limit_exceeded` or
+  `build_limit`. It was refused only after the upload, and for workspaces after a base
+  build it had paid for.
 - Full stored source is refused with `source_storage_limit_exceeded`, which says that
   waiting does not free it: delete files or workspaces. It came as
   `source_history_limit_exceeded` with an hour's `Retry-After`.
@@ -858,11 +945,10 @@ Also new:
   only.
 - A `worker_start_timeout` keeps how far the start got in `timing`: `port_ms`
   once the worker first answered, and its `isolation_ms` and `library_ms` once
-  it reported them. Without `port_ms`, it was still unpacking its libraries.
-- `resources` reports a usage-based worker's reserved memory as a range: it is
-  sized to your project's libraries, from `memory_request_mib` up to
-  `maximum_memory_request_mib`, and the starting rate is the smallest
-  reservation's.
+  it reported them.
+- `resources` reports a usage-based worker's reserved memory: it is
+  sized to your project's libraries, from `memory_request_mib` up, and the
+  starting rate is the smallest reservation's.
 
 ### Agents and MCP
 
@@ -914,7 +1000,7 @@ Also new:
   `time_limit`.
 - Two new parts of `timing` appear when a worker reports them:
   `local_imports_ms` (building the project's own imported files) and `library_ms`
-  (unpacking and checking the Lean libraries when a worker starts).
+  (preparing the Lean libraries when a worker starts).
 - LeanWarp requires 0.2.14: older SDKs are refused new work with
   `sdk_upgrade_required` (they can still read results, cancel, stop and delete).
 

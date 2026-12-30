@@ -1,4 +1,4 @@
-"""A Lake project's base, and the changes a workspace holds over it (ADR 0020)."""
+"""A Lake project's base, and the changes a workspace holds over it."""
 
 from __future__ import annotations
 
@@ -361,8 +361,8 @@ def test_check_all_vouches_only_for_batches_run_on_its_base(lake, monkeypatch):
     # no batch is sent that the report would not count.
     synced = session._sync
 
-    def adding(state: dict[str, Any]) -> dict[str, Any]:
-        result = synced(state)
+    def adding(state: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        result = synced(state, **kwargs)
         (root / "P/New.lean").write_text("def n := 5\n")
         return result
 
@@ -682,8 +682,8 @@ def test_check_all_vouches_only_for_batches_run_on_its_base(lake, monkeypatch):
     sent: list[dict[str, Any]] = []
     request = session._request
 
-    def updating(state: dict[str, Any]) -> Any:
-        result = source_update(state)
+    def updating(state: dict[str, Any], **kwargs: Any) -> Any:
+        result = source_update(state, **kwargs)
         (root / "lakefile.toml").write_text(lakefile + "[leanOptions]\nautoImplicit = true\n")
         return result
 
@@ -958,7 +958,12 @@ def test_a_connect_keeps_its_lakefile_until_the_workspace_is_made(lake, monkeypa
     with pytest.raises(ProjectError, match="appeared, moved or went away"):
         session.connect()
     assert not [r for r in service.requests if r.url.path.endswith("/blobs")]
-    assert len(sent(service, "/environments")) == 1
+    asks = [
+        r.url.params.get("check_build")
+        for r in service.requests
+        if r.url.path.endswith("/environments")
+    ]
+    assert asks == ["true", None]
     monkeypatch.undo()
     (root / "lakefile.moved").rename(root / "lakefile.toml")
 
@@ -1634,7 +1639,11 @@ def test_a_workspace_reattaches_by_id_after_another_checkout_rebuilt_its_base(la
     (fresh / "P/B.lean").write_text("def b := 20\n")
     service.requests.clear()
     workspaces = service.workspace_count
-    attached = ProjectSession(cloud, fresh).connect(workspace_id="w")
+    reattached = ProjectSession(cloud, fresh)
+    reattached.directory.mkdir(exist_ok=True)
+    shutil.copyfile(session.automatic, reattached.automatic)
+    attached = reattached.connect(workspace_id="w", build=False)
+    assert not reattached.automatic.exists()
     assert attached["connected_existing"] is True and attached["upload"] == ["P/B.lean"]
     # Nothing is built, uploaded, selected or created: the name still holds the new base.
     assert [body["base_action"] for body in sent(service, "/environments")] == ["reuse"]
@@ -1939,7 +1948,11 @@ def test_which_connects_may_build_a_base(lake, options, action):
     else:
         session.connect(**options)
         assert list(service.bases) == [("p", options.get("base", "default"))]
-    assert notices == ([] if action == "reuse" else [0])
+    assert notices == ([] if action == "reuse" else [1])
+    if action == "first":
+        session._forget(session._read())
+        session.connect(**options)
+        assert notices == [1]
     assert {body["base_action"] for body in sent(service, "/environments")} == {action}
 
 
@@ -2054,21 +2067,211 @@ def test_a_refused_connect_names_the_base_the_folder_last_connected_with(lake):
     # Connected before the name was kept: the disconnect keeps it.
     session.last_base.unlink(missing_ok=True)
     session._forget(json.loads(session.path.read_text()))
+    assert not session.automatic.exists()
     # Only named: a connect without --base still means the default base.
     with pytest.raises(LeanWarpCloudError, match=r"last connected with `--base pr`$") as error:
         session.connect(build=False)
     assert error.value.code == "base.missing" and list(service.bases) == [("p", "pr")]
 
 
-def test_a_change_to_the_configuration_names_it_locally(lake):
-    root, service, _, session = lake
-    session.connect()
+def test_changed_configuration_reuses_or_builds_only_within_prior_permission(
+    lake, monkeypatch, capsys
+):
+    from leanwarp_cloud import cli
+
+    root, service, cloud, session = lake
+    session.connect(base="branch")
+    service.base_changes = ["lakefile.toml"]
     (root / "lakefile.toml").write_text('name = "p"\nversion = "1"\n')
+    before = session.path.read_bytes()
+    report = session.doctor()
+    assert report["compatible"] and "leanwarp sync" in report["message"]
+    assert "new-base" not in report["message"]
     service.requests.clear()
-    with pytest.raises(SessionError, match=r"lakefile\.toml\. .*disconnect.*--new-base") as error:
+
+    def resources():
+        return {
+            "resources": [
+                {"billing": "fixed_allocation_including_bursts", "hold_microusd": 1},
+                {"billing": "elastic_consumption_v1", "hold_microusd": 500000},
+            ]
+        }
+
+    monkeypatch.setattr(cloud, "resources", resources)
+    # Too little credit or shared room, then each kind of workspace limit:
+    # no paid selection, stopped worker, new workspace or submission.
+    name = "auto-" + environment_module.project_inputs(root).digest[:48]
+    for credit, room, reason in ((499999, None, "credit"), (1000000, 0, "shared")):
+        service.credit, service.account_available = credit, room
+        if room == 0:  # Even an earlier automatic base can have different recorded reads.
+            service.bases[("p", name)] = service.bases[("p", "branch")]
+        with pytest.raises(SessionError, match=reason):
+            session.sync()
+        assert session.path.read_bytes() == before
+    del service.bases[("p", name)]
+    service.account_available = None
+    for cap, agent in ((1000000, True), (1000000, False)):
+        service.max_spend_microusd, service.agent_managed = cap, agent
+        with pytest.raises(SessionError, match=r"lakefile\.toml.*connect --new-base") as error:
+            session.submit("check", {"file": "P.lean"})
+        assert error.value.code == "base.changed" and session.path.read_bytes() == before
+    assert {b["base_action"] for b in sent(service, "/environments")} == {"reuse"}
+    assert service.workspace_count == 1 and not service.operation
+
+    from .test_retries import Clock
+
+    clock = Clock(monkeypatch)
+
+    def stop(workspace, *, generation, require_idle):
+        assert workspace == "w" and generation == 1 and require_idle
+        if not clock.sleeps:
+            raise LeanWarpCloudError(409, "workspace_busy", "busy")
+        return {"workspace_id": workspace, "generation": generation, "state": "stopping"}
+
+    monkeypatch.setattr(cloud, "stop", stop)
+    deleted, notes = [], []
+
+    def delete(workspace, *, generation, revision):
+        # Only once its replacement exists, and only as it was stopped: one another
+        # checkout used since is kept, and the command goes on.
+        deleted.append((workspace, generation, revision, service.workspace_count))
+        raise LeanWarpCloudError(409, "workspace_changed", "used")
+
+    monkeypatch.setattr(cloud, "delete", delete)
+    session._warning = notes.append
+    service.max_spend_microusd = None
+    # Another checkout built the same configuration under a different name.
+    service.base_changes = []
+    service.environment["environment_id"] = "ready"
+    cloud.connect_environment(root, base="other")
+    service.other_environments = [
+        {**service.environment, "base": service.environment_bases["ready"]}
+    ]
+    del service.bases[("p", "branch")]
+    # A folder that attached to the workspace, rather than creating it, keeps it.
+    mark = session.automatic.read_bytes()
+    session.automatic.unlink()
+    session.submit("check", {"file": "P.lean"})
+    assert clock.sleeps == [1]
+    assert sent(service, "/environments")[-1]["confirm_environment_id"] == "ready"
+    assert sent(service, "/workspaces")[-1]["environment_id"] == "ready"
+    assert service.workspace_count == 2 and service.operation["kind"] == "check"
+    assert deleted == [] and "Replaced workspace" in notes[-2] and "Kept" in notes[-1]
+    # The folder that created it deletes it once its replacement exists.
+    session.automatic.write_bytes(mark)
+    (root / "lakefile.toml").write_text('name = "p"\nversion = "2"\n')
+    service.environment["environment_id"] = "again"
+    cloud.connect_environment(root, base="other")
+    service.other_environments = [
+        {**service.environment, "base": service.environment_bases["again"]}
+    ]
+    service.bases.pop(("p", "branch"), None)
+    session.submit("check", {"file": "P.lean"})
+    assert sent(service, "/workspaces")[-1]["environment_id"] == "again"
+    assert service.workspace_count == 3 and deleted == [("w", 1, 0, 3)]
+    assert notes[-1] == "Kept the replaced workspace w: another checkout used it."
+
+    # No shared limit is required. Recover a lost workspace response without
+    # selecting the build or paying twice.
+    (root / "lean-toolchain").write_text("leanprover/lean4:v4.27.0")
+    service.base_changes = ["lean-toolchain"]
+    mark = session.automatic.read_bytes()
+    session.automatic.unlink()  # An older or --no-build connection has no permission.
+    with pytest.raises(SessionError, match="connect --new-base"):
         session.sync()
-    assert error.value.code == "base.changed"
-    assert "lake-manifest" not in str(error.value) and service.requests == []
+    session.automatic.write_bytes(mark)
+    service.environment.update(environment_id="built", state="building")
+    client = mock_cloud(service.handle, retries=0)
+    monkeypatch.setattr(client, "resources", resources)
+    monkeypatch.setattr(cli, "load_client", lambda **_: client)
+    assert cli.main(["--project", str(root), "check", "P.lean", "--wait", "2"]) == 3
+    output = capsys.readouterr()
+    timeout = json.loads(output.out)
+    assert timeout["error"] == "connect_timeout" and clock.sleeps[-1] == 2
+    assert "continues" in timeout["message"]
+    assert "leanwarp sync" in timeout["message"] and "leanwarp environments" in output.err
+    assert "dependencies changed. A rebuild has started" in output.err
+    assert session._running_build() == {"environment_id": "built", "attempt_id": "a"}
+    assert service.workspace_count == 3
+    selection = sent(service, "/environments")[-1]
+    assert selection["base_action"] == "first" and selection["base"].startswith("auto-")
+    service.environment["state"] = "ready"
+    service.credit = 0  # Rejoining the finished build needs no further build hold.
+    service.base_changes = []
+    service.lose = "/workspaces"
+    with pytest.raises(LeanWarpTransportError):
+        session.sync()
+    assert sent(service, "/environments")[-1]["base_action"] == "reuse"
+    pending = session._read()["pending"]
+    assert pending["method"] == "create_workspace"
+    service.receipts["workspaces:" + pending["idempotency_key"]][1]["workspace_id"] = "new"
+    ProjectSession(cloud, root).sync()
+    assert service.workspace_count == 4 and session._read()["environment"][0] == "built"
+    # The creation's response was lost: the old workspace stays as it was.
+    assert deleted == [("w", 1, 0, 3)]
+    assert json.loads(session.automatic.read_bytes()) == {"workspace_id": "new", "base": "branch"}
+
+
+def test_sync_reports_replacement_and_a_new_checkout_reuses_it(lake, monkeypatch, capsys):
+    from leanwarp_cloud import cli
+
+    root, service, cloud, session = lake
+    session.connect()
+    (root / "lakefile.toml").write_text('name = "p"\nversion = "2"\n')
+    automatic = environment_module.project_inputs(root).automatic_base
+    # The change broke two of the project's modules: the new base is built without them.
+    failed = ["P/A.lean", "P/B.lean"]
+    service.environment["project"] = {"modules": 4, "built": 2, "readers": 0, "failed": failed}
+    monkeypatch.setattr(session_module, "build_hold", lambda _: 1)
+
+    def handle(request):
+        if request.method == "POST" and request.url.path.endswith("/environments"):
+            service.base_changes = (
+                ["lakefile.toml"] if json.loads(request.content)["base"] == "default" else []
+            )
+        return service.handle(request)
+
+    cloud._client._transport = httpx.MockTransport(handle)
+    monkeypatch.setattr(cli, "load_client", lambda **_: contextlib.nullcontext(cloud))
+    monkeypatch.setattr(
+        cloud, "stop", lambda *a, **kw: {"workspace_id": "w", "generation": 1, "state": "stopped"}
+    )
+    deleted = []
+    monkeypatch.setattr(cloud, "delete", lambda workspace, **kw: deleted.append(workspace))
+    assert cli.main(["--project", str(root), "sync"]) == 0
+    output = capsys.readouterr()
+    assert json.loads(output.out)["revision"] == 0
+    assert "Prepared a new environment" in output.err and "Replaced workspace w" in output.err
+    assert "Deleted the previous workspace w" in output.err and deleted == ["w"]
+    # As a first connect says it.
+    assert (
+        "leanwarp: the base holds 2 of the project's 4 modules. 2 failed to build "
+        "(P/A.lean, P/B.lean): run `leanwarp check-files` on them to see the errors\n"
+    ) in output.err
+
+    other = write_project(root.parent / "other")
+    shutil.copyfile(root / "lakefile.toml", other / "lakefile.toml")
+    assert cli.main(["--project", str(other), "connect", "--base", "default"]) == 2
+    refused = capsys.readouterr()
+    assert json.loads(refused.out)["error"] == "base.changed" and "A base build" not in refused.err
+    assert cli.main(["--project", str(other), "connect"]) == 0
+    reused = capsys.readouterr()
+    assert json.loads(reused.out)["environment"]["base"]["name"] == automatic
+    assert sent(service, "/environments")[-1]["base_action"] == "reuse"
+    assert "A base build" not in reused.err
+
+
+def test_explicit_rebuild_keeps_only_uncommitted_workspace_spending(lake, monkeypatch):
+    root, service, cloud, session = lake
+    session.connect(base="branch", max_spend_microusd=2000000)
+    service.charged, service.held = 500000, 100000
+    (root / "lake-manifest.json").write_text('{"version":"1.1.0","name":"p","packages":[],"x":1}')
+    monkeypatch.setattr(
+        cloud, "stop", lambda *a, **kw: {"workspace_id": "w", "generation": 1, "state": "stopped"}
+    )
+    session.connect(new_base=True)
+    assert sent(service, "/environments")[-1]["base"] == "branch"
+    assert sent(service, "/workspaces")[-1]["max_spend_microusd"] == 1400000
 
 
 def test_a_rejected_run_learns_the_changes_it_committed(lake):
@@ -2202,7 +2405,9 @@ def test_a_lakefile_toml_that_changes_only_in_comments_keeps_its_base(lake):
     (root / "lakefile.toml").write_text('name = "p"\n')
     session.sync()
     assert session._connected_lakefile() == b'name = "p"\n'
+    session.connect(build=False)
     (root / "lakefile.toml").write_text('name = "q"\n')
+    service.base_changes = ["lakefile.toml"]
     with pytest.raises(SessionError) as changed:
         session.sync()
     assert changed.value.code == "base.changed"

@@ -7,10 +7,12 @@ import contextlib
 import getpass
 import json
 import os
+import shlex
 import sys
 import threading
 import time
 from collections.abc import Callable, Mapping
+from contextvars import ContextVar
 from importlib.resources import files
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NoReturn, get_args
@@ -56,6 +58,7 @@ from .outcome import (
     reported,
     simplification_note,
     startup_in_queue,
+    trusted_libraries,
 )
 from .resources import published_worker_resources
 from .session import (
@@ -68,9 +71,13 @@ from .session import (
     block_seconds,
     check_project,
     execution_timeout,
+    left_out_note,
     project_upload_plan,
 )
+from .terminal import render
 from .updates import noted, update
+
+_JSON = ContextVar("leanwarp_json", default=False)
 
 DEFAULT_WAIT_SECONDS = 30.0
 # Comfortably above the service's 256 KiB of proofs, even with escaped text.
@@ -88,7 +95,7 @@ def _spending_cap(value: str) -> int:
 
 _DESCRIPTION = """\
 Check and verify Lean proofs on LeanWarp's hosted workers.
-Every command prints one JSON object."""
+Results are text on a terminal. Use --json for JSON, the default in a pipe."""
 
 _EPILOG = f"""\
 a typical session:
@@ -100,25 +107,34 @@ a typical session:
   leanwarp stop              stop the worker when you are done
 
 results:
+  After Lake inputs change, the next command tries a matching base. A separate
+  build starts by default on a lasting, build-enabled connection within credit
+  and any shared limit. A workspace limit prevents an automatic switch.
+  The command announces when a rebuild starts. An automatic switch deletes the
+  replaced workspace, if this folder created it with builds enabled and no other
+  checkout has used it since, once the new one exists.
   Operations wait up to {DEFAULT_WAIT_SECONDS:g} seconds for their result. "success" is true
   when the operation did its job (a check passed, a proof was verified, a
   suggestion closed its hole, a trial or listing ran), false when it did not,
   and null while the work is still running. "decided" is false when there was no
-  verdict: the check timed out (timeout), LeanWarp could not complete it
-  (infrastructure_failure), it was not checked (not_checked), or the operation
-  failed. Retry those when "retryable" is true; do not change the proof. A
-  timeout that is not retryable used the file's whole time (60 seconds of Lean's
-  work): check it with `leanwarp check FILE --file-timeout SECONDS`, and if
-  it times out again, the proof most likely never ends. Two failure kinds need a
-  change instead: incomplete_reading (Lean stopped reading at an #exit or an
+  verdict: the check timed out (timeout), it could not finish, including when Lean
+  hit a resource limit (infrastructure_failure), it was not checked (not_checked),
+  or the operation failed. Retry when "retryable" is true. A
+  check's timeout that is not retryable used the file's whole time (60 seconds of
+  Lean's work by default, up to 300 with --file-timeout); a verify's used its 300
+  seconds, which only an --execution-timeout over 331 raises. If it times out at
+  the longest, the proof most likely never ends. For lean_crash, inspect
+  the latest edits before checking again. For missing_lake_input, build locally
+  or move the data into a Lean module. Other failures that need a change
+  include incomplete_reading (Lean stopped reading at an #exit or an
   import after the header, so remove it) and resource_limit (its message says what
   to change), except a resource_limit whose imports did not fit the worker's disk:
   check the file alone when "retryable" is true, otherwise run `leanwarp stop` and
-  check it again on a new worker. On Lean 4.32 and later, strict
-  checks can independently check imports your environment built, and later
-  edits can reuse checked imports. On earlier versions, or without confirmed
-  coverage, a file that otherwise checks and imports from those packages gets
-  unchecked_packages, which names them and exits 1. A trial or listing that ran is
+  check it again on a new worker. A strict check takes libraries your
+  environment built as built, as `lake build` does; a pass whose imports reach
+  them names them (trusted_packages, and one trusted_libraries line with the
+  command that re-checks them, --recheck-libraries). unchecked_packages names
+  packages a check could not re-check and exits 1. A trial or listing that ran is
   not a proof: run a strict check before calling a file done.
 
 exit codes:
@@ -127,12 +143,12 @@ exit codes:
      unchecked_packages), the project has no environment, or `files` found a
      file that cannot upload
   2  the command could not run (see "message")
-  3  wait expired: rerun connect to start or rejoin a build; for an operation run
-     `leanwarp wait`, never submit it again
+  3  wait expired. For connect_timeout repeat the command to rejoin the build.
+     For a submitted operation run `leanwarp wait`, never submit it again
   4  no verdict: the work timed out or could not be completed; retry it when
      "retryable" is true (failure kind incomplete_reading: remove the #exit or
      the import after the header; resource_limit: do what its message says;
-     then check again)
+     lean_crash: inspect the latest edits before checking again)
 
 in CI:
   leanwarp connect --ephemeral     a workspace for this job alone
@@ -214,10 +230,12 @@ def _warn_notes(project: ProjectSession) -> Callable[[], None]:
     def warn() -> None:
         try:
             note = project.spending_note()
+            if note is None or settled.is_set() or not project._spending_note_due(settled):
+                return
         except RuntimeError:
             # A read begun once the finished command closed its client.
             return
-        if note is not None and not settled.is_set():
+        if not settled.is_set():
             _warn(note)
 
     threading.Thread(target=warn, name="leanwarp-note", daemon=True).start()
@@ -275,52 +293,6 @@ def _analysis_progress() -> Callable[[Mapping[str, int]], None]:
             _warn(f"{last} of {counts['total']} modules finished{failed}")
 
     return told
-
-
-def _warn_left_out_modules(connected: Mapping[str, Any]) -> None:
-    """Explain exclusions and failures. The reader count spans the entire build."""
-    environment = connected.get("environment")
-    project = environment.get("project") if isinstance(environment, Mapping) else None
-    if not isinstance(project, Mapping):
-        return
-    # An older runtime does not count `excluded`.
-    modules, built, excluded, readers = (
-        project.get(key, 0) for key in ("modules", "built", "excluded", "readers")
-    )
-    names = project.get("failed")
-    if not all(type(count) is int for count in (modules, built, excluded, readers)):
-        return
-    if not isinstance(names, list) or modules <= built:
-        return
-    # LeanWarp names at most the first 20 that failed.
-    failed = modules - built - excluded
-    reasons = []
-    if excluded:
-        reasons.append(
-            f"{excluded} compiled with dependencies the base could not track. "
-            "Each workspace rebuilds them as needed."
-        )
-        if readers:
-            reasons.append(
-                f"Across the whole build, {readers} read other project files. "
-                "This count includes readers the base kept."
-            )
-    if failed > 0:
-        shown = [str(name) for name in names[:10]]
-        more = f" and {failed - len(shown)} more" if failed > len(shown) else ""
-        listed = f" ({', '.join(shown)}{more})" if shown else ""
-        reasons.append(
-            f"{failed} failed to build{listed}: run `leanwarp check-files` on them to see "
-            "the errors"
-        )
-    line = (
-        f"leanwarp: the base holds {built} of the project's {modules} modules. "
-        f"{' '.join(reasons)}\n"
-    )
-    # A note for whoever watches: a stream that cannot take it changes nothing.
-    with contextlib.suppress(OSError, ValueError):
-        sys.stderr.write(line)
-        sys.stderr.flush()
 
 
 def _warn_not_started(connected: Mapping[str, Any]) -> None:
@@ -413,11 +385,13 @@ class _Commands(_SubParsers):
 
 
 class _Parser(argparse.ArgumentParser):
-    """Report argument mistakes as JSON on stdout, like every other result."""
+    """Report argument mistakes on stdout like every other result."""
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self.register("action", "parsers", _Commands)
+        # Accepted before or after a subcommand. Keep usage in JSON errors unchanged.
+        self.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
 
     def error(self, message: str) -> NoReturn:
         _emit({"error": "invalid_arguments", "message": message, "usage": self.format_usage()})
@@ -510,7 +484,8 @@ def parser() -> argparse.ArgumentParser:
         "--new-base",
         action="store_true",
         help="refresh the shared base with current files and the current build recipe, "
-        "or reuse a matching build",
+        "or reuse a matching build. With changed inputs, replace the connected workspace "
+        "with a separate limit of at most the old remainder. The old limit stays in place",
     )
     connect.add_argument(
         "--no-build",
@@ -549,8 +524,8 @@ def parser() -> argparse.ArgumentParser:
         action="store_true",
         help="check the project's files, as one result, with a line on stderr after each "
         "batch of up to 64; waits until it is done. Over a base: the files of the modules "
-        "its build built (its libraries, as `lake build` builds them) and those changed or "
-        "added since, the rest counted in outside_build; otherwise every Lean file the "
+        "its build built or tried (its libraries, as `lake build` builds them) and those "
+        "changed or added since, the rest counted in outside_build; otherwise every Lean file the "
         "project uploads. To check fewer, list folders to leave out in .leanwarpignore "
         "(git's syntax)",
     )
@@ -564,7 +539,7 @@ def parser() -> argparse.ArgumentParser:
         action="store_true",
         help=(
             "a faster check while you edit: Lean reuses its work on the unchanged part of "
-            "the file, and `sorry` is only a warning"
+            "the file where it can, and `sorry` is only a warning"
         ),
     )
     check.add_argument(
@@ -640,17 +615,33 @@ def parser() -> argparse.ArgumentParser:
     )
 
     verify = commands.add_parser(
-        "verify", help="check that a declaration proves exactly the statement you give"
+        "verify",
+        help="check that a declaration proves exactly the statement you give, or that a "
+        "file proves every theorem a challenge file states",
     )
     verify.add_argument("file", metavar="FILE", help="the .lean file that contains the proof")
-    verify.add_argument(
-        "--declaration", required=True, metavar="NAME", help="the theorem's name in FILE"
-    )
+    verify.add_argument("--declaration", metavar="NAME", help="the theorem's name in FILE")
     verify.add_argument(
         "--target",
-        required=True,
         metavar="STATEMENT",
         help="the statement the proof must establish, e.g. '∀ n : Nat, n + 0 = n'",
+    )
+    verify.add_argument(
+        "--against",
+        metavar="CHALLENGE",
+        help="instead of --declaration and --target: a .lean file in the project that states "
+        "each theorem with `sorry` for its proof. FILE must prove them all",
+    )
+    verify.add_argument(
+        "--theorem",
+        action="append",
+        metavar="NAME",
+        help="with --against, check only this theorem of the challenge; repeat for several",
+    )
+    verify.add_argument(
+        "--stop-at-first-rejection",
+        action="store_true",
+        help="with --against, leave the theorems after a rejected one unchecked",
     )
     verify.add_argument(
         "--context-file",
@@ -876,6 +867,18 @@ def parser() -> argparse.ArgumentParser:
         "counts too for a proof with a target",
     )
 
+    for strict_check in (check, batch, proofs):
+        strict_check.add_argument(
+            "--recheck-libraries",
+            action="store_true",
+            help=(
+                "re-check with Lean's kernel what the check uses of the libraries your "
+                "environment's build compiled, instead of trusting them (strict only). It "
+                "takes as long as that use is deep: seconds for most proofs, over a minute "
+                "for very deep ones over your own Mathlib"
+            ),
+        )
+
     commands.add_parser(
         "apply",
         help="write the latest suggest, sorry2lemma, have2lemma, simplify-proofs or "
@@ -904,8 +907,11 @@ def parser() -> argparse.ArgumentParser:
             type=_wait_seconds,
             metavar="SECONDS",
             help=(
-                f"wait up to this long for the result, 0 to {MAX_INLINE_WAIT_SECONDS} "
-                f"(default: {DEFAULT_WAIT_SECONDS:g}); then use `leanwarp wait`"
+                "wait for changed dependencies, a busy workspace and the result, "
+                f"0 to {MAX_INLINE_WAIT_SECONDS} "
+                f"(default: {DEFAULT_WAIT_SECONDS:g}, excluding waits for a worker to stop). "
+                "Retry if never submitted, "
+                "otherwise use `leanwarp wait`"
             ),
         )
         waiting.add_argument("--block", action="store_true", help=_BLOCK_HELP)
@@ -1129,10 +1135,27 @@ def _emit(value: object) -> None:
             if isinstance(note := value.get("lean_options_note"), str):
                 sys.stderr.write(f"leanwarp: {note}\n")
         value = noted(value)
+        if not _JSON.get() and sys.stdout.isatty():
+            sys.stdout.write(render(value) + "\n")
+            return
     # CLI reports are JSON trees. Avoid rechecking every declaration and its
     # dependencies for cycles, and copying the whole listing to add a newline.
     sys.stdout.write(json.dumps(value, ensure_ascii=False, allow_nan=False, check_circular=False))
     sys.stdout.write("\n")
+
+
+def _recheck(argv: list[str], command: str) -> str:
+    """What re-checks the libraries a strict check trusted: this command again with
+    `--recheck-libraries`, written out where it is a check."""
+    if command not in {"check", "check-files", "verify-batch"}:
+        return "A check with `--recheck-libraries`"
+    # The first such word that is not the value of --project, the one global option.
+    at = 1 + next(
+        index
+        for index, word in enumerate(argv)
+        if word == command and argv[index - 1 : index] != ["--project"]
+    )
+    return f"`{shlex.join(['leanwarp', *argv[:at], '--recheck-libraries', *argv[at:]])}`"
 
 
 def _priced(project: ProjectSession, shown: dict[str, Any]) -> dict[str, Any]:
@@ -1285,11 +1308,12 @@ def _operation(project: ProjectSession, args: argparse.Namespace) -> dict[str, A
         operation = project.submit_and_wait(
             kind,
             payload,
-            wait_seconds=0 if args.block else inline,
+            wait_seconds=inline,
             # As asked: the session names the same default, and knows it for a resend.
             timeout_seconds=args.execution_timeout,
             retention=getattr(args, "retention", None),
             _to_end=args.block,
+            _exclude_stop=args.wait is None and not args.block,
         )
         # A split batch has waited for each of its operations.
         waited = not args.block or isinstance(operation, SplitBatch)
@@ -1365,6 +1389,13 @@ def _request(args: argparse.Namespace) -> tuple[str, dict[str, Any]]:
                 payload["goals"] = True
             if args.tactic_timeout is not None:
                 payload["timeout_ms"] = args.tactic_timeout
+    elif args.against is not None:
+        kind = "verify_target"
+        payload.update(against=args.against, execution_mode="fresh" if args.fresh else "reusable")
+        if args.theorem:
+            payload["theorems"] = args.theorem
+        if args.stop_at_first_rejection:
+            payload["stop_at_first_rejection"] = True
     else:
         kind = "verify_target"
         context = ""
@@ -1380,6 +1411,8 @@ def _request(args: argparse.Namespace) -> tuple[str, dict[str, Any]]:
             target_context=context,
             execution_mode="fresh" if args.fresh else "reusable",
         )
+    if getattr(args, "recheck_libraries", False):
+        payload["recheck_libraries"] = True
     return kind, payload
 
 
@@ -1400,6 +1433,16 @@ def _export(project: ProjectSession, output: Path, workspace_id: str | None) -> 
 
 
 def main(argv: list[str] | None = None) -> int:
+    arguments = sys.argv[1:] if argv is None else argv
+    # Argument errors use the same mode, even before parsing has finished.
+    token = _JSON.set("--json" in arguments[: arguments.index("--") if "--" in arguments else None])
+    try:
+        return _main(arguments)
+    finally:
+        _JSON.reset(token)
+
+
+def _main(argv: list[str]) -> int:
     root = parser()
     args = root.parse_args(argv)
     if args.command == "connect" and args.timeout < 0:
@@ -1416,11 +1459,23 @@ def main(argv: list[str] | None = None) -> int:
         root.error("check --every-file applies with --all")
     if args.command == "check" and not args.all and args.no_cache:
         root.error("check --no-cache applies with --all; one file's check never reuses a result")
+    if getattr(args, "recheck_libraries", False) and args.draft:
+        root.error("--recheck-libraries re-checks for a strict check's verdict; drop --draft")
     if args.command == "analyze":
         if args.source != (not args.modules):
             root.error("analyze takes the modules to run on, or --source to print an analyzer")
         if args.source and args.analyzer not in analysis.BUILTINS:
             root.error(f"--source prints one of LeanWarp's own: {', '.join(analysis.BUILTINS)}")
+    if args.command == "verify":
+        if args.against is None and (args.declaration is None or args.target is None):
+            root.error("verify takes --declaration with --target, or --against CHALLENGE")
+        if args.against is None and (args.theorem or args.stop_at_first_rejection):
+            root.error("--theorem and --stop-at-first-rejection apply with --against")
+        if args.against is not None and (args.declaration or args.target or args.context_file):
+            root.error(
+                "--against states every theorem itself; drop --declaration, --target and "
+                "--context-file"
+            )
     if args.command == "wait" and args.execution_timeout is not None and not args.block:
         root.error("--execution-timeout on wait needs --block")
     if args.command == "setup" and args.remove and (args.refresh or args.no_mcp):
@@ -1546,7 +1601,8 @@ def main(argv: list[str] | None = None) -> int:
                     # Only the waiting stops: the build runs on LeanWarp.
                     _error("interrupted", _CONNECT_INTERRUPTED)
                     return 130
-                _warn_left_out_modules(connected)
+                if (left_out := left_out_note(connected.get("environment"))) is not None:
+                    _warn(left_out)
                 _warn_not_started(connected)
                 _warn_workspaces_left(connected)
                 _emit(connected)
@@ -1606,6 +1662,7 @@ def main(argv: list[str] | None = None) -> int:
                         file_timeout=args.file_timeout,
                         cache=not args.no_cache,
                         every_file=args.every_file,
+                        recheck_libraries=args.recheck_libraries,
                         progress=_check_progress,
                     )
                 except CheckAllInterrupted as interrupted:
@@ -1619,6 +1676,8 @@ def main(argv: list[str] | None = None) -> int:
                     )
                 finally:
                     notes()
+                if trusted := trusted_libraries(report, _recheck(argv, args.command)):
+                    report["trusted_libraries"] = trusted
                 _emit(report)
                 return Judgement(success=report["success"], decided=report["decided"]).exit_code
             if args.command in {
@@ -1632,7 +1691,7 @@ def main(argv: list[str] | None = None) -> int:
             }:
                 result = getattr(project, args.command)()
                 if args.command in {"recover", "cancel"} and "operation_id" in result:
-                    _emit(_priced(project, reported(result)))
+                    _emit(_priced(project, reported(result, recheck=_recheck(argv, ""))))
                     return _exit_code(result)
                 if isinstance(operation := result.get("operation"), dict):
                     result["operation"] = OperationOutcome(operation).in_source_order()
@@ -1652,7 +1711,7 @@ def main(argv: list[str] | None = None) -> int:
                 if args.command == "wait"
                 else _operation(project, args)
             )
-            _emit(_priced(project, reported(result)))
+            _emit(_priced(project, reported(result, recheck=_recheck(argv, args.command))))
             return _exit_code(result)
     except ConnectTimeout as error:
         _emit({"error": error.code, "message": str(error), "retryable": error.retryable})
@@ -1686,9 +1745,8 @@ def main(argv: list[str] | None = None) -> int:
             **_stopped(args.project, error.code, error.details.get("scope")),
         )
     except LeanWarpTransportError as error:
-        if not error.retryable:
-            # A proxy's refusal: it says what to fix.
-            return _error(error.code, str(error), retryable=False)
+        if not error.retryable or error.pending_submission:
+            return _error(error.code, str(error), retryable=error.retryable)
         return _error(
             error.code,
             "could not reach LeanWarp; check your connection and run the command again",

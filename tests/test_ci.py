@@ -34,7 +34,8 @@ from leanwarp_cloud import sources as sources_module
 from leanwarp_cloud.check_cache import CheckCache
 from leanwarp_cloud.errors import ProjectError
 
-from .test_session import Service
+from .test_retries import Clock
+from .test_session import BUSY, CHECK, Service, mock_cloud
 
 TEST_KEY = f"lw_test_{'a' * 32}.{'s' * 43}"
 # The counter of a check_files answer that each file status adds to.
@@ -123,6 +124,108 @@ def project(tmp_path: Path, monkeypatch):
 def run(root: Path, capsys, *arguments: str) -> tuple[int, dict[str, Any]]:
     code = cli.main(["--project", str(root), *arguments])
     return code, json.loads(capsys.readouterr().out.splitlines()[-1])
+
+
+def test_terminal_and_json_share_results_and_exit_codes(project, monkeypatch, capsys):
+    root, service = project
+    run(root, capsys, "connect")
+    args = ["--project", str(root), "check", "Main.lean"]
+    service.result_for = lambda _: {
+        "status": "rejected",
+        "failure": {"kind": "axioms"},
+        "diagnostics": [{"severity": "error", "message": "Lean says \x1b[31mno"}],
+    }
+    assert cli.main(args) == 1
+    assert json.loads(capsys.readouterr().out)["success"] is False
+    wait = ["--project", str(root), "wait"]
+    assert cli.main(wait) == 1
+    piped = capsys.readouterr().out
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    for forced in (["--json", *wait], [*wait, "--json"]):
+        assert cli.main(forced) == 1 and capsys.readouterr().out == piped
+    assert cli.main(wait) == 1
+    shown = capsys.readouterr().out
+    assert "failed" in shown and "disallowed axioms" in shown and "Lean says" in shown
+    assert "\x1b" not in shown and "operation_id" not in shown
+    with pytest.raises(SystemExit):
+        cli.main(["check", "--json"])
+    assert json.loads(capsys.readouterr().out)["error"] == "invalid_arguments"
+    with pytest.raises(SystemExit):
+        cli.main(["check"])
+    assert capsys.readouterr().out.startswith("check takes")
+    # A pass that trusted libraries gives this check again, re-checking them.
+    trusted = {"packages": ["mathlib"], "message": "taken as built"}
+    service.result_for = lambda _: {"status": "ok", "diagnostics": [], "trusted_packages": trusted}
+    assert cli.main([*args, "--json"]) == 0
+    said = json.loads(capsys.readouterr().out)["trusted_libraries"]
+    command = f"--project {root} check --recheck-libraries Main.lean --json"
+    assert said.endswith(f"`leanwarp {command}` re-checks them.")
+    # A project folder named like the command is not the command.
+    named = cli._recheck(["--project", "check", "check", "A.lean"], "check")
+    assert named == "`leanwarp --project check check --recheck-libraries A.lean`"
+    assert cli.main([*wait, "--json"]) == 0
+    said = json.loads(capsys.readouterr().out)["trusted_libraries"]
+    assert said.endswith("A check with `--recheck-libraries` re-checks them.")
+
+
+def test_terminal_says_what_was_checked_and_whether_to_retry():
+    from leanwarp_cloud.terminal import render
+
+    def tool(kind: str, result: dict[str, Any], **report: Any) -> list[str]:
+        shown = {"success": True, "decided": True, "kind": kind, "result": {"result": result}}
+        return render({**shown, **report}).splitlines()
+
+    # A trial or a rewrite that ran is no verdict on the proof.
+    assert tool("try_tactics", {"results": []})[0] == "Try tactics — ran"
+    rewrite = tool("have2lemma", {"status": "partial"}, lean_options_ignored=["doc.verso"])
+    assert rewrite[0] == "Have2lemma — ran (partial)"
+    assert rewrite[-1].startswith("Checked without lakefile options: doc.verso. Results can")
+    failed = {"kind": "internal", "message": "Retry it if retryable is true.", "retryable": True}
+    unfinished = {"status": "infrastructure_failure", "failure": failed}
+    assert tool("check", unfinished, success=False, decided=False)[:2] == [
+        "Check — no verdict",
+        "Retry it if retryable is true. (internal, retryable)",
+    ]
+    rows = [{"file": "A.lean", "status": "ok", "lean_options_ignored": ["doc.verso"]}]
+    whole = {"success": True, "decided": True, "kind": "check_all", "passed": 1, "cached": 1}
+    assert render({**whole, "results": rows, "outside_build": 198}).splitlines()[1:] == [
+        "1 of 1 passed, 1 of them reused from earlier passes; 198 files outside the build "
+        "not checked (--every-file checks them)",
+        "1 file checked without lakefile options: doc.verso. Results can differ from "
+        "`lake build` in either direction.",
+    ]
+    # A pass that trusted libraries the environment built says which in one line, as
+    # does a batch for all its passes; MCP's compact result keeps it.
+    from leanwarp_cloud.compact import compact
+    from leanwarp_cloud.outcome import reported
+
+    trusted = {"packages": ["mathlib", "cslib"], "message": "taken as built"}
+    passed = {"status": "ok", "diagnostics": [], "trusted_packages": trusted}
+    line = (
+        "Trusted as built, not re-checked: cslib, mathlib, libraries your environment built "
+        "that the imports reach. A check with `recheck_libraries` re-checks them."
+    )
+    batch = {"status": "ok", "passed": 3, "failed": 0, "unchecked_packages": 0,
+             "timed_out": 0, "infrastructure_failures": 0, "not_checked": 0,
+             "results": [{"file": "A.lean", **passed}, {"file": "B.lean", **passed},
+                         {"file": "C.lean", "status": "ok", "diagnostics": []}]}  # fmt: skip
+    lifted = {"status": "extracted", "source_changed": False, "targets": [], "final_check": "ok",
+              "strict_final_check": "ok", "trusted_packages": trusted}  # fmt: skip
+    for kind, result in (("check", passed), ("check_files", batch), ("sorry2lemma", lifted)):
+        envelope = {"operation_id": "o", "revision": 1, "generation": 1, "result": result}
+        operation = {"operation_id": "o", "revision": 1, "state": "completed", "kind": kind,
+                     "result": envelope}  # fmt: skip
+        report = reported(operation)
+        assert report["success"] is True and report["trusted_libraries"] == line
+        assert compact(report)["trusted_libraries"] == line
+        shown = render(report).splitlines()
+        assert shown.count(line) == 1 and not any("Trusted packages" in row for row in shown)
+    # A failure trusted nothing it could pass on.
+    failed = {**passed, "status": "error"}
+    envelope = {"operation_id": "o", "revision": 1, "generation": 1, "result": failed}
+    operation = {"operation_id": "o", "revision": 1, "state": "completed", "kind": "check",
+                 "result": envelope}  # fmt: skip
+    assert "trusted_libraries" not in reported(operation)
 
 
 def test_connect_and_a_check_of_changed_files_name_those_that_read_data_files(project, capsys):
@@ -223,9 +326,16 @@ def test_cli_declarations_and_status_show_source_order(project, capsys):
 def test_block_waits_past_the_inline_limit_until_the_operation_ends(project, capsys):
     root, service = project
     assert run(root, capsys, "connect")[0] == 0
-    service.pending_polls = 3
-    code, result = run(root, capsys, "check", "Main.lean", "--block")
-    assert result["state"] == "completed" and code == 0
+    for polls in (1, 3):
+        service.requests.clear()
+        service.pending_polls = polls
+        code, result = run(root, capsys, "check", "Main.lean", "--block")
+        assert result["state"] == "completed" and code == 0
+        sends = [r for r in service.requests if r.method == "POST"]
+        assert len(sends) == 1 and sends[0].url.params["wait_seconds"] == "3.000"
+        reads = [r for r in service.requests if "/operations/" in r.url.path]
+        assert bool(reads) == (polls > 1)
+        assert all(r.url.path.endswith("/" + result["operation_id"]) for r in reads)
 
 
 @pytest.mark.parametrize(
@@ -359,7 +469,7 @@ def test_a_strict_check_asks_for_the_longest_limit_and_waits_for_it(
     (root / "codes.jsonl").write_text('{"custom_id": "a", "proof": "example : True := ⟨⟩"}\n')
     monkeypatch.chdir(root)
     run(root, capsys, "connect")
-    service.pending_polls = 1
+    service.pending_polls = 2
     # One wait for the whole bound, not `check --all`'s notes every few minutes.
     monkeypatch.setattr(session_module, "_RUNNING_NOTE_SECONDS", float("inf"))
     allowed = waits(monkeypatch)
@@ -380,6 +490,8 @@ def test_a_strict_check_asks_for_the_longest_limit_and_waits_for_it(
         ("check", "Main.lean", "--all"),
         ("check", "--all", "--wait", "5"),
         ("check", "Main.lean", "--through", "edit"),
+        ("check", "--all", "--draft", "--recheck-libraries"),
+        ("check-files", "Main.lean", "--draft", "--recheck-libraries"),
     ],
 )
 def test_contradictory_waits_are_refused_before_anything_is_sent(project, capsys, arguments):
@@ -407,6 +519,72 @@ def sent_batches(service: CIService) -> list[list[str]]:
         for r in service.requests
         if r.method == "POST" and r.url.path.endswith(("/run", "/operations"))
     ]
+
+
+def test_stop_wait_is_separate_from_operation_time_and_survives_polling(project, monkeypatch):
+    root, service = project
+    Clock(monkeypatch)
+    monkeypatch.setattr("leanwarp_cloud.client.random.uniform", lambda *_: 0.0)
+    service.timing = {"total_ms": 42}
+
+    def busy(reason: str) -> httpx.Response:
+        return httpx.Response(
+            503, headers={"Retry-After": "2"}, json={"error": {**BUSY, "reason": reason}}
+        )
+
+    with mock_cloud(service.handle, retries=4) as cloud:
+        session = ProjectSession(cloud, root)
+        session.connect()
+        # The first refusal drops the hold immediately. Only two sleeps are for a stop.
+        service.faults = [
+            busy("worker_stopping"),
+            busy("worker_stopping"),
+            busy("worker_starting"),
+            busy("worker_stopping"),
+        ]
+        service.pending_polls = 1
+        result = session.submit_and_wait("check", CHECK, wait_seconds=12)
+        assert result["state"] == "completed"
+        assert result["timing"] == {"total_ms": 42, "stop_wait_ms": 4000}
+        assert ProjectSession(cloud, root).wait()["timing"] == result["timing"]
+        assert service.operation["timing"] == {"total_ms": 42}
+
+        # No changed files: a direct submission has no enclosing run receipt.
+        service.faults = [busy("worker_stopping")]
+        assert session.submit("check", CHECK)["timing"] == {"total_ms": 42, "stop_wait_ms": 2000}
+        assert session.submit("check", CHECK)["timing"] == {"total_ms": 42}
+
+        # check --all syncs before submitting a batch. Only its report includes that wait.
+        (root / "Main.lean").write_text("example : True := by trivial\n")
+        service.faults = [busy("worker_stopping")]
+        report = session.check_all(cache=False)
+        assert report["timing"] == {"total_ms": 42, "stop_wait_ms": 2000}
+        assert report["operations"][0]["timing"] == {"total_ms": 42}
+
+    # A stop outlasts MCP's transport retry window, within the tool's wait.
+    with mock_cloud(service.handle, interface="mcp") as cloud:
+        session = ProjectSession(cloud, root)
+        service.faults = [busy("worker_stopping") for _ in range(10)]
+        result = session.submit_and_wait("check", CHECK, wait_seconds=20)
+        assert result["timing"]["stop_wait_ms"] == 18000 and result["state"] == "completed"
+
+        # A short result wait must not cut the normal submission retries short.
+        for wait in (0, 5):
+            service.faults = [busy("worker_stopping") for _ in range(5)]
+            result = session.submit_and_wait("check", CHECK, wait_seconds=wait)
+            assert result["state"] == "completed"
+            assert result["timing"]["stop_wait_ms"] == (10000 if wait == 0 else 8000)
+
+        # Only the CLI default gives the result the entire wait after the stop.
+        waits = []
+        monkeypatch.setattr(
+            cloud, "wait", lambda _, timeout: waits.append(timeout) or service._completion
+        )
+        for default in (False, True):
+            service.pending_polls = 1
+            service.faults = [busy("worker_stopping") for _ in range(4)]
+            session.submit_and_wait("check", CHECK, wait_seconds=10, _exclude_stop=default)
+        assert waits == [4, 10]
 
 
 def test_check_all_splits_the_project_into_batches_and_combines_them(project, capsys, monkeypatch):
@@ -775,7 +953,10 @@ def test_cutoff_then_memory_retry_announces_each_before_submission(project, caps
     ]
 
 
-def test_check_all_tries_retryable_failures_again_and_tells_its_progress(project, capsys):
+@pytest.mark.parametrize("every_file", [False, True])
+def test_check_all_tries_retryable_failures_again_and_tells_its_progress(
+    project, capsys, every_file
+):
     root, service = project
     many_files(root, 5)
     (root / "lakefile.toml").write_text('name = "p"\n')
@@ -788,7 +969,10 @@ def test_check_all_tries_retryable_failures_again_and_tells_its_progress(project
         # Retryable: a larger worker may pass it.
         "F000.lean": ("infrastructure_failure", memory),
         # Not retryable: running it again cannot succeed.
-        "F001.lean": ("infrastructure_failure", {"kind": "internal", "retryable": False}),
+        "F001.lean": (
+            "infrastructure_failure",
+            {"kind": "missing_lake_input" if every_file else "internal", "retryable": False},
+        ),
         # Out of its own time beside the others, and alone too.
         "F002.lean": ("timeout", None),
         # Retryable, and alone at the largest worker: no further try can succeed.
@@ -814,7 +998,8 @@ def test_check_all_tries_retryable_failures_again_and_tells_its_progress(project
         return batch_answer(rows)
 
     service.result_for = batch
-    code = cli.main(["--project", str(root), "check", "--all"])
+    flags = ["--every-file"] if every_file else []
+    code = cli.main(["--project", str(root), "check", "--all", *flags])
     output = capsys.readouterr()
     report = json.loads(output.out)
     everything = ["F000.lean", "F001.lean", "F002.lean", "F003.lean", "F004.lean"]
@@ -926,6 +1111,9 @@ def test_check_all_sends_the_files_a_time_limit_cut_off_again(project, capsys, m
     if stop == "running":
         monkeypatch.setattr(session_module, "_BLOCK_GRACE_SECONDS", 0.5)
         waiting = ("--execution-timeout", "1")
+    if stop == "cancelled":
+        # What it says to run again keeps the re-check it asked for.
+        waiting = ("--recheck-libraries",)
     code, report = run(root, capsys, "check", "--all", *waiting)
     names = [f"F{n:03}.lean" for n in range(70)]
     if stop is None:
@@ -955,7 +1143,7 @@ def test_check_all_sends_the_files_a_time_limit_cut_off_again(project, capsys, m
         assert report["stopped"] == (
             f"batch {cancelled} was cancelled, so this run sent no more. Finished: 16 "
             "file(s), each with its row in `results`. Left: 54, 1 of them to check again "
-            "alone; run `leanwarp check --all` again to check them"
+            "alone; run `leanwarp check --all --recheck-libraries` again to check them"
         )
         # The files it never sent are not to be sent again by a reader on its own.
         unsent = [row for row in report["results"] if row["file"] in names[64:]]
@@ -1411,7 +1599,8 @@ def test_a_resend_that_fails_still_stops_the_worker_and_keeps_the_request(
     run(root, capsys, "connect", "--ephemeral")
     service.lose = "/run"
     # Unheld: a held submission's lost response is resent at once without its hold.
-    assert run(root, capsys, "check", "Main.lean", "--wait", "0")[0] == 2
+    code, lost = run(root, capsys, "check", "Main.lean", "--wait", "0")
+    assert code == 2 and "leanwarp recover" in lost["message"]
     monkeypatch.setattr(service, "handle", outage(service, "/run"))
     code, result = run(root, capsys, "stop", "--delete")
     assert code == 2 and result["status"] == "stopped" and result["deleted"] is False
@@ -1606,6 +1795,14 @@ def test_a_whole_project_check_says_what_is_left_to_spend_not_the_capacity_note(
     assert cli.main(["--project", str(root), "check", "--all"]) in (0, 1, 4)
     said = capsys.readouterr().err
     assert said.count("leanwarp: little left") == 1 and "fewer checks at once" not in said
+    assert cli.main(["--project", str(root), "check", "--all"]) in (0, 1, 4)
+    assert "little left" not in capsys.readouterr().err
+    workspace = LeanWarpCloud.workspace
+    monkeypatch.setattr(
+        LeanWarpCloud, "workspace", lambda *a, **kw: {**workspace(*a, **kw), "generation": 2}
+    )
+    assert cli.main(["--project", str(root), "check", "--all"]) in (0, 1, 4)
+    assert "little left" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("arguments", [("Main.lean",), ("--all",)])
@@ -1656,7 +1853,9 @@ def test_a_note_still_being_written_never_holds_up_a_result(monkeypatch):
             pass
 
     monkeypatch.setattr(sys, "stderr", Stalled())
-    settle = cli._warn_notes(SimpleNamespace(spending_note=lambda: "little left"))
+    settle = cli._warn_notes(
+        SimpleNamespace(spending_note=lambda: "little left", _spending_note_due=lambda _: True)
+    )
     assert writing.wait(5)
     settling = threading.Thread(target=settle, daemon=True)
     settling.start()
@@ -1829,6 +2028,24 @@ def test_a_batch_the_spending_cap_stopped_shows_the_rows_it_kept(
         assert counts == [0, 0, 6, 0] and code == 4 and set(reasons.values()) == {unsent}
 
 
+def test_quoted_dots_in_lake_options_do_not_enable_the_dotted_option(project, capsys):
+    root, service = project
+    (root / "lakefile.toml").write_text(
+        'name = "P"\n[[lean_lib]]\nname = "Docs"\nleanOptions = { "doc.verso" = true }\n'
+        '[[lean_lib]]\nname = "Main"\nleanOptions = { doc.verso = true }\n'
+    )
+    (root / "lake-manifest.json").write_text('{"version":"1.1.0","name":"P","packages":[]}')
+    (root / "Docs").mkdir()
+    (root / "Docs/Basic.lean").write_text("example : True := trivial\n")
+    assert run(root, capsys, "connect")[0] == 0
+    code, refused = run(root, capsys, "check", "Docs/Basic.lean")
+    assert code == 2 and "«doc.verso»" in refused["message"] and not service.operation
+    assert run(root, capsys, "check", "Main.lean")[0] == 0
+    assert json.loads(next(r.content for r in service.requests if r.url.path.endswith("/run")))[
+        "payload"
+    ]["lean_options"] == {"doc.verso": True}
+
+
 def test_a_lakefile_whose_options_cannot_be_read_is_named_by_every_check(project, capsys):
     """Options the SDK cannot read apply to no check: every result says so in
     `lean_options_note`, its compact form too, and stderr in one line naming the
@@ -1919,9 +2136,9 @@ def test_a_batch_runs_once_for_each_librarys_options(project, capsys, monkeypatc
     # A kept pass names those of the lakefile this run was judged by, too.
     answers, lakefile = CheckCache.answers, (root / "lakefile.toml").read_text()
 
-    def edited(*args: Any) -> dict[str, dict[str, Any]]:
+    def edited(*args: Any, **options: Any) -> dict[str, dict[str, Any]]:
         (root / "lakefile.toml").write_text(lakefile.replace("= true", "= true, maxRecDepth = 9"))
-        return answers(*args)
+        return answers(*args, **options)
 
     with monkeypatch.context() as during:
         during.setattr(CheckCache, "answers", edited)
@@ -1962,8 +2179,12 @@ def test_a_batch_runs_once_for_each_librarys_options(project, capsys, monkeypatc
     assert batch["operation_id"] == service.operation["operation_id"]
     assert batch["not_sent"] == ["P.lean", "Main.lean"] and len(sent()) == 1
     assert run(root, capsys, "wait")[0] == 1
+    service.requests.clear()
     service.pending_polls = 1
     code, batch = run(root, capsys, "check-files", *asked, "--block")
+    assert [r.url.params.get("wait_seconds") for r in service.requests if r.method == "POST"] == [
+        "3.000"
+    ] * 3
     assert (code, len(batch["operations"])) == (1, 3) and "not_sent" not in batch
     # One that cannot be read to its end is still running, never the batch's answer.
     service.pending_polls, wait = 3, ProjectSession.wait
@@ -2024,3 +2245,27 @@ def test_a_batch_runs_once_for_each_librarys_options(project, capsys, monkeypatc
         given = session.submit_and_wait("check_files", own, wait_seconds=5)
     assert OperationOutcome(batch).successful and OperationOutcome(batch).result["passed"] == 2
     assert given["result"]["result"]["results"][0]["lean_options_ignored"] == ["autoImplicit"]
+
+
+def test_connect_counts_importers_of_libraries_with_missing_inputs(project, capsys):
+    root, _ = project
+    (root / "lakefile.toml").write_text(
+        'name = "p"\n[[input_file]]\nname = "data"\npath = "../data.json"\n'
+        '[[input_file]]\nname = "config"\npath = "lakefile.toml"\n'
+        '[[lean_lib]]\nname = "A"\nneeds = ["data"]\n'
+        '[[lean_lib]]\nname = "B"\nneeds = ["config"]\n'
+        '[[lean_lib]]\nname = "Via"\nsrcDir = "Src"\n'
+    )
+    (root / "lake-manifest.json").write_text('{"version":"1.1.0","name":"p","packages":[]}')
+    (root / "A").mkdir()
+    (root / "A/Leaf.lean").write_text("module\n")
+    (root / "A.lean").write_text('module\npublic import A.Leaf\ndef a := include_str "data.json"\n')
+    (root / "Src").mkdir()
+    (root / "Src/Via.lean").write_text("import A\n")
+    (root / "Main.lean").write_text("import Via\n")
+    (root / "B.lean").write_text("module\n")
+    (root / "Safe.lean").write_text("import B\n")
+    code, connected = run(root, capsys, "connect")
+    assert code == 0
+    assert connected["note"].startswith("3 file(s) import modules whose Lake `needs`")
+    assert "including A.lean" in connected["note"]

@@ -104,6 +104,8 @@ class LeanWarpTransportError(LeanWarpError):
     """No usable response arrived, so a write may or may not have taken effect."""
 
     default_code = "transport_error"
+    # A project has the exact submission saved and can safely replay it.
+    pending_submission = False
 
     def __init__(
         self,
@@ -123,12 +125,14 @@ class ConnectTimeout(LeanWarpError, TimeoutError):
 
     default_code = "connect_timeout"
 
-    def __init__(self) -> None:
-        super().__init__(
+    def __init__(
+        self,
+        message: str = (
             "connect timed out; run the same connect again in the same project, with the same "
-            "options, such as --no-mathlib or --library, to rejoin any ongoing build",
-            retryable=True,
-        )
+            "options, such as --no-mathlib or --library, to rejoin any ongoing build"
+        ),
+    ) -> None:
+        super().__init__(message, retryable=True)
 
 
 class OperationTimeout(LeanWarpError, TimeoutError):

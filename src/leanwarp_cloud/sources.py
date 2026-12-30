@@ -48,6 +48,7 @@ from .project import (
     LAKEFILES,
     RESERVED_MODULE_ROOTS,
     _ignore_matcher,
+    data_libraries,
 )
 
 LISTING_SCHEMA = 1
@@ -623,7 +624,7 @@ def project_base(
     sources.refuse_problems()
     listing = Listing(sources.files)
     listing.refuse_oversize()
-    return ProjectBase(sources.root, name, listing, data_file_note(sources.data_readers))
+    return ProjectBase(sources.root, name, listing, project_data_note(sources))
 
 
 # An `include_str` or `include_bytes` of anything but a .lean file, which is uploaded:
@@ -633,6 +634,53 @@ _READS_DATA = re.compile(
     r"(?!\s*(?:\(\s*)?(?:\"[^\"\n]*\"\s*/\s*)*\"[^\"\n]*\.lean\")"
 )
 _NAMED_READERS = 3
+
+
+def project_data_note(sources: Sources) -> str | None:
+    """An imported module builds with its library's Lake needs. Checking that
+    module itself builds only its imports. Count callers, including indirect ones."""
+    libraries = data_libraries(sources.root, sources.files) if sources.whole else {}
+    if not libraries:
+        return data_file_note(sources.data_readers)
+    # Module names are relative to their library's source directory.
+    modules: dict[tuple[str, ...], str] = {}
+    needed: set[str] = set()
+    for path in sources.files:
+        parts = tuple(path.removesuffix(".lean").split("/"))
+        modules[parts] = path
+        for directory, globs in libraries.items():
+            if path.startswith(directory):
+                module = tuple(path[len(directory) :].removesuffix(".lean").split("/"))
+                modules[module] = path
+                if any(glob.selects(module) for glob in globs):
+                    needed.add(path)
+    importers: dict[str, set[str]] = {}
+    for path in sources.files:
+        text = sources.texts.get(path)
+        if text is None:
+            raw = read_file(sources.root, path)
+            if raw is None:
+                continue
+            text = raw.decode("utf-8", "replace")
+        for module in _header_imports(text):
+            if module in modules:
+                importers.setdefault(modules[module], set()).add(path)
+    affected: set[str] = set()
+    while needed:
+        callers = importers.get(needed.pop(), set()) - affected
+        needed.update(callers)
+        affected.update(callers)
+    if not affected:
+        return data_file_note(sources.data_readers)
+    note = (
+        f"{len(affected)} file(s) import modules whose Lake `needs` include project data "
+        "that LeanWarp does not upload. Their imports may fail to build"
+    )
+    if readers := sources.data_readers & affected:
+        named = ", ".join(sorted(readers)[:_NAMED_READERS])
+        note += f". Of these, {len(readers)} also read data directly, including {named}"
+    other = data_file_note(sources.data_readers - affected)
+    return f"{note}. {other}" if other else note
 
 
 def data_file_note(readers: Collection[str]) -> str | None:

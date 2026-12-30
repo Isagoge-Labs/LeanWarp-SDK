@@ -286,18 +286,17 @@ def test_a_different_command_after_a_resend_runs_once_the_first_has_finished(pro
     assert len(posts(service, "/operations")) == 3
 
 
-def test_a_different_command_is_refused_while_the_resent_work_still_runs(project):
+def test_a_different_command_waits_for_the_resent_work(project):
     root, service, session = project
     session.connect()
     session.sync()
-    service.pending_polls = 1_000
+    service.pending_polls = 2
     service.lose = "/operations"
     with pytest.raises(LeanWarpTransportError):
         session.submit("check", {"file": "Main.lean"})
-    with pytest.raises(SessionError, match="still running"):
-        session.submit("holes", {"file": "Main.lean"})
+    assert session.submit("holes", {"file": "Main.lean"})["kind"] == "holes"
     assert journal(root)["pending"] is None
-    assert len(posts(service, "/operations")) == 2
+    assert len(posts(service, "/operations")) == 3
 
 
 def test_changed_sources_are_never_taken_for_the_resent_work(project):

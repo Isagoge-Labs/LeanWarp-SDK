@@ -74,7 +74,7 @@ class _Stream(httpcore.NetworkStream):
 
 
 # How long a connection opened early waits for the request it was opened for: well
-# within the time the API edge keeps an idle connection open.
+# within the time the API keeps an idle connection open.
 EARLY_SECONDS = 30.0
 
 
@@ -314,7 +314,7 @@ def _environment_proxy(url: httpx.URL) -> str | None:
 
 # How long an idle connection to the API is kept for the next request: an agent
 # pauses between calls, and a new connection costs TCP and TLS round trips. Under
-# the API edge's own 60 s idle close; a request that meets a connection closed
+# the API's idle timeout; a request that meets a connection closed
 # meanwhile is resent like any lost one (idempotent requests only).
 KEEPALIVE_SECONDS = 55.0
 

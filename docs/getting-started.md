@@ -16,7 +16,7 @@ You can check whether a project will run on LeanWarp before you sign up: run
 `leanwarp doctor` in the project's folder. Without a key, it compares your
 project with the environments LeanWarp offers. It uploads nothing.
 
-New connections require LeanWarp SDK 0.2.22 or later. Check your installed version with `leanwarp --version`, and run `leanwarp update` if it is older.
+New connections require LeanWarp SDK 0.2.24 or later. Check your installed version with `leanwarp --version`, and run `leanwarp update` if it is older.
 
 ## 1. Sign in
 
@@ -81,7 +81,7 @@ open in a folder inside the project, run `leanwarp stop` there, then
 before 0.2.15 must connect again: run `leanwarp stop`, `leanwarp disconnect`,
 then `leanwarp connect`. Run `leanwarp doctor` to check
 the toolchain. `leanwarp connect` uses prepaid credit to build the project's
-environment and base, and reuses a matching ready one for free. The build counts
+environment and base, and reuses a matching ready one for free. An environment that has had no workspace for 7 days is deleted; connecting again rebuilds it. A stopped or disconnected workspace still keeps its environment. The build counts
 toward the account's shared spending limit and credit, not a workspace's limit;
 `leanwarp budget` shows what new work can spend.
 `--no-mathlib` is refused on a
@@ -121,12 +121,38 @@ were built (`project`).
 | `leanwarp connect --base NAME` | Uses the separate base of that name, or builds it from the files as they are if there is none, such as for a pull request's code. The default one is untouched. |
 | `leanwarp connect --no-build` | Uses the base there is, and builds nothing. |
 
+After a change to the toolchain, lakefile, manifest or path dependencies, the next
+sync or proof command reuses a matching base for free when one exists.
+Otherwise a lasting connection made with builds enabled prepares a separate
+base by default. Prepaid credit and any shared limit apply. If either cannot
+cover the start, check `leanwarp budget` before retrying. The command announces
+when a rebuild starts. Other folders keep their bases.
+A switch stops the old worker only when idle, creates a workspace, and then
+deletes the old workspace with its files and results, if this folder created it
+on a connection with builds enabled and no other checkout has used it since (then
+it stays, and the command says so). One this folder attached to with `connect
+--workspace ID` stays. Another folder attached to a deleted workspace gets
+`workspace_gone` and runs `leanwarp disconnect`, then `leanwarp connect`. If the
+new workspace cannot be created, the old one stays. If the deletion fails, the
+command says so and goes on. A workspace limit, including one set by an agent,
+prevents an automatic switch because the limit belongs to that workspace.
+
+If the command stops with `base.changed`, it names the changed inputs. To authorize
+a build and replace the named base, run `leanwarp connect --new-base`. On a connected
+Lake project with changed inputs this keeps the selected libraries and caps the
+new workspace at the old limit's available remainder, if any. The two limits
+are independent. Reopening the old workspace can spend its remainder too.
+Temporary workspaces stay on their original base.
+
+Automatic preparation counts toward `--wait`. On `connect_timeout` (exit 3),
+repeat the command to rejoin the build. You can also run `leanwarp sync`
+until it finishes, then retry the proof command.
+
 Bases belong to your account and are found by the project's package name, so a
 base may have been built from another project of the same name. If a dependency,
 the configuration or a file the build read differs from the base, `connect` stops
 with `base.changed`, names what differs and builds nothing.
-Run `leanwarp stop` and `leanwarp disconnect` if connected, then choose; either way is
-charged from prepaid credit. `leanwarp connect --base NAME` builds a separate base and leaves the other as
+When connecting a fresh folder, choose which base to build. `leanwarp connect --base NAME` builds a separate base and leaves the other as
 it is. `leanwarp connect --new-base`, with `--base NAME` for a base other than
 `default`, replaces that base for every folder that uses it, another project's of
 the same name included. If `base.changed` names only `LeanWarp`, LeanWarp was updated
@@ -136,8 +162,7 @@ and your files did not change, so there is nothing to choose: after `leanwarp st
 Give your `--max-spend` if you set one, and repeat every
 `--library PACKAGE/TARGET` from the original connect. A connect without `--base`
 always means `default`. End an `--ephemeral` workspace with `leanwarp stop --delete`
-instead: it is never moved to another base. Checks and syncs never
-build a base.
+instead. It stays on its original base.
 
 A base holds at most 4,096 `.lean` files and 128 MiB, 8 MiB each. The differences are
 at most 1,024 paths and 4 MiB; plain files, which have no base, have the same limit.
@@ -153,17 +178,19 @@ uploaded, so a check that needs one fails with a message saying so. The
 again after an edit.
 
 The Lean options your `lakefile` sets, such as `maxSynthPendingDepth`, apply to
-every check and verification, as Lake would apply them. Options that could weaken
-checking, such as `debug.*` and `warn.sorry`, are not applied: `leanwarp status`
-lists them under `lean_options_ignored`. Each file is checked with the options of
+every check and verification, as Lake would apply them, when LeanWarp supports them.
+Others, including options that could weaken checking such as `debug.*` and
+`warn.sorry`, are not applied: `leanwarp status` lists them under
+`lean_options_ignored`. Each file is checked with the options of
 the library or executable that holds it, so `check-files` and `check --all` run
 files whose options differ as separate operations, and the first file after a
 change of options loads its imports again. A file that no library holds, that
 several hold with different options, or whose library the lakefile does not name
 plainly (as with computed `globs`) gets only the options all your libraries share.
 A result names the options your lakefile sets that a file was checked without in
-`lean_options_ignored` (for a batch, on that file's row): such a file can pass a
-check though `lake build` would fail it.
+`lean_options_ignored` (for a batch, on that file's row): such a file's result can
+differ from `lake build` in either direction, passing where Lake fails it or failing
+where Lake passes it, as with a test that expects a specific message.
 Where a file's library sets `warningAsError`, a check that Lean accepts with a warning
 fails, as `lake build` fails it: the file is `rejected` with `failure.kind`
 `warning_as_error`, and the command exits non-zero. A draft check's "declaration uses
@@ -192,6 +219,11 @@ Check the file from step 2:
 leanwarp check LeanWarpExample.lean
 ```
 
+The CLI shows text on a terminal. Use `leanwarp --json check FILE` for the same
+JSON a pipe receives. If the workspace is busy, the command waits within
+`--wait`. A timeout before submission means you can retry. Once an operation
+starts, use `leanwarp wait` to collect it.
+
 Each command waits up to 30 seconds. If the check returns `success: null`
 (exit code `3`), run `leanwarp wait` to wait for that same check to finish;
 don't submit it again. If it fails, fix the reported errors and check again.
@@ -204,7 +236,7 @@ leanwarp verify LeanWarpExample.lean \
 ```
 
 The first check may wait for the worker to finish starting. Later checks reuse it. Each
-command uploads the files you changed, waits up to 30 seconds and prints the result. A shortened example:
+command uploads the files you changed, waits up to 30 seconds and prints the result. With `--json` it looks like this (shortened):
 
 ```json
 {
@@ -237,12 +269,15 @@ How to read it:
   (`timeout`), LeanWarp could not complete it (`infrastructure_failure`) or it
   was not checked (`not_checked`). The exit code is then `4`: run it again when
   `failure.retryable` is true, rather than changing the proof. A wrong proof is
-  `decided: true` with exit code `1`. On served Lean 4.32 and later, strict
-  checks can independently check imports from packages your environment built.
-  The first check can take longer, and a warm worker can reuse checked imports
-  across edits. On earlier versions, or when that coverage is unconfirmed, a
-  file that otherwise checks and imports from those packages gets
-  `unchecked_packages`, which names the packages and exits `1`.
+  `decided: true` with exit code `1`.
+- A strict check takes libraries your environment built (its own Mathlib, CSLib
+  or a path package) as built, as a local `lake build` does: their proofs are not
+  re-checked, though a `sorry` or an extra axiom your file uses from them still
+  fails it. When the file's imports reach one, the pass names them in
+  `result.result.trusted_packages`, and `trusted_libraries` says so in one line,
+  with the command that re-checks them: the same check with `--recheck-libraries`.
+  That takes as long as the proof's use of them is deep: seconds for most proofs,
+  over a minute for very deep ones over your own Mathlib.
 - If the command takes longer than the wait, `success` is `null` and the exit
   code is `3`. Run `leanwarp wait` to get the result. Don't run the command
   again.
@@ -265,7 +300,9 @@ The first stops after the theorem you just changed. Its `status` is then `partia
 is never a pass: with it, exit code `4` means there is no error down to there, `1` that
 there is one. If that theorem is the file's last, you get an ordinary draft result instead.
 The second shows the goals at a `sorry` and the goals each tactic would leave, without
-editing the file. Neither waits for the rest of the file.
+editing the file. Neither usually waits for the rest of the file. A draft that cannot
+reuse the worker's earlier check of the file reads all of it: `coverage.complete` is
+then true and `coverage.reused_commands` 0.
 
 A plain `check` rechecks the whole file, as a final build would. Run it, or `verify`,
 when you're done.
@@ -298,14 +335,37 @@ leanwarp verify SqNonneg.lean --declaration sq_nonneg_example \
 LeanWarp reads the statement on its own, with only that context, and checks the
 proof against it with Lean's kernel, in a separate checker that never runs your
 source. So the proof can't change what the statement means. The context may
-use imports served by LeanWarp, such as ready-built Mathlib, and definitions you
-supply directly. It cannot import your project's modules. The proof may use
-packages built for your account, whose declarations the checker re-checks with
-Lean's kernel. The context may not: nothing shows their compiled files match
-their source, so the statement can't rest on them. Such a verification returns
-`rejected` with `failure.kind` `unchecked_packages`, also for batch entries with
-a target. Proofs that use `sorry`, `admit`, `native_decide` or new
+import your environment's packages, such as Mathlib or a library your project
+depends on, and hold definitions you supply directly. It cannot import your
+project's modules. The checker re-checks with Lean's kernel what the statement and
+the proof use from packages built for your account, and the receipt names those
+packages in `account_packages`. What such a package defines means what the package
+says, as when you build it yourself. Proofs that use `sorry`, `admit`, `native_decide` or new
 axioms are rejected.
+
+### Verify a whole file against a specification
+
+To check many theorems in one pass, state them in a file of their own, each with `sorry`
+for its proof. Save this as `Challenge.lean`:
+
+```lean
+import Mathlib
+
+theorem sq_nonneg_example (x : ℝ) : 0 ≤ x ^ 2 := sorry
+theorem two_mul_example (x : ℝ) : 2 * x = x + x := sorry
+```
+
+Then check that `SqNonneg.lean` proves all of them, exactly as stated:
+
+```sh
+leanwarp verify SqNonneg.lean --against Challenge.lean
+```
+
+Here it does not, and the answer says so for each theorem: one is verified, and the other
+is missing from the file. The command passes only when every theorem is verified. Like a
+context file, a challenge may import your environment's packages and hold its own
+definitions, not import your project's modules. `--theorem NAME` checks only the theorems
+you name.
 
 ### Verify a dataset of proofs
 
@@ -338,12 +398,12 @@ If the run stops, run it again with the same `output` and `environment_id`:
 written items are skipped, and a chunk that was running is read back where it can
 be, never charged again; one that cannot be is run, and charged, again only with
 `rerun_lost=True`. A resumed run must give each item the same proof and target,
-and the same `strict`, `timeout` and `timeout_seconds`; if any differ, it stops
-before sending anything, so write changed items to a new `output`. An output is
-verified in one environment: once its first proof chunk is journaled or a verdict
-written, a resumed run with another `environment_id`, or with workspaces in
-another, is refused. One run at a time uses an output; a second one started
-meanwhile is refused at once. Each line keeps the item's `id`, `passed`,
+and the same `strict`, `timeout`, `timeout_seconds` and `recheck_libraries`; if
+any differ, it stops before sending anything, so write changed items to a new
+`output`. An output is verified in one environment: once its first proof chunk is
+journaled or a verdict written, a resumed run with another `environment_id`, or
+with workspaces in another, is refused. One run at a time uses an output; a
+second one started meanwhile is refused at once. Each line keeps the item's `id`, `passed`,
 `decided`, `environment_id`, the `target_sha256` of the statement it was checked
 against and the `input_sha256` of its proof, target and settings. `decided` is
 false for `timeout`, `infrastructure_failure` and `not_checked`: no verdict was

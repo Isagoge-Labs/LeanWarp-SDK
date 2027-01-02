@@ -84,6 +84,8 @@ class Analysis:
     lean_options_ignored: list[str] = field(default_factory=list)
     #: Which limit or credit stopped it, who changes it, and what next.
     money_stop: dict[str, Any] | None = None
+    #: What the project's files leave checks reading (`session.pinned_note`).
+    notices: list[str] = field(default_factory=list)
 
     @property
     def name(self) -> str | None:
@@ -122,6 +124,7 @@ class Analysis:
             "log": self.log,
             "operation_id": self.operation_id,
             "lean_options_ignored": self.lean_options_ignored,
+            "notices": self.notices,
         }
         return {key: value for key, value in shown.items() if value not in (None, "", {}, [])}
 

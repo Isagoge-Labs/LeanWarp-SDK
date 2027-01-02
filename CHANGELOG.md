@@ -3,6 +3,19 @@
 What changed in the `leanwarp` command, its MCP server and the Python library, by release.
 Update an installed SDK with `leanwarp update`.
 
+## 0.2.25
+
+- **An edited file that differs from the committed version the base read is named**:
+  checks read that version, which the base was built from, so an edit made since (to a
+  data file the build reads, for example) does not reach them. `sync`, each proof
+  command, `wait` and `status` now name such a file on stderr, and `files` in its report,
+  saying to commit it and run `connect --new-base`; MCP and Python get the same text
+  in `notices`.
+- The README gives LeanWarp's result on
+  [LeanLoopBench](https://github.com/Isagoge-Labs/LeanLoopBench), a benchmark that
+  replays real agent sessions on real-world Lean projects, and the MCP Registry listing
+  says LeanWarp is benchmarked on real agent sessions.
+
 ## 0.2.24
 
 - **Strict checks trust the libraries your environment built**, on every Lean

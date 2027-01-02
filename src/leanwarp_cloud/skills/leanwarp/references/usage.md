@@ -809,12 +809,16 @@ sends Lake's checkout in `.lake/packages`. It must be at the commit pinned by
 dependencies Lake copies (`copy = true`) work as they do locally. A lakefile that
 reads files outside the project gets what this machine holds there: `connect`
 answers each read the build asks for, so let it run until it returns. A file
-committed in its git repository is answered as that commit holds it; any other is
-read from disk, and if it changes after the build read it, `connect` stops and
-asks you to run it again or commit the file. Each dependency's default libraries
-(what `lake build` of it builds) are in the environment, and each library named
-with `connect --library package/Target` (repeatable; MCP
-`connect(libraries=[...])`, Python `libraries=[...]`), such as `mathlib/Archive`.
+committed in its git repository is answered as that commit holds it, and checks
+keep reading that committed version: while its working copy differs, `sync`, each
+proof command, `wait` and `status` name it on stderr, and `files` in its report
+(each in `notices` for MCP and Python). To check with the edit, commit it and run
+`connect --new-base`. Any other file is read from disk, and if it changes after the
+build read it, `connect` stops and asks you to run it again or commit the file. Each
+dependency's default libraries (what `lake build` of it builds) are in the
+environment, and each library named with `connect --library package/Target`
+(repeatable; MCP `connect(libraries=[...])`, Python `libraries=[...]`), such as
+`mathlib/Archive`.
 A library Lake does not find in that package is refused with `unknown_library`
 before anything is built. A check that imports a module from a library the
 environment does not build is refused with an error naming the module, its package

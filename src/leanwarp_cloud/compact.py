@@ -48,6 +48,8 @@ VERDICT_FIELDS = (
     "trusted_libraries",
     # The names a declarations listing was asked for that the file does not declare.
     "not_found",
+    # What the project's files leave checks reading, said by this command itself.
+    "notices",
 )
 # Successively tighter (characters per text, entries per list) until it fits.
 _LIMITS = ((2000, 20), (600, 8), (200, 3))

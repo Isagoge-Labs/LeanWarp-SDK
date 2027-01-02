@@ -1264,6 +1264,137 @@ def changed_observations(root: str | Path, saved: Mapping[str, str]) -> list[str
     return sorted(changed)
 
 
+def uncommitted_reads(root: str | Path, saved: Mapping[str, str]) -> list[str]:
+    """The paths the accepted build read from git whose working copy is no longer the
+    object it read: checks still read the committed bytes. A regular file is compared
+    here, byte for byte, as connect compared it (`_commit_of`), with the object the base
+    read, whatever was committed since; git is asked of the rest, once per folder. None
+    for a project whose build read no file from git, or whose files git cannot answer
+    for (`changed_observations` decides those)."""
+    committed = sorted(
+        path for path, observed in saved.items() if observed.startswith(("git:", "gitblob:"))
+    )
+    project = lake_root(root) if committed else None
+    if project is None:
+        return []
+    outside = any(path == ".." or path.startswith("../") for path in committed)
+    readable = _readable(project.parts[1:])[0] if outside else ()
+    changed: list[str] = []
+    asked: dict[tuple[str, ...], dict[str, str]] = {}
+    for path in committed:
+        try:
+            parts = _readable_parts(project, readable, path)
+            # Refuse redirected parents, as `_committed_fingerprint` does.
+            parent = _open_path(parts[:-1], path)
+        except ProjectError:
+            # Its folder is gone, so is it; one this cannot read, or reached through a
+            # link, is no notice of its own, and leaves the others theirs.
+            if _gone(project, path):
+                changed.append(path)
+            continue
+        try:
+            same = _working_blob(parent, parts, saved[path])
+        finally:
+            os.close(parent)
+        if same is None:
+            asked.setdefault(tuple(parts[:-1]), {})[parts[-1]] = path
+        elif not same:
+            changed.append(path)
+    for folder, names in asked.items():
+        diff = ("diff", "--name-only", "-z", "--relative", "HEAD", "--", *names)
+        found = _git("/" + "/".join(folder), *diff, verbatim=True)
+        changed += [names[name] for name in (found or "").split("\0") if name in names]
+    return sorted(changed)
+
+
+# How much of a working copy is read at a time to compare it.
+_CHUNK_BYTES = 1 << 20
+
+
+def _gone(project: Path, path: str) -> bool:
+    """Whether nothing is at ``path`` (relative to ``project``), not even a link; not
+    when that cannot be read."""
+    try:
+        os.lstat(os.path.normpath(project / path))
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def _repository(folder: str) -> bool:
+    """Whether git takes ``folder`` for a repository's top: a `.git` file that names
+    one, or a `.git` folder with its own ``HEAD``, objects and refs. Git passes over any
+    other."""
+    marker = os.path.join(folder, ".git")
+    # Through a link, as git looks: a `--separate-git-dir` checkout may link its `.git`.
+    if os.path.isdir(marker):
+        return all(
+            os.path.exists(os.path.join(marker, part)) for part in ("HEAD", "objects", "refs")
+        )
+    if not os.path.isfile(marker):
+        return False
+    try:
+        # Never waiting on what is not a regular file.
+        descriptor = os.open(marker, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError:
+        return False
+    try:
+        return os.read(descriptor, 8) == b"gitdir: "
+    except OSError:
+        return False
+    finally:
+        os.close(descriptor)
+
+
+def _working_blob(parent: int, parts: list[str], expected: str) -> bool | None:
+    """Whether the file ``parts`` names (in the folder ``parent`` opens) is, byte for
+    byte, the object its ``gitblob:`` observation names in the repository of the
+    nearest folder above it that git takes for one: False if it is gone. None when that
+    cannot be told here: another observation, a file that is not regular or cannot be
+    read whole, or no repository found."""
+    if not expected.startswith("gitblob:"):
+        return None
+    try:
+        # Never waiting on what is not a regular file, such as a pipe.
+        descriptor = os.open(parts[-1], _FILE, dir_fd=parent)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return None
+    # Either object format: the observation names the object by its own.
+    objects = {form: hashlib.new(form) for form in ("sha1", "sha256")}
+    try:
+        status = os.fstat(descriptor)
+        if not stat.S_ISREG(status.st_mode):
+            return None
+        for digest in objects.values():
+            digest.update(b"blob %d\0" % status.st_size)
+        size = 0
+        with open(descriptor, "rb", closefd=False) as file:
+            while chunk := file.read(_CHUNK_BYTES):
+                size += len(chunk)
+                for digest in objects.values():
+                    digest.update(chunk)
+    except OSError:
+        return None
+    finally:
+        os.close(descriptor)
+    if size != status.st_size:
+        # It changed while it was read.
+        return None
+    file_path = "/" + "/".join(parts)
+    for depth in range(len(parts) - 1, -1, -1):
+        top = "/" + "/".join(parts[:depth])
+        if _repository(top):
+            return any(
+                _blob_fingerprint(file_path, top, digest.hexdigest()) == expected
+                for digest in objects.values()
+            )
+    return None
+
+
 def _committed_fingerprint(
     parts: list[str], path: str, expected: str, heads: dict[str, str | None]
 ) -> str | None:

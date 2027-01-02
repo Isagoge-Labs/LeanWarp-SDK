@@ -1072,6 +1072,8 @@ class UploadPlan:
     problems: tuple[str, ...]
     # What the plan could not know, though nothing stops the upload.
     notes: tuple[str, ...] = ()
+    # What the files leave checks reading: base-read files changed since their commit.
+    notices: tuple[str, ...] = ()
     # The caller's own bounds, if any: on all the files' bytes and their UTF-8 paths
     # together, and on each file's bytes.
     max_total_bytes: int | None = None
@@ -1096,6 +1098,7 @@ class UploadPlan:
             "ignore_files": list(self.ignore_files),
             "problems": list(self.problems),
             "notes": list(self.notes),
+            **({"notices": list(self.notices)} if self.notices else {}),
         }
 
 

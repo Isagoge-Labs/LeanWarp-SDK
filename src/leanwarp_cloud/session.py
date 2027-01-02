@@ -19,9 +19,11 @@ import zlib
 from collections import deque
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, suppress
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
+from functools import wraps
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 from uuid import UUID, uuid4
 
 from .amounts import validate_spending_cap
@@ -61,6 +63,7 @@ from .environment import (
     refuse_core_lake,
     refuse_unknown_libraries,
     subfolder_problem,
+    uncommitted_reads,
 )
 from .errors import (
     UNREAD_CODES,
@@ -217,6 +220,91 @@ _OPERATION_EXPIRED = (
 )
 
 
+# Files the base read from git that are named in a notice before "and N more".
+_NAMED_PINNED = 3
+# Set while a command adds its notices, so that the commands it runs add none.
+_NOTICING: ContextVar[bool] = ContextVar("_NOTICING", default=False)
+
+
+# What every `pinned_note` says, and no other note.
+_PINNED = " the base read, and checks read"
+
+
+def is_pinned_note(note: str) -> bool:
+    """Whether ``note`` is a `pinned_note`."""
+    return _PINNED in note
+
+
+def pinned_note(paths: Sequence[str]) -> str | None:
+    """A notice naming files the base read as committed whose working copy is no longer
+    that version: checks read it until a new base reads the files again. None for none."""
+    if not paths:
+        return None
+    named = ", ".join(paths[:_NAMED_PINNED])
+    if len(paths) > _NAMED_PINNED:
+        named += f" and {len(paths) - _NAMED_PINNED} more"
+    one = len(paths) == 1
+    return (
+        f"{named} {'differs' if one else 'differ'} from the committed "
+        f"{'version' if one else 'versions'}{_PINNED} "
+        f"{'that version' if one else 'those versions'}. To check with your "
+        f"{'edit' if one else 'edits'}, commit {'it' if one else 'them'} and run "
+        "`leanwarp connect --new-base`"
+    )
+
+
+def pinned_notices(root: Path, state: Mapping[str, Any]) -> list[str]:
+    """The notices for a project connected as its journal ``state`` says whose base read
+    files from git that changed since (`pinned_note`); none if git cannot say."""
+    if not state.get("workspace_id"):
+        return []
+    try:
+        note = pinned_note(uncommitted_reads(root, state.get("input_observations", {})))
+    except (OSError, LeanWarpError):
+        # Which file changed cannot be read; the command itself says why, if it matters.
+        return []
+    return [] if note is None else [note]
+
+
+_Result = TypeVar("_Result")
+
+
+def _noticed(method: Callable[..., _Result]) -> Callable[..., _Result]:  # noqa: UP047 - PEP 695 needs Python 3.12; the SDK supports 3.10
+    """A session command that tells the session's warning callback what the project's
+    files leave checks reading, as of when it ends (`pinned_notices`), and lists it in
+    its result's ``notices`` (a dictionary's, or an `Analysis`'s). Commands it runs add
+    none of their own: an analysis's pages say it once."""
+
+    @wraps(method)
+    def command(self: ProjectSession, *args: Any, **kwargs: Any) -> _Result:
+        if _NOTICING.get():
+            return method(self, *args, **kwargs)
+        token = _NOTICING.set(True)
+        self._command.journal = None
+        try:
+            result = method(self, *args, **kwargs)
+        finally:
+            _NOTICING.reset(token)
+        # The journal its last lock left, never read again: a command that took none
+        # has none.
+        state = self._command.journal
+        notices = [] if state is None else pinned_notices(self.root, state)
+        for notice in notices:
+            self._warn(notice)
+        from .analysis import Analysis
+
+        if notices and isinstance(result, Analysis):
+            return cast(_Result, replace(result, notices=[*result.notices, *notices]))
+        if not notices or not isinstance(result, dict):
+            return result
+        # A split batch stays one (`SplitBatch`): only its own results are its proof.
+        noticed = type(result)(result)
+        noticed["notices"] = [*(result.get("notices") or ()), *notices]
+        return cast(_Result, noticed)
+
+    return command
+
+
 class ProjectSession:
     """One local project and one durable hosted workspace.
 
@@ -327,7 +415,11 @@ class ProjectSession:
                 # Its folder replaced before the journal was handed over (by the lock,
                 # an account request or the cache write): nothing of it was entered.
                 raise _Unentered(str(error)) from None
-            yield state
+            try:
+                yield state
+            finally:
+                # As the command left it, for its notices (`_noticed`).
+                self._command.journal = state
         finally:
             if installed:
                 self._command.folder = before
@@ -1949,6 +2041,7 @@ class ProjectSession:
             "environment": _environment_report(environment),
         }
 
+    @_noticed
     def sync(self) -> dict[str, Any]:
         _refuse_subfolder(self.root)
         with self._locked() as state:
@@ -2001,6 +2094,7 @@ class ProjectSession:
             update["restore_paths"] = restore
         return update, sources.changes, inputs
 
+    @_noticed
     def submit(
         self,
         kind: str,
@@ -2174,6 +2268,7 @@ class ProjectSession:
                 hold=_hold,
             )
 
+    @_noticed
     def submit_and_wait(
         self,
         kind: str,
@@ -2372,6 +2467,7 @@ class ProjectSession:
         }
         return SplitBatch(**shown, result={"result": result})
 
+    @_noticed
     def analyze(
         self,
         analyzer: str,
@@ -2939,6 +3035,7 @@ class ProjectSession:
                 result["operation"] = operation
         return result
 
+    @_noticed
     def status(self, *, operation_id: str | None = None) -> dict[str, Any]:
         """The workspace and the latest operation, or the one named. A request
         awaiting recovery replaces the latest operation. A folder
@@ -2970,6 +3067,7 @@ class ProjectSession:
             raise SessionError(_NO_OPERATION)
         return latest
 
+    @_noticed
     def wait(self, *, timeout: float = 300, operation_id: str | None = None) -> dict[str, Any]:
         """Wait for an operation, the latest unless one is named, to finish."""
         with self._locked() as state:
@@ -3527,6 +3625,7 @@ class ProjectSession:
             if error.status != 404 or error.code != "not_found":
                 raise
 
+    @_noticed
     def check_all(
         self,
         *,
@@ -4690,6 +4789,8 @@ def project_upload_plan(root: str | Path) -> UploadPlan:
     if base is not None and listing is None and state.get("workspace_id"):
         # Without the base's listing, every file looks like a change.
         plan = replace(plan, notes=(*plan.notes, _LISTING_UNKNOWN))
+    if notices := pinned_notices(Path(root), state):
+        plan = replace(plan, notices=tuple(notices))
     problem = subfolder_problem(root)
     return plan if problem is None else replace(plan, problems=(problem, *plan.problems))
 

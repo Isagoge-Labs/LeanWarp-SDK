@@ -176,7 +176,7 @@ def _lines(report: dict[str, Any]) -> Iterator[str]:
         yield from _details(
             {
                 k: report[k]
-                for k in ("deleted", "problems", "notes", "dependencies")
+                for k in ("deleted", "problems", "notes", "notices", "dependencies")
                 if report.get(k)
             }
         )
@@ -234,7 +234,8 @@ def _lines(report: dict[str, Any]) -> Iterator[str]:
             if report.get(field):
                 yield report[field]
     else:
-        yield from _details(report)
+        # The session's notices are on stderr already.
+        yield from _details({k: v for k, v in report.items() if k != "notices"})
         return
     if stop := report.get("money_stop"):
         yield stop["next"]

@@ -71,6 +71,7 @@ from .session import (
     block_seconds,
     check_project,
     execution_timeout,
+    is_pinned_note,
     left_out_note,
     project_upload_plan,
 )
@@ -78,6 +79,10 @@ from .terminal import render
 from .updates import noted, update
 
 _JSON = ContextVar("leanwarp_json", default=False)
+# The pinned-file notices this command has written on stderr: each once, though
+# several of the session's calls say it (a blocking check's submission and its wait).
+# Other notes, such as a second rebuild's, are written each time.
+_SAID: ContextVar[set[str] | None] = ContextVar("leanwarp_said", default=None)
 
 DEFAULT_WAIT_SECONDS = 30.0
 # Comfortably above the service's 256 KiB of proofs, even with escaped text.
@@ -213,7 +218,12 @@ def _build_progress(root: Path) -> Callable[[Mapping[str, Any]], None]:
 
 def _warn(note: str) -> None:
     """One line on stderr: a note for whoever watches, so a stream that cannot take it
-    changes nothing."""
+    changes nothing. A command writes each pinned-file notice once."""
+    said = _SAID.get()
+    if said is not None and is_pinned_note(note):
+        if note in said:
+            return
+        said.add(note)
     with contextlib.suppress(OSError, ValueError):
         sys.stderr.write(f"leanwarp: {note}\n")
         sys.stderr.flush()
@@ -1436,9 +1446,11 @@ def main(argv: list[str] | None = None) -> int:
     arguments = sys.argv[1:] if argv is None else argv
     # Argument errors use the same mode, even before parsing has finished.
     token = _JSON.set("--json" in arguments[: arguments.index("--") if "--" in arguments else None])
+    said = _SAID.set(set())
     try:
         return _main(arguments)
     finally:
+        _SAID.reset(said)
         _JSON.reset(token)
 
 

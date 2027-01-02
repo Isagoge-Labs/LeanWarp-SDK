@@ -6,6 +6,8 @@ your Lake project pins, private GitHub repositories included. This SDK is how yo
 and your agents use it: the `leanwarp` command, an MCP server and a Python
 library.
 
+On [LeanLoopBench](https://github.com/Isagoge-Labs/LeanLoopBench), 10 real agent sessions across multiple real-world Lean projects, replayed three times each, took an average of 1:07:15 on LeanWarp against 2:32:10 with a warm local lean-lsp-mcp (2.26×).
+
 **[Get started](https://isagoge.in/leanwarp/docs/getting-started)** · [Agent setup](https://isagoge.in/leanwarp/docs/agents) ·
 [Reference](https://isagoge.in/leanwarp/docs/reference) · [HTTP API](https://isagoge.in/leanwarp/docs/http-api) ·
 [Documentation](https://isagoge.in/leanwarp/docs) · [Website](https://isagoge.in/leanwarp)

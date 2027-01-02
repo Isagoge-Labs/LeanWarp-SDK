@@ -1997,7 +1997,7 @@ def test_environment_directory_listing_keeps_existing_source_bytes_mutable(tmp_p
         assert service.requests == []
 
 
-def test_committed_environment_file_keeps_its_build_bytes_until_reconnect(tmp_path):
+def test_committed_environment_file_keeps_its_build_bytes_until_reconnect(tmp_path, capsys):
     project = lake_project(tmp_path)
     helper = project / "Config.lean"
     helper.write_text("def selected := true\n")
@@ -2022,15 +2022,60 @@ def test_committed_environment_file_keeps_its_build_bytes_until_reconnect(tmp_pa
     git("add", "Config.lean")
     git("commit", "-qm", "configuration")
     with environment_api(["Config.lean"]) as (service, cloud):
-        session = ProjectSession(cloud, project)
-        session.connect()
+        told: list[str] = []
+        session = ProjectSession(cloud, project, warn=told.append)
+        assert "notices" not in session.connect()
         observed = json.loads(session.path.read_text())["input_observations"]
         assert observed["Config.lean"].startswith("gitblob:")
+        assert "notices" not in session.submit("check", {"file": "Main.lean"})
+        assert told == []
         # A build answered from Git stays bound to that commit, even when its
-        # working copy changes. Never overlay the dirty copy onto what the build read.
+        # working copy changes. Never overlay the dirty copy onto what the build read,
+        # but say so wherever a result is read: checks read the committed version.
         helper.write_text("def selected := false\n")
-        session.submit("check", {"file": "Main.lean"})
+        (notice,) = session.submit("check", {"file": "Main.lean"})["notices"]
         assert service.sources == {}
+        assert notice.startswith("Config.lean differs from the committed version the base")
+        assert "checks read that version" in notice
+        assert "commit it and run `leanwarp connect --new-base`" in notice
+        several = session_module.pinned_note(["a.bib", "b.bib", "c.bib", "d.bib"])
+        assert several is not None
+        assert several.startswith("a.bib, b.bib, c.bib and 1 more differ from the committed")
+        assert "checks read those versions" in several and "commit them and run" in several
+        from leanwarp_cloud.mcp_server import create_server
+        from leanwarp_cloud.session import project_upload_plan
+
+        server = create_server(cloud, str(project))
+
+        async def tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+            content, _ = await server.call_tool(name, arguments)
+            return json.loads(content[0].text)
+
+        for results in (
+            [session.sync(), session.status(), project_upload_plan(project).public()],
+            [asyncio.run(tool(name, {})) for name in ("status", "files")],
+            [asyncio.run(tool("check", {"file": "Main.lean"}))],
+        ):
+            # Once in each, though the session also tells its callback.
+            assert all(result["notices"] == [notice] for result in results)
+        assert told == [notice] * 3
+        # A terminal shows the notice once: on stderr, not again in the rendered status.
+        from leanwarp_cloud.terminal import render
+
+        assert notice not in render(session.status())
+        # A blocking check's submission and its wait both say it; the CLI writes it once.
+        # A note that is true each time it is said, as a second rebuild's, is said again.
+        said = cli._SAID.set(set())
+        try:
+            for note in (notice, notice, "a rebuild has started", "a rebuild has started"):
+                cli._warn(note)
+        finally:
+            cli._SAID.reset(said)
+        rebuild = "leanwarp: a rebuild has started\n"
+        assert capsys.readouterr().err == f"leanwarp: {notice}\n" + rebuild * 2
+        helper.write_text("def selected := true\n")
+        assert "notices" not in session.status()
+        helper.write_text("def selected := false\n")
         # Commits that keep the build-read file's committed bytes keep the session.
         git("commit", "-q", "--allow-empty", "-m", "nothing")
         git("add", "Main.lean")
@@ -2055,6 +2100,59 @@ def test_committed_environment_file_keeps_its_build_bytes_until_reconnect(tmp_pa
             with pytest.raises(SessionError, match=r"Config\.lean.*connect --new-base"):
                 session.submit("check", {"file": "Main.lean"})
             assert service.requests == []
+
+
+def test_each_file_the_base_read_from_git_is_compared_alone(tmp_path):
+    from leanwarp_cloud.environment import _blob_fingerprint, uncommitted_reads
+
+    project = lake_project(tmp_path)
+    texts = {
+        "data/a.bib": b"@a\n",
+        "data/big.bin": b"x" * (1 << 20) + b"\n",
+        "b.bib": b"@b\n",
+        # Git passes over an empty `.git` folder: the project's repository holds it.
+        "notes/c.txt": b"c\n",
+    }
+    for path, data in texts.items():
+        (project / path).parent.mkdir(parents=True, exist_ok=True)
+        (project / path).write_bytes(data)
+    (project / "notes" / ".git").mkdir()
+
+    def git(*args):
+        return subprocess.run(  # noqa: S603
+            ["git", "-C", str(project), "-c", "user.name=t", "-c", "user.email=t@t", *args],  # noqa: S607
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+    git("init", "-q")
+    git("add", "-A")
+    git("commit", "-qm", "data")
+    top = git("rev-parse", "--show-toplevel")
+    saved = {
+        path: _blob_fingerprint(str(project / path), top, git("rev-parse", f"HEAD:{path}"))
+        for path in texts
+    }
+    assert uncommitted_reads(project, saved) == []
+    # A `.git` linked to its folder is the repository, as git takes it, even inside
+    # another one.
+    (project / ".git").rename(tmp_path / "separate.git")
+    (project / ".git").symlink_to(tmp_path / "separate.git")
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)  # noqa: S603, S607
+    assert uncommitted_reads(project, saved) == []
+    # A large file is compared whole; git is asked of a pipe, never waiting on it.
+    (project / "data/big.bin").write_bytes(b"y" * (1 << 20) + b"\n")
+    (project / "b.bib").unlink()
+    os.mkfifo(project / "b.bib")
+    assert uncommitted_reads(project, saved) == ["b.bib", "data/big.bin"]
+    # Committed, it is still not what the base read.
+    git("add", "data/big.bin")
+    git("commit", "-qm", "big")
+    assert uncommitted_reads(project, saved) == ["b.bib", "data/big.bin"]
+    # A folder gone takes its files with it, and leaves the others their notices.
+    shutil.rmtree(project / "data")
+    assert uncommitted_reads(project, saved) == ["b.bib", "data/a.bib", "data/big.bin"]
 
 
 def test_a_finished_build_is_attached_while_every_read_still_holds(tmp_path):

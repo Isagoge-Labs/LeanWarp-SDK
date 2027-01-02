@@ -122,14 +122,16 @@ def _safe_tool(  # noqa: UP047 - PEP 695 needs Python 3.12; the SDK supports 3.1
 
 
 def _with_notices(result: dict[str, Any], told: Callable[[], list[str]] | None) -> dict[str, Any]:
-    """The result, with the session's warnings it does not already carry in ``notices``."""
-    carried = [result.get("note"), *(result.get("notes") or ())]
+    """The result, with the session's warnings it does not already carry in ``notices``,
+    after any it lists there itself."""
+    own = list(result.get("notices") or ())
+    carried = [result.get("note"), *(result.get("notes") or ()), *own]
     notices = [
         notice
         for notice in (told() if told else ())
         if not any(isinstance(said, str) and notice in said for said in carried)
     ]
-    return {**result, "notices": notices} if notices else result
+    return {**result, "notices": [*own, *notices]} if notices else result
 
 
 def _message(error: LeanWarpError, priced: Pricer | None = None) -> str:
